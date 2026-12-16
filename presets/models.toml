@@ -1,0 +1,161 @@
+# Chamfer Built-in Model Profiles & Token Pricing Registry
+# Users can override or extend this in `<repo>/.chamfer/pricing.toml` or `~/.config/chamfer/models.toml`.
+
+[defaults]
+localizer_model = "ollama/qwen3.5:4b"
+coder_model = "ollama/qwen3.5:9b"
+dreamer_model = "ollama/qwen3.5:4b"
+cloud_reference_input_per_1m_usd = 3.00
+cloud_reference_output_per_1m_usd = 15.00
+max_dream_rule_tokens_per_scope = 200
+default_num_ctx = 8192
+
+# --- Local Ollama Profiles (16 GB Unified Memory Tier) ---
+
+[models."ollama/qwen3.5:4b"]
+provider = "ollama"
+model_name = "qwen3.5:4b"
+preferred_edit_format = "search_replace"
+default_num_ctx = 4096
+temperature = 0.1
+supports_thinking = true
+default_thinking = false
+input_cost_per_1m_usd = 0.0
+cached_input_cost_per_1m_usd = 0.0
+output_cost_per_1m_usd = 0.0
+
+[models."ollama/qwen3.5:9b"]
+provider = "ollama"
+model_name = "qwen3.5:9b"
+preferred_edit_format = "search_replace"
+default_num_ctx = 8192
+temperature = 0.1
+supports_thinking = true
+default_thinking = false
+input_cost_per_1m_usd = 0.0
+cached_input_cost_per_1m_usd = 0.0
+output_cost_per_1m_usd = 0.0
+
+[models."ollama/qwen2.5-coder:7b"]
+provider = "ollama"
+model_name = "qwen2.5-coder:7b"
+preferred_edit_format = "search_replace"
+default_num_ctx = 8192
+temperature = 0.1
+supports_thinking = false
+default_thinking = false
+input_cost_per_1m_usd = 0.0
+cached_input_cost_per_1m_usd = 0.0
+output_cost_per_1m_usd = 0.0
+
+[models."ollama/qwen2.5-coder:14b"]
+provider = "ollama"
+model_name = "qwen2.5-coder:14b"
+preferred_edit_format = "search_replace"
+default_num_ctx = 8192
+temperature = 0.1
+supports_thinking = false
+default_thinking = false
+input_cost_per_1m_usd = 0.0
+cached_input_cost_per_1m_usd = 0.0
+output_cost_per_1m_usd = 0.0
+
+[models."ollama/gemma4:e4b"]
+provider = "ollama"
+model_name = "gemma4:e4b"
+preferred_edit_format = "search_replace"
+default_num_ctx = 8192
+temperature = 0.1
+supports_thinking = true
+default_thinking = false
+input_cost_per_1m_usd = 0.0
+cached_input_cost_per_1m_usd = 0.0
+output_cost_per_1m_usd = 0.0
+
+[models."ollama/gemma4:12b"]
+provider = "ollama"
+model_name = "gemma4:12b"
+preferred_edit_format = "search_replace"
+default_num_ctx = 8192
+temperature = 0.1
+supports_thinking = true
+default_thinking = false
+input_cost_per_1m_usd = 0.0
+cached_input_cost_per_1m_usd = 0.0
+output_cost_per_1m_usd = 0.0
+
+# --- Local Ollama Profiles (24 GB - 32 GB+ Tier) ---
+
+[models."ollama/devstral-small-2"]
+provider = "ollama"
+model_name = "devstral-small-2"
+preferred_edit_format = "search_replace"
+default_num_ctx = 16384
+temperature = 0.05
+supports_thinking = false
+default_thinking = false
+input_cost_per_1m_usd = 0.0
+cached_input_cost_per_1m_usd = 0.0
+output_cost_per_1m_usd = 0.0
+
+[models."ollama/qwen3-coder:30b"]
+provider = "ollama"
+model_name = "qwen3-coder:30b"
+preferred_edit_format = "search_replace"
+default_num_ctx = 16384
+temperature = 0.1
+supports_thinking = true
+default_thinking = false
+input_cost_per_1m_usd = 0.0
+cached_input_cost_per_1m_usd = 0.0
+output_cost_per_1m_usd = 0.0
+
+# --- Cloud Provider Reference Pricing ---
+
+[models."anthropic/claude-sonnet-4-5"]
+provider = "anthropic"
+model_name = "claude-sonnet-4-5"
+preferred_edit_format = "search_replace"
+default_num_ctx = 64000
+temperature = 0.1
+supports_thinking = true
+default_thinking = false
+input_cost_per_1m_usd = 3.00
+cached_input_cost_per_1m_usd = 0.30
+output_cost_per_1m_usd = 15.00
+
+[models."openai/gpt-4.1"]
+provider = "openai"
+model_name = "gpt-4.1"
+preferred_edit_format = "anchored_udiff"
+default_num_ctx = 64000
+temperature = 0.1
+supports_thinking = false
+default_thinking = false
+input_cost_per_1m_usd = 2.00
+cached_input_cost_per_1m_usd = 0.50
+output_cost_per_1m_usd = 8.00
+
+[models."gemini/gemini-2.5-pro"]
+provider = "gemini"
+model_name = "gemini-2.5-pro"
+preferred_edit_format = "search_replace"
+default_num_ctx = 64000
+temperature = 0.1
+supports_thinking = true
+default_thinking = false
+input_cost_per_1m_usd = 1.25
+cached_input_cost_per_1m_usd = 0.31
+output_cost_per_1m_usd = 10.00
+
+[models."deepseek/deepseek-chat"]
+provider = "openai"
+model_name = "deepseek-chat"
+preferred_edit_format = "search_replace"
+default_num_ctx = 64000
+temperature = 0.1
+supports_thinking = false
+default_thinking = false
+input_cost_per_1m_usd = 0.27
+cached_input_cost_per_1m_usd = 0.07
+output_cost_per_1m_usd = 1.10

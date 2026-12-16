@@ -1,0 +1,30 @@
+[package]
+name = "chamfer-swarm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Coordinator runtime, Unix Socket IPC bus, stateless code-gen pipeline, and DAG / Race / Pipe swarm schedulers."
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chamfer-context.workspace = true
+chamfer-core.workspace = true
+chamfer-llm.workspace = true
+chamfer-patch.workspace = true
+chamfer-sandbox.workspace = true
+chamfer-vcs.workspace = true
+chamfer-verify.workspace = true
+chrono.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

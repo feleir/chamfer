@@ -1,0 +1,26 @@
+[package]
+name = "chamfer-llm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Thin streaming LLM adapters (Ollama-first, OpenAI-compat, Anthropic, Gemini) with verbatim wire I/O capture and pricing."
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+chamfer-core.workspace = true
+chrono.workspace = true
+futures.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

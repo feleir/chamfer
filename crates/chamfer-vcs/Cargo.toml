@@ -1,0 +1,26 @@
+[package]
+name = "chamfer-vcs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Gitoxide repo inspection, Git Worktree lifecycle, 3-Tier AST workspace combiner, and extensible GitHub/GitLab/Custom Forges."
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+chamfer-core.workspace = true
+gix.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tree-sitter.workspace = true
+tree-sitter-python.workspace = true
+tree-sitter-rust.workspace = true
+

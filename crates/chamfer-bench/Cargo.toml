@@ -1,0 +1,26 @@
+[package]
+name = "chamfer-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tokenomics, RepoMap AST slicing, Swarm Race, and Longitudinal Dreaming A/B benchmark suite for Chamfer."
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chamfer-context.workspace = true
+chamfer-core.workspace = true
+chamfer-dream.workspace = true
+chamfer-llm.workspace = true
+chamfer-patch.workspace = true
+chamfer-sandbox.workspace = true
+chamfer-swarm.workspace = true
+chamfer-vcs.workspace = true
+chamfer-verify.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

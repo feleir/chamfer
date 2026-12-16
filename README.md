@@ -1,0 +1,82 @@
+# Chamfer
+
+**Chamfer** is an open-source, ultra-low-token, pure code-generation agentic harness written in **Rust**.
+
+Instead of treating the LLM as an operating system—stuffing 15,000+ tokens of JSON tool schemas, MCP catalogs, embedded skills, and append-only bash transcripts into every prompt—**Chamfer moves all deterministic mechanics into compiled Rust** and lets the LLM do strictly one thing: **emit surgical plain-text code edits**.
+
+---
+
+## Core Capabilities
+
+1. **Zero-Tool-Schema Token Minimalism:**
+   - Plain-text `SEARCH/REPLACE` and context-anchored Unified Diff protocols avoid the 15%–25% JSON escaping tax and coding accuracy degradation of tool-call wrappers.
+   - **Tree-sitter + Personalized PageRank (`petgraph`) RepoMap** and **AST Span Slicing** send only target symbol spans plus upstream type/function signatures—cutting input context tokens by **55%–80%**.
+   - **Stateless Bounded-Context Micro-Turns** scale linearly $O(N)$ instead of quadratically $O(N^2)$.
+2. **Multi-Window Visibility Without `tmux` or `zellij`:**
+   - Built-in **60fps Ratatui Binary Space Partitioning (BSP) Tiling Window Manager** (`--tui`) displaying live streaming diffs, pre-flight/post-turn token gauges, and unit-test badges for every swarm agent simultaneously.
+   - **Native OS Terminal Pop-Out Windows** (`[w]` key or `--os-windows`) spawning standalone Ghostty, WezTerm, Kitty, Alacritty, iTerm2, macOS `Terminal.app`, GNOME Terminal, or Windows Terminal windows synchronized over a local Unix Domain Socket (`.chamfer/run/<session>.sock`).
+3. **Unprivileged OS Kernel Sandboxing & Isolated Git Worktrees:**
+   - Every agent edits inside a dedicated, inspectable Git worktree folder (`.chamfer/worktrees/<session>/<agent>/`).
+   - Compiler and unit-test verification runs inside **macOS Seatbelt** or **Linux Landlock** kernel sandboxes denying network access, protecting `~/.ssh` / `~/.aws` / `~/.gnupg`, and locking `.git` metadata Read-Only (preventing `core.fsmonitor` / hook escapes).
+4. **Anti-Tampering Spec-Driven Development (SDD) & TDD Loop:**
+   - Supports `.spec.toml` and EARS `.spec.md` contracts (`chamfer spec`).
+   - Dual-Track **Red → Kernel-Locked Green** execution mounts standalone test files **Read-Only** at the OS sandbox boundary and hashes inline Rust `#[cfg(test)]` AST blocks so agents cannot weaken or delete assertions.
+   - Rust `cargo test` and Python `pytest` failure distillers compress 10,000-token logs into ~100-token assertion spans.
+5. **Zero-Chatter Swarms & 3-Tier Structural AST Merging:**
+   - **Contract DAG Swarms (`chamfer swarm dag`)** coordinate parallel subagents via typed file-ownership contracts rather than verbose group chat, then combine branches via **Tier-1 Git Merge → Tier-2 Pure-Rust Tree-sitter 3-Way AST Merge → Tier-3 Sandboxed Integrator**.
+   - **Multi-Model Tournament Races (`chamfer swarm race`)** pit multiple models (e.g. `ollama/qwen3.5:4b` vs `ollama/qwen3.5:9b` vs `ollama/gemma4:e4b`) against the same unit tests and select the lowest-token passing diff.
+6. **Offline Self-Improvement & "Dreaming" Daemon (`chamfer-dreamd`):**
+   - Active coding (**Wake**) passively logs episodes, context hit-rates, and human post-edit diffs into a SQLite WAL + Zstd content-addressed store.
+   - A separate background OS process **`chamfer-dreamd`** (`chamfer dream`) runs offline via local Ollama ($0.00 API cost) to perform **NREM Rule Consolidation** (strictly capped at **$\le 200$ tokens per file scope** with utility/decay eviction), **Context Diet PageRank Calibration**, and **REM Sandboxed Worktree Replay**, complete with 1-command rollback (`chamfer dream revert`).
+7. **Radical Token, Cost & Raw Wire I/O Transparency:**
+   - `<1ms` pre-flight BPE token breakdown bar (`Sys | Dream | RepoMap | Deps | Slices | Spec/UT`), exact cached/reasoning/code output accounting, USD + Cloud-Reference-Equivalent pricing, and a **Verbatim HTTP Wire I/O Inspector** (`[i]` in TUI or `chamfer ledger inspect <turn-id>`).
+8. **Ollama-First Multi-LLM, GitHub/GitLab Forges, Agent Skills & `lm-evaluation-harness`:**
+   - Native streaming adapters for **Ollama** (including Ollama 0.40+ `think` control & `prompt_eval_cached_count`), **OpenAI-compatible** (`vLLM`, `llama.cpp`, `OpenRouter`, `DeepSeek`, `OpenAI`), **Anthropic** (with `cache_control`), and **Google Gemini**.
+   - Extensible `VcsForge` trait supporting **GitHub**, **GitLab**, and **Custom TOML CLI Forges**, embedding collapsible **Token & Verification Receipts** into PRs/MRs.
+   - Bundled open-standard **`SKILL.md`** packages (`chamfer skill install`) + headless JSON/NDJSON receipts (`chamfer exec --output json`) so external orchestrator agents can invoke Chamfer directly.
+   - Built-in **`EleutherAI/lm-evaluation-harness`** OpenAI-compatible proxy (`chamfer serve`).
+
+---
+
+## Quickstart
+
+```bash
+# Build release binaries (`chamfer` and `chamfer-dreamd`)
+cargo build --release
+
+# Inspect local Ollama models (VRAM, MLX/GGUF runner, thinking support) & profiles
+./target/release/chamfer models
+
+# Run a surgical code-generation task in a sandboxed Git worktree
+./target/release/chamfer run "Add saturating_mul helper and unit test" --model ollama/qwen3.5:9b
+
+# Headless JSON mode for external AI agents & CI pipelines
+./target/release/chamfer exec --prompt "Implement clamp_u32" --files src/lib.rs --output json
+
+# Multi-model Tournament Race across isolated sandboxed Git worktrees
+./target/release/chamfer swarm race \
+  --models ollama/qwen3.5:4b,ollama/qwen3.5:9b \
+  --prompt "Implement binary_search" \
+  --files src/lib.rs
+
+# Install bundled SKILL.md skills into .agents/skills/
+./target/release/chamfer skill install
+
+# Run offline Dreaming self-improvement consolidation
+./target/release/chamfer dream run --model ollama/qwen3.5:4b
+
+# Audit cumulative Tokenomics and verbatim HTTP wire payloads
+./target/release/chamfer ledger stats
+./target/release/chamfer ledger turns
+```
+
+## Evaluating with `EleutherAI/lm-evaluation-harness`
+
+```bash
+chmod +x eval/lm_eval/run_lm_eval_ab.sh
+./eval/lm_eval/run_lm_eval_ab.sh qwen3.5:4b mbpp 25
+```
+
+## License
+
+Dual-licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.

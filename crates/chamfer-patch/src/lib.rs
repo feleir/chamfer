@@ -1,0 +1,102 @@
+pub mod formats;
+pub mod syntax;
+
+pub use formats::{
+    AppliedPatchSet, DiffLine, FileEditOperation, apply_operation_to_buffer,
+    commit_patch_set_to_disk, parse_anchored_udiff, parse_edits, parse_search_replace,
+    parse_whole_file, stage_operations_on_worktree, system_contract_for,
+};
+pub use syntax::{SyntaxDiagnostic, validate_file_syntax};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chamfer_core::EditFormatKind;
+    use proptest::prelude::*;
+
+    #[test]
+    fn system_contracts_respect_zero_bloat_word_ceiling() {
+        for fmt in [
+            EditFormatKind::SearchReplace,
+            EditFormatKind::AnchoredUdiff,
+            EditFormatKind::WholeFile,
+        ] {
+            let prompt = system_contract_for(fmt);
+            let words = prompt.split_whitespace().count();
+            assert!(
+                words <= 70,
+                "system contract for {fmt} grew too large ({words} words)"
+            );
+            assert!(!prompt.contains("\"properties\""));
+        }
+    }
+
+    #[test]
+    fn fuzzy_indentation_search_replace_preserves_target_indent() {
+        let existing = "impl Calculator {\n    pub fn compute(&self, x: i32) -> i32 {\n        let y = x + 1;\n        y\n    }\n}\n";
+        // LLM emitted SEARCH/REPLACE shifted left by 4 spaces!
+        let llm_out = r#"src/calc.rs
+<<<<<<< SEARCH
+pub fn compute(&self, x: i32) -> i32 {
+    let y = x + 1;
+    y
+}
+=======
+pub fn compute(&self, x: i32) -> i32 {
+    let y = x.saturating_add(2);
+    y * 2
+}
+>>>>>>> REPLACE
+"#;
+        let ops = parse_edits(llm_out, EditFormatKind::SearchReplace, None).unwrap();
+        assert_eq!(ops.len(), 1);
+        let patched = apply_operation_to_buffer(Some(existing), &ops[0]).unwrap();
+        assert!(patched.contains("    pub fn compute(&self, x: i32) -> i32 {"));
+        assert!(patched.contains("        let y = x.saturating_add(2);"));
+        assert!(validate_file_syntax("src/calc.rs", &patched).is_empty());
+    }
+
+    #[test]
+    fn anchored_udiff_ignores_drifted_line_numbers() {
+        let existing = "fn a() {}\nfn b() {\n    println!(\"old\");\n}\nfn c() {}\n";
+        // Line numbers @@ -99,3 +99,3 @@ are completely wrong, as LLMs often emit,
+        // but context anchoring still applies cleanly!
+        let udiff = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -99,3 +99,3 @@\n fn b() {\n-    println!(\"old\");\n+    println!(\"new\");\n }\n";
+        let ops = parse_edits(udiff, EditFormatKind::AnchoredUdiff, None).unwrap();
+        let patched = apply_operation_to_buffer(Some(existing), &ops[0]).unwrap();
+        assert!(patched.contains("println!(\"new\");"));
+        assert!(validate_file_syntax("src/lib.rs", &patched).is_empty());
+    }
+
+    #[test]
+    fn treesitter_syntax_gate_catches_broken_rust_and_python() {
+        let broken_rs = "pub fn broken(x: i32) -> i32 {\n    x + 1\n"; // missing `}`
+        let diags_rs = validate_file_syntax("src/main.rs", broken_rs);
+        assert!(!diags_rs.is_empty());
+
+        let valid_py = "def greet(name: str) -> str:\n    return f'hello {name}'\n";
+        assert!(validate_file_syntax("app.py", valid_py).is_empty());
+
+        let broken_py = "def greet(name: str)\n    return name\n"; // missing `:`
+        assert!(!validate_file_syntax("app.py", broken_py).is_empty());
+    }
+
+    proptest! {
+        #[test]
+        fn exact_search_replace_roundtrip(
+            prefix in "[a-zA-Z0-9_ ]{1,30}",
+            target in "[a-zA-Z0-9_]{3,20}",
+            replacement in "[a-zA-Z0-9_]{3,20}",
+            suffix in "[a-zA-Z0-9_ ]{1,30}",
+        ) {
+            let doc = format!("{prefix}\nfn target_fn() {{ let v = \"{target}\"; }}\n{suffix}\n");
+            let op = FileEditOperation::SearchReplace {
+                file_path: "src/prop.rs".into(),
+                search: format!("fn target_fn() {{ let v = \"{target}\"; }}"),
+                replace: format!("fn target_fn() {{ let v = \"{replacement}\"; }}"),
+            };
+            let updated = apply_operation_to_buffer(Some(&doc), &op).unwrap();
+            prop_assert!(updated.contains(&replacement));
+        }
+    }
+}

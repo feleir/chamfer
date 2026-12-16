@@ -1,0 +1,329 @@
+use crate::pricing::PricingRegistry;
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use chamfer_core::{
+    GenerateRequest, GenerateResponse, LlmProvider, MessageRole, ModelInfo, RawWireExchange,
+    StreamCallback, StreamChunk, ThinkingMode, TokenUsage,
+};
+use chrono::Utc;
+use futures::StreamExt;
+use reqwest::Client;
+use serde::Deserialize;
+use std::time::Instant;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OllamaRunningModel {
+    pub name: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub size_vram: u64,
+}
+
+/// First-class native Ollama streaming adapter (supports Ollama 0.40+ MLX/GGUF `think` control,
+/// `prompt_eval_cached_count`, `/api/tags` capabilities, `/api/ps` VRAM telemetry, and raw wire capture).
+#[derive(Clone)]
+pub struct OllamaProvider {
+    client: Client,
+    base_url: String,
+    pricing: PricingRegistry,
+}
+
+impl OllamaProvider {
+    pub fn new(base_url: Option<String>, pricing: PricingRegistry) -> Self {
+        let env_url = std::env::var("OLLAMA_HOST").ok().map(|h| {
+            if h.starts_with("http://") || h.starts_with("https://") {
+                h
+            } else {
+                format!("http://{h}")
+            }
+        });
+        let resolved = base_url
+            .or(env_url)
+            .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
+        Self {
+            client: Client::new(),
+            base_url: resolved.trim_end_matches('/').to_string(),
+            pricing,
+        }
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub async fn running_models(&self) -> Result<Vec<OllamaRunningModel>> {
+        let url = format!("{}/api/ps", self.base_url);
+        let resp: serde_json::Value = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .context("failed connecting to Ollama /api/ps")?
+            .error_for_status()?
+            .json()
+            .await?;
+        let list = resp["models"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(list)
+    }
+}
+
+#[async_trait]
+impl LlmProvider for OllamaProvider {
+    fn provider_name(&self) -> &'static str {
+        "ollama"
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelInfo>> {
+        let url = format!("{}/api/tags", self.base_url);
+        let resp: serde_json::Value = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .with_context(|| format!("failed querying Ollama at {url}"))?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        let mut models = Vec::new();
+        if let Some(arr) = resp["models"].as_array() {
+            for item in arr {
+                let id = item["name"].as_str().unwrap_or_default().to_string();
+                let size_bytes = item["size"].as_u64();
+                let runner = item["details"]["runner"].as_str().map(ToString::to_string);
+                let supports_thinking = item["capabilities"]
+                    .as_array()
+                    .map(|caps| caps.iter().any(|c| c.as_str() == Some("thinking")))
+                    .unwrap_or(false);
+                models.push(ModelInfo {
+                    id,
+                    provider: "ollama".into(),
+                    size_bytes,
+                    context_length: None,
+                    supports_thinking,
+                    runner,
+                });
+            }
+        }
+        Ok(models)
+    }
+
+    async fn stream_generate(
+        &self,
+        req: GenerateRequest,
+        mut on_chunk: StreamCallback,
+    ) -> Result<GenerateResponse> {
+        let endpoint = format!("{}/api/chat", self.base_url);
+        let (_, model_tag) = PricingRegistry::split_model_spec(&req.model);
+
+        let messages: Vec<serde_json::Value> = req
+            .messages
+            .iter()
+            .map(|m| {
+                let role = match m.role {
+                    MessageRole::System => "system",
+                    MessageRole::User => "user",
+                    MessageRole::Assistant => "assistant",
+                };
+                serde_json::json!({ "role": role, "content": m.content })
+            })
+            .collect();
+
+        let mut options = serde_json::json!({
+            "temperature": req.temperature,
+            "num_ctx": req.num_ctx,
+        });
+        if let Some(max_tok) = req.max_output_tokens {
+            options["num_predict"] = serde_json::json!(max_tok);
+        }
+
+        let mut body = serde_json::json!({
+            "model": model_tag,
+            "messages": messages,
+            "stream": true,
+            "options": options,
+        });
+        match req.thinking {
+            ThinkingMode::Off => {
+                body["think"] = serde_json::json!(false);
+            }
+            ThinkingMode::On => {
+                body["think"] = serde_json::json!(true);
+            }
+            ThinkingMode::Auto => {}
+        }
+
+        let request_payload = serde_json::to_string_pretty(&body)?;
+        let timestamp_utc = Utc::now().to_rfc3339();
+        let started = Instant::now();
+
+        let resp = self
+            .client
+            .post(&endpoint)
+            .header("Content-Type", "application/json")
+            .body(request_payload.clone())
+            .send()
+            .await
+            .with_context(|| format!("failed connecting to Ollama {endpoint}"))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_text = resp.text().await.unwrap_or_default();
+            bail!("Ollama /api/chat HTTP {status}: {err_text}");
+        }
+
+        let mut byte_stream = resp.bytes_stream();
+        let mut line_buf = String::new();
+        let mut raw_wire_response = String::new();
+        let mut content_acc = String::new();
+        let mut thinking_acc = String::new();
+
+        let mut prompt_eval_count = 0u32;
+        let mut prompt_eval_cached_count = 0u32;
+        let mut eval_count = 0u32;
+        let mut prefill_duration_ms = 0u64;
+        let mut eval_duration_ms = 0u64;
+
+        while let Some(chunk_res) = byte_stream.next().await {
+            let bytes = chunk_res.context("error reading Ollama NDJSON stream")?;
+            let text = String::from_utf8_lossy(&bytes);
+            line_buf.push_str(&text);
+
+            while let Some(nl_pos) = line_buf.find('\n') {
+                let line: String = line_buf.drain(..=nl_pos).collect();
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                raw_wire_response.push_str(trimmed);
+                raw_wire_response.push('\n');
+
+                let frame: serde_json::Value = serde_json::from_str(trimmed)
+                    .with_context(|| format!("invalid NDJSON from Ollama: {trimmed}"))?;
+
+                if let Some(err) = frame["error"].as_str() {
+                    bail!("Ollama stream error: {err}");
+                }
+
+                if let Some(think_delta) = frame["message"]["thinking"].as_str()
+                    && !think_delta.is_empty()
+                {
+                    thinking_acc.push_str(think_delta);
+                    on_chunk(StreamChunk::ThinkingDelta(think_delta.to_string()));
+                }
+
+                if let Some(content_delta) = frame["message"]["content"].as_str()
+                    && !content_delta.is_empty()
+                {
+                    content_acc.push_str(content_delta);
+                    on_chunk(StreamChunk::ContentDelta(content_delta.to_string()));
+                }
+
+                if frame["done"].as_bool().unwrap_or(false) {
+                    prompt_eval_count = frame["prompt_eval_count"].as_u64().unwrap_or(0) as u32;
+                    prompt_eval_cached_count =
+                        frame["prompt_eval_cached_count"].as_u64().unwrap_or(0) as u32;
+                    eval_count = frame["eval_count"].as_u64().unwrap_or(0) as u32;
+                    prefill_duration_ms =
+                        frame["prompt_eval_duration"].as_u64().unwrap_or(0) / 1_000_000;
+                    eval_duration_ms = frame["eval_duration"].as_u64().unwrap_or(0) / 1_000_000;
+                }
+            }
+        }
+
+        // Also split inline `<think>...</think>` blocks if a custom model emitted inline tags
+        let (final_thinking, final_content) =
+            split_inline_think_tags(thinking_acc, content_acc);
+
+        let (reasoning_tokens, code_output_tokens) =
+            partition_output_tokens(eval_count, &final_thinking, &final_content);
+
+        if eval_duration_ms == 0 {
+            eval_duration_ms = started.elapsed().as_millis() as u64;
+        }
+
+        let full_spec = format!("ollama/{model_tag}");
+        let (cost_usd, cloud_equiv_usd) = self.pricing.compute_costs(
+            &full_spec,
+            prompt_eval_count,
+            prompt_eval_cached_count,
+            eval_count,
+        );
+
+        let usage = TokenUsage {
+            input_tokens: prompt_eval_count,
+            cached_input_tokens: prompt_eval_cached_count,
+            reasoning_tokens,
+            code_output_tokens,
+            prefill_duration_ms,
+            eval_duration_ms,
+            cost_usd,
+            cloud_equiv_usd,
+            accepted_diff_tokens: 0,
+        };
+        let wire = RawWireExchange {
+            provider: "ollama".into(),
+            model: model_tag,
+            endpoint,
+            request_payload,
+            response_payload: raw_wire_response,
+            timestamp_utc,
+        };
+        let response = GenerateResponse {
+            content: final_content,
+            thinking: final_thinking,
+            usage,
+            wire,
+        };
+        on_chunk(StreamChunk::Finished(Box::new(response.clone())));
+        Ok(response)
+    }
+}
+
+pub(crate) fn split_inline_think_tags(
+    mut existing_thinking: String,
+    content: String,
+) -> (String, String) {
+    if let Some(start) = content.find("<think>")
+        && let Some(end) = content.find("</think>")
+        && end > start
+    {
+        let inner = &content[start + 7..end];
+        if !existing_thinking.is_empty() {
+            existing_thinking.push('\n');
+        }
+        existing_thinking.push_str(inner.trim());
+        let mut cleaned = String::new();
+        cleaned.push_str(&content[..start]);
+        cleaned.push_str(&content[end + 8..]);
+        return (existing_thinking, cleaned.trim_start().to_string());
+    }
+    (existing_thinking, content)
+}
+
+pub(crate) fn partition_output_tokens(
+    total_eval_tokens: u32,
+    thinking: &str,
+    content: &str,
+) -> (u32, u32) {
+    if thinking.is_empty() {
+        return (0, total_eval_tokens);
+    }
+    if content.is_empty() {
+        return (total_eval_tokens, 0);
+    }
+    let t_chars = thinking.len() as f64;
+    let c_chars = content.len() as f64;
+    let ratio = t_chars / (t_chars + c_chars);
+    let reason = ((total_eval_tokens as f64) * ratio).round() as u32;
+    let code = total_eval_tokens.saturating_sub(reason);
+    (reason, code)
+}

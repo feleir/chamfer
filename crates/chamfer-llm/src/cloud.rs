@@ -1,0 +1,677 @@
+use crate::ollama::{partition_output_tokens, split_inline_think_tags};
+use crate::pricing::PricingRegistry;
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use chamfer_core::{
+    GenerateRequest, GenerateResponse, LlmProvider, MessageRole, ModelInfo, RawWireExchange,
+    StreamCallback, StreamChunk, TokenUsage,
+};
+use chrono::Utc;
+use futures::StreamExt;
+use reqwest::Client;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+/// OpenAI-compatible SSE Streaming Adapter (supports OpenAI, OpenRouter, DeepSeek, Groq, vLLM, llama.cpp, LM Studio).
+#[derive(Clone)]
+pub struct OpenAiCompatProvider {
+    client: Client,
+    provider_label: &'static str,
+    base_url: String,
+    api_key: Option<String>,
+    pricing: PricingRegistry,
+}
+
+impl OpenAiCompatProvider {
+    pub fn new(
+        provider_label: &'static str,
+        base_url: impl Into<String>,
+        api_key: Option<String>,
+        pricing: PricingRegistry,
+    ) -> Self {
+        Self {
+            client: Client::new(),
+            provider_label,
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            api_key,
+            pricing,
+        }
+    }
+}
+
+#[async_trait]
+impl LlmProvider for OpenAiCompatProvider {
+    fn provider_name(&self) -> &'static str {
+        self.provider_label
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelInfo>> {
+        let url = format!("{}/models", self.base_url);
+        let mut req = self.client.get(&url);
+        if let Some(ref key) = self.api_key {
+            req = req.bearer_auth(key);
+        }
+        let resp: serde_json::Value = req.send().await?.error_for_status()?.json().await?;
+        let list = resp["data"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .map(|m| ModelInfo {
+                        id: m["id"].as_str().unwrap_or_default().to_string(),
+                        provider: self.provider_label.into(),
+                        size_bytes: None,
+                        context_length: None,
+                        supports_thinking: false,
+                        runner: None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(list)
+    }
+
+    async fn stream_generate(
+        &self,
+        req: GenerateRequest,
+        mut on_chunk: StreamCallback,
+    ) -> Result<GenerateResponse> {
+        let endpoint = format!("{}/chat/completions", self.base_url);
+        let (_, model_name) = PricingRegistry::split_model_spec(&req.model);
+
+        let messages: Vec<serde_json::Value> = req
+            .messages
+            .iter()
+            .map(|m| {
+                let role = match m.role {
+                    MessageRole::System => "system",
+                    MessageRole::User => "user",
+                    MessageRole::Assistant => "assistant",
+                };
+                serde_json::json!({ "role": role, "content": m.content })
+            })
+            .collect();
+
+        let mut payload = serde_json::json!({
+            "model": model_name,
+            "messages": messages,
+            "temperature": req.temperature,
+            "stream": true,
+            "stream_options": { "include_usage": true },
+        });
+        if let Some(max_tok) = req.max_output_tokens {
+            payload["max_tokens"] = serde_json::json!(max_tok);
+        }
+
+        let request_payload = serde_json::to_string_pretty(&payload)?;
+        let timestamp_utc = Utc::now().to_rfc3339();
+        let started = Instant::now();
+
+        let mut builder = self
+            .client
+            .post(&endpoint)
+            .header("Content-Type", "application/json")
+            .body(request_payload.clone());
+        if let Some(ref key) = self.api_key {
+            builder = builder.bearer_auth(key);
+        }
+
+        let resp = builder.send().await?;
+        if !resp.status().is_success() {
+            bail!(
+                "{} HTTP {}: {}",
+                self.provider_label,
+                resp.status(),
+                resp.text().await.unwrap_or_default()
+            );
+        }
+
+        let mut stream = resp.bytes_stream();
+        let mut line_buf = String::new();
+        let mut raw_wire = String::new();
+        let mut content_acc = String::new();
+        let mut thinking_acc = String::new();
+        let mut input_tokens = 0u32;
+        let mut cached_input_tokens = 0u32;
+        let mut output_tokens = 0u32;
+
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk?;
+            line_buf.push_str(&String::from_utf8_lossy(&bytes));
+            while let Some(nl) = line_buf.find('\n') {
+                let line: String = line_buf.drain(..=nl).collect();
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                raw_wire.push_str(trimmed);
+                raw_wire.push('\n');
+                let Some(data) = trimmed.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data == "[DONE]" {
+                    continue;
+                }
+                if let Ok(frame) = serde_json::from_str::<serde_json::Value>(data) {
+                    if let Some(r_delta) =
+                        frame["choices"][0]["delta"]["reasoning_content"].as_str()
+                        && !r_delta.is_empty()
+                    {
+                        thinking_acc.push_str(r_delta);
+                        on_chunk(StreamChunk::ThinkingDelta(r_delta.to_string()));
+                    }
+                    if let Some(c_delta) = frame["choices"][0]["delta"]["content"].as_str()
+                        && !c_delta.is_empty()
+                    {
+                        content_acc.push_str(c_delta);
+                        on_chunk(StreamChunk::ContentDelta(c_delta.to_string()));
+                    }
+                    if let Some(u) = frame.get("usage")
+                        && !u.is_null()
+                    {
+                        input_tokens = u["prompt_tokens"].as_u64().unwrap_or(0) as u32;
+                        cached_input_tokens = u["prompt_tokens_details"]["cached_tokens"]
+                            .as_u64()
+                            .unwrap_or(0) as u32;
+                        output_tokens = u["completion_tokens"].as_u64().unwrap_or(0) as u32;
+                    }
+                }
+            }
+        }
+
+        let (final_thinking, final_content) = split_inline_think_tags(thinking_acc, content_acc);
+        let (reasoning_tokens, code_output_tokens) =
+            partition_output_tokens(output_tokens, &final_thinking, &final_content);
+        let spec = format!("{}/{model_name}", self.provider_label);
+        let (cost_usd, cloud_equiv_usd) =
+            self.pricing
+                .compute_costs(&spec, input_tokens, cached_input_tokens, output_tokens);
+
+        let response = GenerateResponse {
+            content: final_content,
+            thinking: final_thinking,
+            usage: TokenUsage {
+                input_tokens,
+                cached_input_tokens,
+                reasoning_tokens,
+                code_output_tokens,
+                prefill_duration_ms: 0,
+                eval_duration_ms: started.elapsed().as_millis() as u64,
+                cost_usd,
+                cloud_equiv_usd,
+                accepted_diff_tokens: 0,
+            },
+            wire: RawWireExchange {
+                provider: self.provider_label.into(),
+                model: model_name,
+                endpoint,
+                request_payload,
+                response_payload: raw_wire,
+                timestamp_utc,
+            },
+        };
+        on_chunk(StreamChunk::Finished(Box::new(response.clone())));
+        Ok(response)
+    }
+}
+
+/// Native Anthropic Messages API Adapter with automatic `cache_control` blocks and prompt-cache token accounting.
+#[derive(Clone)]
+pub struct AnthropicProvider {
+    client: Client,
+    api_base: String,
+    api_key: String,
+    pricing: PricingRegistry,
+}
+
+impl AnthropicProvider {
+    pub fn new(api_key: String, api_base: Option<String>, pricing: PricingRegistry) -> Self {
+        Self {
+            client: Client::new(),
+            api_base: api_base
+                .unwrap_or_else(|| "https://api.anthropic.com/v1".into())
+                .trim_end_matches('/')
+                .to_string(),
+            api_key,
+            pricing,
+        }
+    }
+}
+
+#[async_trait]
+impl LlmProvider for AnthropicProvider {
+    fn provider_name(&self) -> &'static str {
+        "anthropic"
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelInfo>> {
+        Ok(vec![ModelInfo {
+            id: "claude-sonnet-4-5".into(),
+            provider: "anthropic".into(),
+            size_bytes: None,
+            context_length: Some(200_000),
+            supports_thinking: true,
+            runner: None,
+        }])
+    }
+
+    async fn stream_generate(
+        &self,
+        req: GenerateRequest,
+        mut on_chunk: StreamCallback,
+    ) -> Result<GenerateResponse> {
+        let endpoint = format!("{}/messages", self.api_base);
+        let (_, model_name) = PricingRegistry::split_model_spec(&req.model);
+
+        let mut system_blocks = Vec::new();
+        let mut chat_messages = Vec::new();
+        for m in &req.messages {
+            match m.role {
+                MessageRole::System => {
+                    system_blocks.push(serde_json::json!({
+                        "type": "text",
+                        "text": m.content,
+                        "cache_control": { "type": "ephemeral" }
+                    }));
+                }
+                MessageRole::User | MessageRole::Assistant => {
+                    let role = if m.role == MessageRole::User {
+                        "user"
+                    } else {
+                        "assistant"
+                    };
+                    let mut block = serde_json::json!({ "type": "text", "text": m.content });
+                    if m.cacheable {
+                        block["cache_control"] = serde_json::json!({ "type": "ephemeral" });
+                    }
+                    chat_messages.push(serde_json::json!({
+                        "role": role,
+                        "content": [block]
+                    }));
+                }
+            }
+        }
+
+        let payload = serde_json::json!({
+            "model": model_name,
+            "max_tokens": req.max_output_tokens.unwrap_or(4096),
+            "temperature": req.temperature,
+            "system": system_blocks,
+            "messages": chat_messages,
+            "stream": true,
+        });
+        let request_payload = serde_json::to_string_pretty(&payload)?;
+        let timestamp_utc = Utc::now().to_rfc3339();
+        let started = Instant::now();
+
+        let resp = self
+            .client
+            .post(&endpoint)
+            .header("x-api-key", &self.api_key)
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .body(request_payload.clone())
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            bail!(
+                "Anthropic HTTP {}: {}",
+                resp.status(),
+                resp.text().await.unwrap_or_default()
+            );
+        }
+
+        let mut stream = resp.bytes_stream();
+        let mut line_buf = String::new();
+        let mut raw_wire = String::new();
+        let mut content_acc = String::new();
+        let mut thinking_acc = String::new();
+        let mut input_tokens = 0u32;
+        let mut cached_input_tokens = 0u32;
+        let mut output_tokens = 0u32;
+
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk?;
+            line_buf.push_str(&String::from_utf8_lossy(&bytes));
+            while let Some(nl) = line_buf.find('\n') {
+                let line: String = line_buf.drain(..=nl).collect();
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                raw_wire.push_str(trimmed);
+                raw_wire.push('\n');
+                if let Some(data) = trimmed.strip_prefix("data:")
+                    && let Ok(frame) = serde_json::from_str::<serde_json::Value>(data.trim())
+                {
+                    match frame["type"].as_str().unwrap_or("") {
+                        "message_start" => {
+                            let u = &frame["message"]["usage"];
+                            let uncached = u["input_tokens"].as_u64().unwrap_or(0) as u32;
+                            let cache_read =
+                                u["cache_read_input_tokens"].as_u64().unwrap_or(0) as u32;
+                            let cache_create =
+                                u["cache_creation_input_tokens"].as_u64().unwrap_or(0) as u32;
+                            input_tokens = uncached + cache_read + cache_create;
+                            cached_input_tokens = cache_read;
+                        }
+                        "content_block_delta" => {
+                            if let Some(txt) = frame["delta"]["text"].as_str() {
+                                content_acc.push_str(txt);
+                                on_chunk(StreamChunk::ContentDelta(txt.to_string()));
+                            }
+                            if let Some(th) = frame["delta"]["thinking"].as_str() {
+                                thinking_acc.push_str(th);
+                                on_chunk(StreamChunk::ThinkingDelta(th.to_string()));
+                            }
+                        }
+                        "message_delta" => {
+                            output_tokens =
+                                frame["usage"]["output_tokens"].as_u64().unwrap_or(0) as u32;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let (reason_tok, code_tok) =
+            partition_output_tokens(output_tokens, &thinking_acc, &content_acc);
+        let spec = format!("anthropic/{model_name}");
+        let (cost_usd, cloud_equiv_usd) =
+            self.pricing
+                .compute_costs(&spec, input_tokens, cached_input_tokens, output_tokens);
+
+        let response = GenerateResponse {
+            content: content_acc,
+            thinking: thinking_acc,
+            usage: TokenUsage {
+                input_tokens,
+                cached_input_tokens,
+                reasoning_tokens: reason_tok,
+                code_output_tokens: code_tok,
+                prefill_duration_ms: 0,
+                eval_duration_ms: started.elapsed().as_millis() as u64,
+                cost_usd,
+                cloud_equiv_usd,
+                accepted_diff_tokens: 0,
+            },
+            wire: RawWireExchange {
+                provider: "anthropic".into(),
+                model: model_name,
+                endpoint,
+                request_payload,
+                response_payload: raw_wire,
+                timestamp_utc,
+            },
+        };
+        on_chunk(StreamChunk::Finished(Box::new(response.clone())));
+        Ok(response)
+    }
+}
+
+/// Native Google Gemini Streaming Adapter with `usageMetadata` & cached-token accounting.
+#[derive(Clone)]
+pub struct GeminiProvider {
+    client: Client,
+    api_base: String,
+    api_key: String,
+    pricing: PricingRegistry,
+}
+
+impl GeminiProvider {
+    pub fn new(api_key: String, api_base: Option<String>, pricing: PricingRegistry) -> Self {
+        Self {
+            client: Client::new(),
+            api_base: api_base
+                .unwrap_or_else(|| "https://generativelanguage.googleapis.com/v1beta".into())
+                .trim_end_matches('/')
+                .to_string(),
+            api_key,
+            pricing,
+        }
+    }
+}
+
+#[async_trait]
+impl LlmProvider for GeminiProvider {
+    fn provider_name(&self) -> &'static str {
+        "gemini"
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelInfo>> {
+        Ok(vec![ModelInfo {
+            id: "gemini-2.5-pro".into(),
+            provider: "gemini".into(),
+            size_bytes: None,
+            context_length: Some(1_000_000),
+            supports_thinking: true,
+            runner: None,
+        }])
+    }
+
+    async fn stream_generate(
+        &self,
+        req: GenerateRequest,
+        mut on_chunk: StreamCallback,
+    ) -> Result<GenerateResponse> {
+        let (_, model_name) = PricingRegistry::split_model_spec(&req.model);
+        let endpoint = format!(
+            "{}/models/{model_name}:streamGenerateContent?alt=sse",
+            self.api_base
+        );
+
+        let mut system_text = String::new();
+        let mut contents = Vec::new();
+        for m in &req.messages {
+            match m.role {
+                MessageRole::System => {
+                    if !system_text.is_empty() {
+                        system_text.push('\n');
+                    }
+                    system_text.push_str(&m.content);
+                }
+                MessageRole::User | MessageRole::Assistant => {
+                    let role = if m.role == MessageRole::User {
+                        "user"
+                    } else {
+                        "model"
+                    };
+                    contents.push(serde_json::json!({
+                        "role": role,
+                        "parts": [{ "text": m.content }]
+                    }));
+                }
+            }
+        }
+
+        let mut payload = serde_json::json!({
+            "contents": contents,
+            "generationConfig": {
+                "temperature": req.temperature,
+            }
+        });
+        if !system_text.is_empty() {
+            payload["systemInstruction"] = serde_json::json!({
+                "parts": [{ "text": system_text }]
+            });
+        }
+        let request_payload = serde_json::to_string_pretty(&payload)?;
+        let timestamp_utc = Utc::now().to_rfc3339();
+        let started = Instant::now();
+
+        let resp = self
+            .client
+            .post(&endpoint)
+            .header("x-goog-api-key", &self.api_key)
+            .header("content-type", "application/json")
+            .body(request_payload.clone())
+            .send()
+            .await
+            .context("failed connecting to Gemini API")?;
+
+        if !resp.status().is_success() {
+            bail!(
+                "Gemini HTTP {}: {}",
+                resp.status(),
+                resp.text().await.unwrap_or_default()
+            );
+        }
+
+        let mut stream = resp.bytes_stream();
+        let mut line_buf = String::new();
+        let mut raw_wire = String::new();
+        let mut content_acc = String::new();
+        let mut thinking_acc = String::new();
+        let mut input_tokens = 0u32;
+        let mut cached_input_tokens = 0u32;
+        let mut thoughts_tokens = 0u32;
+        let mut candidate_tokens = 0u32;
+
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk?;
+            line_buf.push_str(&String::from_utf8_lossy(&bytes));
+            while let Some(nl) = line_buf.find('\n') {
+                let line: String = line_buf.drain(..=nl).collect();
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                raw_wire.push_str(trimmed);
+                raw_wire.push('\n');
+                if let Some(data) = trimmed.strip_prefix("data:")
+                    && let Ok(frame) = serde_json::from_str::<serde_json::Value>(data.trim())
+                {
+                    if let Some(parts) = frame["candidates"][0]["content"]["parts"].as_array() {
+                        for p in parts {
+                            let txt = p["text"].as_str().unwrap_or("");
+                            if p["thought"].as_bool().unwrap_or(false) {
+                                thinking_acc.push_str(txt);
+                                on_chunk(StreamChunk::ThinkingDelta(txt.to_string()));
+                            } else if !txt.is_empty() {
+                                content_acc.push_str(txt);
+                                on_chunk(StreamChunk::ContentDelta(txt.to_string()));
+                            }
+                        }
+                    }
+                    let meta = &frame["usageMetadata"];
+                    if !meta.is_null() {
+                        input_tokens = meta["promptTokenCount"].as_u64().unwrap_or(0) as u32;
+                        cached_input_tokens =
+                            meta["cachedContentTokenCount"].as_u64().unwrap_or(0) as u32;
+                        thoughts_tokens = meta["thoughtsTokenCount"].as_u64().unwrap_or(0) as u32;
+                        candidate_tokens =
+                            meta["candidatesTokenCount"].as_u64().unwrap_or(0) as u32;
+                    }
+                }
+            }
+        }
+
+        let total_out = thoughts_tokens + candidate_tokens;
+        let spec = format!("gemini/{model_name}");
+        let (cost_usd, cloud_equiv_usd) =
+            self.pricing
+                .compute_costs(&spec, input_tokens, cached_input_tokens, total_out);
+
+        let response = GenerateResponse {
+            content: content_acc,
+            thinking: thinking_acc,
+            usage: TokenUsage {
+                input_tokens,
+                cached_input_tokens,
+                reasoning_tokens: thoughts_tokens,
+                code_output_tokens: candidate_tokens,
+                prefill_duration_ms: 0,
+                eval_duration_ms: started.elapsed().as_millis() as u64,
+                cost_usd,
+                cloud_equiv_usd,
+                accepted_diff_tokens: 0,
+            },
+            wire: RawWireExchange {
+                provider: "gemini".into(),
+                model: model_name,
+                endpoint: "generativelanguage.googleapis.com/v1beta".into(),
+                request_payload,
+                response_payload: raw_wire,
+                timestamp_utc,
+            },
+        };
+        on_chunk(StreamChunk::Finished(Box::new(response.clone())));
+        Ok(response)
+    }
+}
+
+/// Deterministic Mock Provider for fast unit tests and CI simulations.
+#[derive(Clone)]
+pub struct MockLlmProvider {
+    scripted_outputs: Arc<Mutex<Vec<String>>>,
+}
+
+impl MockLlmProvider {
+    pub fn with_outputs(outputs: Vec<String>) -> Self {
+        Self {
+            scripted_outputs: Arc::new(Mutex::new(outputs)),
+        }
+    }
+}
+
+#[async_trait]
+impl LlmProvider for MockLlmProvider {
+    fn provider_name(&self) -> &'static str {
+        "mock"
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelInfo>> {
+        Ok(vec![ModelInfo {
+            id: "mock-coder".into(),
+            provider: "mock".into(),
+            size_bytes: None,
+            context_length: Some(8192),
+            supports_thinking: false,
+            runner: Some("deterministic".into()),
+        }])
+    }
+
+    async fn stream_generate(
+        &self,
+        req: GenerateRequest,
+        mut on_chunk: StreamCallback,
+    ) -> Result<GenerateResponse> {
+        let content = {
+            let mut guard = self.scripted_outputs.lock().unwrap();
+            if guard.is_empty() {
+                String::new()
+            } else {
+                guard.remove(0)
+            }
+        };
+        on_chunk(StreamChunk::ContentDelta(content.clone()));
+        let req_str = serde_json::to_string(&req)?;
+        let resp = GenerateResponse {
+            content: content.clone(),
+            thinking: String::new(),
+            usage: TokenUsage {
+                input_tokens: (req_str.len() / 4) as u32,
+                cached_input_tokens: 0,
+                reasoning_tokens: 0,
+                code_output_tokens: (content.len() / 4).max(1) as u32,
+                prefill_duration_ms: 1,
+                eval_duration_ms: 2,
+                cost_usd: 0.0,
+                cloud_equiv_usd: 0.001,
+                accepted_diff_tokens: 0,
+            },
+            wire: RawWireExchange {
+                provider: "mock".into(),
+                model: req.model,
+                endpoint: "mock://memory".into(),
+                request_payload: req_str,
+                response_payload: content,
+                timestamp_utc: Utc::now().to_rfc3339(),
+            },
+        };
+        on_chunk(StreamChunk::Finished(Box::new(resp.clone())));
+        Ok(resp)
+    }
+}

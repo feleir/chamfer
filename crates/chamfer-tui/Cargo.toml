@@ -1,0 +1,18 @@
+[package]
+name = "chamfer-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ratatui BSP multi-window tiling manager, Raw Wire I/O inspector, live token gauges, and native OS pop-out window launcher."
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chamfer-core.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

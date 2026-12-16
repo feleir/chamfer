@@ -1,0 +1,1281 @@
+mod eval_proxy;
+mod skills;
+
+use anyhow::{Context, Result};
+use chamfer_bench::{run_longitudinal_dream_benchmark, run_repomap_slicing_benchmark};
+use chamfer_core::{
+    ChangeRequestPayload, DEFAULT_MAX_DREAM_RULE_TOKENS, EditFormatKind, LedgerStore, LlmProvider,
+    SandboxBackend, SpecContract, SwarmManifest, ThinkingMode, encode_ndjson,
+};
+use chamfer_dream::{DreamConfig, run_dream_cycle};
+use chamfer_llm::{OllamaProvider, PricingRegistry, ProviderRouter};
+use chamfer_sandbox::{ContainerSandbox, NativeOsSandbox};
+use chamfer_swarm::{
+    AgentRunRequest, CoordinatorBus, RuntimeDeps, connect_ipc_client, run_dag_swarm,
+    run_race_swarm, run_single_agent_pipeline, run_spec_tdd_pipeline,
+};
+use chamfer_tui::{MultiWindowApp, run_interactive_tui, spawn_popout_os_window};
+use chamfer_vcs::{WorktreeHandle, WorktreeManager, detect_remote_forge, format_token_receipt_markdown};
+use clap::{Parser, Subcommand, ValueEnum};
+use eval_proxy::{EvalProxyState, run_eval_proxy_server};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum OutputFormat {
+    Human,
+    Json,
+    Ndjson,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum SandboxChoice {
+    Native,
+    Docker,
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "chamfer",
+    version,
+    about = "Chamfer: Ultra-low-token, kernel-sandboxed, pure code-generation agentic harness"
+)]
+struct Cli {
+    /// Target Git repository directory
+    #[arg(long, global = true, default_value = ".")]
+    repo: PathBuf,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Discover installed local Ollama models (VRAM/MLX/thinking caps) and configured model profiles
+    Models,
+
+    /// Execute a surgical code-generation task in an isolated sandboxed Git worktree
+    Run {
+        /// Coding task description
+        prompt: String,
+        /// Target model (`ollama/qwen3.5:9b`, `anthropic/...`, `openai/...`, `gemini/...`)
+        #[arg(short, long, default_value = "ollama/qwen3.5:9b")]
+        model: String,
+        /// Optional pinned target files (comma-separated or repeated)
+        #[arg(short, long, value_delimiter = ',')]
+        files: Vec<String>,
+        /// Open full-screen Ratatui multi-window workspace
+        #[arg(long)]
+        tui: bool,
+        /// Pop out a dedicated native OS terminal window attached over IPC
+        #[arg(long)]
+        os_window: bool,
+        /// Apply verified worktree patch directly onto main working directory
+        #[arg(long)]
+        apply: bool,
+        /// Skip sandboxed unit-test verification (still runs 0-ms Tree-sitter syntax gate)
+        #[arg(long)]
+        no_verify: bool,
+        /// Custom verification command override
+        #[arg(long)]
+        verify_cmd: Option<String>,
+        /// Maximum stateless repair retries
+        #[arg(long, default_value_t = 2)]
+        max_retries: u32,
+        /// Hard pre-flight input token cap
+        #[arg(long, default_value_t = 8192)]
+        budget: u32,
+        /// Enable reasoning/thinking tokens
+        #[arg(long)]
+        think: bool,
+        /// Sandbox backend (`native` = macOS Seatbelt / Linux Landlock, `docker` = OCI container)
+        #[arg(long, value_enum, default_value_t = SandboxChoice::Native)]
+        sandbox: SandboxChoice,
+    },
+
+    /// Headless machine-callable code engine for external AI agents, Skills, and CI pipelines
+    Exec {
+        /// Task instruction (or omit and pass via `--stdin`)
+        #[arg(short, long)]
+        prompt: Option<String>,
+        /// Read task prompt from stdin
+        #[arg(long)]
+        stdin: bool,
+        #[arg(short, long, default_value = "ollama/qwen3.5:9b")]
+        model: String,
+        #[arg(short, long, value_delimiter = ',')]
+        files: Vec<String>,
+        #[arg(long)]
+        spec: Option<PathBuf>,
+        #[arg(long, default_value_t = true)]
+        verify: bool,
+        #[arg(long)]
+        no_verify: bool,
+        #[arg(long)]
+        verify_cmd: Option<String>,
+        #[arg(long)]
+        apply: bool,
+        #[arg(long, default_value_t = 2)]
+        max_retries: u32,
+        #[arg(long, default_value_t = 8192)]
+        budget: u32,
+        #[arg(long)]
+        edit_format: Option<String>,
+        #[arg(long)]
+        think: bool,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
+        output: OutputFormat,
+    },
+
+    /// Spec-Driven Development (SDD) & Dual-Track Read-Only Locked Unit-Test workflows
+    Spec {
+        #[command(subcommand)]
+        action: SpecAction,
+    },
+
+    /// Multi-agent zero-chatter Swarms (Contract DAGs & Multi-Model Tournament Races)
+    Swarm {
+        #[command(subcommand)]
+        action: SwarmAction,
+    },
+
+    /// Attach a standalone native OS terminal window to a live Chamfer Coordinator Unix Socket
+    Watch {
+        /// Path to `.chamfer/run/<session>.sock`
+        #[arg(long)]
+        socket: PathBuf,
+        /// Optional single agent ID filter for dedicated pop-out window
+        #[arg(long)]
+        agent: Option<String>,
+    },
+
+    /// Inspect, diff, apply, or clean isolated `.chamfer/worktrees/` agent folders
+    Worktree {
+        #[command(subcommand)]
+        action: WorktreeAction,
+    },
+
+    /// Offline Sleep & Dreaming self-improvement consolidation (`chamfer-dreamd`)
+    Dream {
+        #[command(subcommand)]
+        action: DreamAction,
+    },
+
+    /// Audit exact Tokenomics receipts and inspect verbatim Zstd-compressed HTTP wire payloads
+    Ledger {
+        #[command(subcommand)]
+        action: LedgerAction,
+    },
+
+    /// GitHub, GitLab, and Custom TOML CLI Forge integration
+    Forge {
+        #[command(subcommand)]
+        action: ForgeAction,
+    },
+
+    /// List, inspect, and install Chamfer's bundled open-standard `SKILL.md` skills
+    Skill {
+        #[command(subcommand)]
+        action: SkillAction,
+    },
+
+    /// Launch OpenAI-compatible evaluation proxy for `EleutherAI/lm-evaluation-harness` & `EvalPlus`
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        bind: String,
+        #[arg(short, long, default_value = "ollama/qwen3.5:4b")]
+        model: String,
+        /// Write per-sample Tokenomics sidecar JSONL alongside lm-eval accuracy results
+        #[arg(long)]
+        sidecar_out: Option<PathBuf>,
+        #[arg(long)]
+        no_syntax_gate: bool,
+        #[arg(long)]
+        think: bool,
+    },
+
+    /// Run built-in RepoMap AST Slicing and Longitudinal Dreaming benchmarks
+    Bench {
+        #[command(subcommand)]
+        action: BenchAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SpecAction {
+    /// Generate a starter `.spec.toml` contract file
+    New {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Validate a `.spec.toml` or EARS `.spec.md` specification
+    Validate { path: PathBuf },
+    /// Run Dual-Track Spec-TDD (Red unit-test authoring -> Kernel-Locked Read-Only Green coding)
+    Run {
+        #[arg(long)]
+        spec: PathBuf,
+        #[arg(short, long, default_value = "ollama/qwen3.5:9b")]
+        model: String,
+        #[arg(long)]
+        generate_tests: bool,
+        #[arg(long)]
+        apply: bool,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Human)]
+        output: OutputFormat,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SwarmAction {
+    /// Execute a Contract-Driven parallel DAG Swarm with 3-Tier Tree-sitter AST merging
+    Dag {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(short, long, default_value = "ollama/qwen3.5:9b")]
+        model: String,
+        #[arg(long)]
+        tui: bool,
+        #[arg(long)]
+        os_windows: bool,
+        #[arg(long)]
+        apply: bool,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Human)]
+        output: OutputFormat,
+    },
+    /// Run a Multi-Model Tournament Race across isolated sandboxed worktrees
+    Race {
+        #[arg(long, value_delimiter = ',', default_value = "ollama/qwen3.5:4b,ollama/qwen3.5:9b")]
+        models: Vec<String>,
+        #[arg(short, long)]
+        prompt: String,
+        #[arg(short, long, value_delimiter = ',')]
+        files: Vec<String>,
+        #[arg(long)]
+        verify_cmd: Option<String>,
+        #[arg(long)]
+        tui: bool,
+        #[arg(long)]
+        os_windows: bool,
+        #[arg(long)]
+        apply: bool,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Human)]
+        output: OutputFormat,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum WorktreeAction {
+    /// List active Chamfer agent Git worktrees
+    List,
+    /// Show unified diff of an agent worktree folder
+    Diff {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        agent: String,
+    },
+    /// Apply an agent worktree's changes onto the main working directory
+    Apply {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        agent: String,
+    },
+    /// Prune ephemeral Chamfer worktree folders
+    Clean,
+}
+
+#[derive(Debug, Subcommand)]
+enum DreamAction {
+    /// Execute an offline Dream consolidation cycle now (NREM Rules + Context Diet + REM Replay)
+    Run {
+        #[arg(short, long, default_value = "ollama/qwen3.5:4b")]
+        model: String,
+        #[arg(long, default_value_t = DEFAULT_MAX_DREAM_RULE_TOKENS)]
+        budget_tokens: u32,
+        #[arg(long)]
+        no_rem_replay: bool,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Human)]
+        output: OutputFormat,
+    },
+    /// Spawn `chamfer-dreamd` as a detached background process
+    Daemon {
+        #[arg(short, long, default_value = "ollama/qwen3.5:4b")]
+        model: String,
+        #[arg(long, default_value_t = 180)]
+        interval_secs: u64,
+    },
+    /// List active path-scoped Dream micro-rules and token counts
+    Rules,
+    /// Show Dream Journal provenance log and estimated token savings
+    Log {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Roll back a Dream Journal consolidation entry
+    Revert { journal_id: String },
+    /// Capture implicit human post-edit diff against an agent worktree for next Dream pass
+    RecordFeedback {
+        #[arg(long)]
+        episode_id: String,
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        agent: String,
+        #[arg(long, value_delimiter = ',')]
+        files: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum LedgerAction {
+    /// Display aggregate Tokenomics, cache hits, cost, and Dream statistics
+    Stats,
+    /// List recent LLM turns with pre-flight breakdown and post-turn token receipts
+    Turns {
+        #[arg(long, default_value_t = 15)]
+        limit: usize,
+    },
+    /// Decompress and print verbatim HTTP Request & Response wire payloads for a turn
+    Inspect { turn_id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum ForgeAction {
+    /// Fetch an issue from GitHub/GitLab/Custom Forge and solve it in a worktree
+    SolveIssue {
+        #[arg(long)]
+        id: String,
+        #[arg(short, long, default_value = "ollama/qwen3.5:9b")]
+        model: String,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Human)]
+        output: OutputFormat,
+    },
+    /// Pull inline PR/MR review comments & CI failures and generate verified repairs
+    Repair {
+        #[arg(long)]
+        change: String,
+        #[arg(short, long, default_value = "ollama/qwen3.5:9b")]
+        model: String,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Human)]
+        output: OutputFormat,
+    },
+    /// Push an agent branch and create a GitHub PR / GitLab MR with embedded Token Receipt
+    Pr {
+        #[arg(long)]
+        branch: String,
+        #[arg(long, default_value = "main")]
+        base: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long, default_value = "Generated and verified by Chamfer.")]
+        body: String,
+        #[arg(long)]
+        draft: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SkillAction {
+    /// List all bundled open-standard `SKILL.md` skills
+    List,
+    /// Print the full `SKILL.md` contents of a bundled skill
+    Show { name: String },
+    /// Install bundled `SKILL.md` packages into `.agents/skills/` (or `--dir`)
+    Install {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(long)]
+        name: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BenchAction {
+    /// Benchmark Tree-sitter PageRank RepoMap + AST Span Slicing token savings on this repo
+    Repomap {
+        #[arg(long, value_delimiter = ';')]
+        queries: Vec<String>,
+    },
+    /// Run longitudinal Wake -> Human Correction -> Dream Consolidation A/B benchmark
+    Dream {
+        #[arg(short, long, default_value = "ollama/qwen3.5:4b")]
+        model: String,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "warn".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Models => cmd_models(&cli.repo).await?,
+        Commands::Watch { socket, agent } => {
+            let (rx, tx) = connect_ipc_client(&socket).await?;
+            let app = MultiWindowApp::new(agent, Some(socket));
+            run_interactive_tui(app, rx, tx).await?;
+        }
+        Commands::Skill { action } => match action {
+            SkillAction::List => {
+                for s in skills::BUNDLED_SKILLS {
+                    println!("{:<20} {}", s.name, s.description);
+                }
+            }
+            SkillAction::Show { name } => {
+                let s = skills::find_skill(&name)?;
+                print!("{}", s.content);
+            }
+            SkillAction::Install { dir, name } => {
+                let dest = dir.unwrap_or_else(|| cli.repo.join(".agents").join("skills"));
+                let paths = skills::install_skills_to_dir(&dest, name.as_deref())?;
+                for p in paths {
+                    println!("Installed {}", p.display());
+                }
+            }
+        },
+        Commands::Serve {
+            bind,
+            model,
+            sidecar_out,
+            no_syntax_gate,
+            think,
+        } => {
+            let pricing = PricingRegistry::load_with_repo_overrides(Some(&cli.repo))?;
+            let router = ProviderRouter::new(pricing, None);
+            let ledger = WorktreeManager::discover(&cli.repo, None)
+                .ok()
+                .and_then(|m| LedgerStore::open_in_repo(m.repo_root()).ok())
+                .map(Arc::new);
+            let state = EvalProxyState {
+                default_model: model,
+                router,
+                ledger,
+                sidecar_path: sidecar_out,
+                enable_syntax_gate: !no_syntax_gate,
+                thinking_mode: if think {
+                    ThinkingMode::On
+                } else {
+                    ThinkingMode::Off
+                },
+                scorecard: Arc::new(Mutex::new(Default::default())),
+            };
+            run_eval_proxy_server(&bind, state).await?;
+        }
+        Commands::Bench { action } => match action {
+            BenchAction::Repomap { queries } => {
+                let rep = run_repomap_slicing_benchmark(&cli.repo, &queries)?;
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            }
+            BenchAction::Dream { model } => {
+                let pricing = PricingRegistry::default();
+                let router = ProviderRouter::new(pricing, None);
+                let llm = router.resolve(&model)?;
+                let rep = run_longitudinal_dream_benchmark(llm, &model).await?;
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            }
+        },
+        other => run_repo_command(&cli.repo, other).await?,
+    }
+
+    Ok(())
+}
+
+async fn cmd_models(repo_dir: &Path) -> Result<()> {
+    let pricing = PricingRegistry::load_with_repo_overrides(Some(repo_dir))?;
+    let ollama = OllamaProvider::new(None, pricing.clone());
+    println!("=== Local Ollama Models ({}) ===", ollama.base_url());
+    match ollama.list_models().await {
+        Ok(models) => {
+            let running = ollama.running_models().await.unwrap_or_default();
+            for m in models {
+                let size_gb = m.size_bytes.unwrap_or(0) as f64 / 1_000_000_000.0;
+                let vram_note = running
+                    .iter()
+                    .find(|r| r.name == m.id)
+                    .map(|r| format!(" [ACTIVE VRAM: {:.2} GB]", r.size_vram as f64 / 1e9))
+                    .unwrap_or_default();
+                println!(
+                    "  ollama/{:<22} {:>5.2} GB | runner={} | thinking={}{}",
+                    m.id,
+                    size_gb,
+                    m.runner.as_deref().unwrap_or("gguf"),
+                    m.supports_thinking,
+                    vram_note
+                );
+            }
+        }
+        Err(e) => println!("  (Ollama daemon unreachable: {e})"),
+    }
+
+    println!("\n=== Configured Chamfer Model Profiles ===");
+    let mut keys: Vec<&String> = pricing.models.keys().collect();
+    keys.sort();
+    for k in keys {
+        let p = &pricing.models[k];
+        println!(
+            "  {:<30} format={:<15} ctx={:<6} ${:.2}/${:.2} per 1M tok",
+            k,
+            p.preferred_edit_format,
+            p.default_num_ctx,
+            p.input_cost_per_1m_usd,
+            p.output_cost_per_1m_usd
+        );
+    }
+    Ok(())
+}
+
+async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
+    let worktrees = WorktreeManager::discover(repo_dir, None)?;
+    let ledger = Arc::new(LedgerStore::open_in_repo(worktrees.repo_root())?);
+    let pricing = PricingRegistry::load_with_repo_overrides(Some(worktrees.repo_root()))?;
+    let router = ProviderRouter::new(pricing.clone(), None);
+
+    match command {
+        Commands::Run {
+            prompt,
+            model,
+            files,
+            tui,
+            os_window,
+            apply,
+            no_verify,
+            verify_cmd,
+            max_retries,
+            budget,
+            think,
+            sandbox,
+        } => {
+            let session_id = format!("s-{}", &Uuid::new_v4().to_string()[..8]);
+            let sock = worktrees
+                .repo_root()
+                .join(".chamfer")
+                .join("run")
+                .join(format!("{session_id}.sock"));
+            let bus = CoordinatorBus::new(&session_id, Some(sock.clone()));
+            let _ = bus.start_unix_ipc_server()?;
+
+            if os_window {
+                let _ = spawn_popout_os_window(&sock, "coder-1");
+            }
+
+            let sb: Arc<dyn SandboxBackend> = match sandbox {
+                SandboxChoice::Native => Arc::new(NativeOsSandbox::new()),
+                SandboxChoice::Docker => Arc::new(ContainerSandbox::docker("rust:latest")),
+            };
+            let deps = Arc::new(RuntimeDeps {
+                worktrees: worktrees.clone(),
+                ledger: ledger.clone(),
+                sandbox: sb,
+                pricing: pricing.clone(),
+                bus: bus.clone(),
+            });
+            let llm = router.resolve(&model)?;
+            let req = AgentRunRequest {
+                session_id: session_id.clone(),
+                agent_id: "coder-1".into(),
+                role: "Surgical Coder".into(),
+                model_spec: model,
+                task_prompt: prompt,
+                explicit_files: files,
+                verify_enabled: !no_verify,
+                verify_command_override: verify_cmd,
+                max_retries,
+                max_input_token_budget: budget,
+                thinking_override: Some(if think {
+                    ThinkingMode::On
+                } else {
+                    ThinkingMode::Off
+                }),
+                auto_apply_to_main: apply,
+                ..Default::default()
+            };
+
+            if tui {
+                let (rx, tx) = connect_ipc_client(&sock).await?;
+                let deps_bg = deps.clone();
+                let handle =
+                    tokio::spawn(async move { run_single_agent_pipeline(&deps_bg, llm, req).await });
+                run_interactive_tui(MultiWindowApp::new(None, Some(sock)), rx, tx).await?;
+                let res = handle.await??;
+                print_human_receipt(&res.receipt);
+            } else {
+                let res = run_single_agent_pipeline(&deps, llm, req).await?;
+                print_human_receipt(&res.receipt);
+                if res.receipt.exit_code != 0 {
+                    std::process::exit(res.receipt.exit_code);
+                }
+            }
+        }
+
+        Commands::Exec {
+            prompt,
+            stdin,
+            model,
+            files,
+            spec,
+            verify,
+            no_verify,
+            verify_cmd,
+            apply,
+            max_retries,
+            budget,
+            edit_format,
+            think,
+            output,
+        } => {
+            let task_text = if stdin {
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf)?;
+                buf
+            } else {
+                prompt.unwrap_or_default()
+            };
+            let spec_contract = match spec {
+                Some(p) => Some(SpecContract::from_file(&p)?),
+                None => None,
+            };
+            let fmt_override: Option<EditFormatKind> = match edit_format {
+                Some(s) => Some(s.parse()?),
+                None => None,
+            };
+
+            let session_id = format!("s-{}", &Uuid::new_v4().to_string()[..8]);
+            let bus = CoordinatorBus::new(&session_id, None);
+            if output == OutputFormat::Ndjson {
+                let (_, mut rx) = bus.subscribe();
+                tokio::spawn(async move {
+                    while let Ok(ev) = rx.recv().await {
+                        if let Ok(line) = encode_ndjson(&ev) {
+                            print!("{line}");
+                        }
+                    }
+                });
+            }
+
+            let deps = RuntimeDeps {
+                worktrees,
+                ledger,
+                sandbox: Arc::new(NativeOsSandbox::new()),
+                pricing,
+                bus,
+            };
+            let llm = router.resolve(&model)?;
+            let res = run_single_agent_pipeline(
+                &deps,
+                llm,
+                AgentRunRequest {
+                    session_id,
+                    agent_id: "exec-1".into(),
+                    role: "Headless Code Engine".into(),
+                    model_spec: model,
+                    task_prompt: task_text,
+                    spec: spec_contract,
+                    explicit_files: files,
+                    verify_enabled: verify && !no_verify,
+                    verify_command_override: verify_cmd,
+                    max_retries,
+                    max_input_token_budget: budget,
+                    edit_format_override: fmt_override,
+                    thinking_override: Some(if think {
+                        ThinkingMode::On
+                    } else {
+                        ThinkingMode::Off
+                    }),
+                    auto_apply_to_main: apply,
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+            match output {
+                OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&res.receipt)?),
+                OutputFormat::Ndjson => println!("{}", serde_json::to_string(&res.receipt)?),
+                OutputFormat::Human => print_human_receipt(&res.receipt),
+            }
+            if res.receipt.exit_code != 0 {
+                std::process::exit(res.receipt.exit_code);
+            }
+        }
+
+        Commands::Spec { action } => match action {
+            SpecAction::New { id, title, out } => {
+                let starter = SpecContract {
+                    id,
+                    title,
+                    intent: "Describe exact functional goal here.".into(),
+                    target_files: vec!["src/lib.rs".into()],
+                    locked_test_files: vec!["tests/spec_test.rs".into()],
+                    public_signatures: vec!["pub fn example(x: i32) -> i32".into()],
+                    invariants: vec![
+                        "WHEN x is non-negative THE SYSTEM SHALL return x * 2.".into(),
+                    ],
+                    edge_cases: vec!["Zero input returns 0.".into()],
+                    verify_command: Some("cargo test --quiet".into()),
+                    max_token_budget: 8192,
+                };
+                if let Some(parent) = out.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&out, toml::to_string_pretty(&starter)?)?;
+                println!("Created spec template at {}", out.display());
+            }
+            SpecAction::Validate { path } => {
+                let s = SpecContract::from_file(&path)?;
+                println!(
+                    "Valid SpecContract '{}' ({} invariants, {} locked test files)",
+                    s.id,
+                    s.invariants.len(),
+                    s.locked_test_files.len()
+                );
+            }
+            SpecAction::Run {
+                spec,
+                model,
+                generate_tests,
+                apply,
+                output,
+            } => {
+                let contract = SpecContract::from_file(&spec)?;
+                let session_id = format!("spec-{}", &Uuid::new_v4().to_string()[..6]);
+                let deps = RuntimeDeps {
+                    worktrees,
+                    ledger,
+                    sandbox: Arc::new(NativeOsSandbox::new()),
+                    pricing,
+                    bus: CoordinatorBus::new(&session_id, None),
+                };
+                let receipt = run_spec_tdd_pipeline(
+                    &deps,
+                    &router,
+                    &session_id,
+                    contract,
+                    &model,
+                    generate_tests,
+                    apply,
+                )
+                .await?;
+                emit_receipt(&receipt, output)?;
+                if receipt.exit_code != 0 {
+                    std::process::exit(receipt.exit_code);
+                }
+            }
+        },
+
+        Commands::Swarm { action } => match action {
+            SwarmAction::Dag {
+                manifest,
+                model,
+                tui,
+                os_windows,
+                apply,
+                output,
+            } => {
+                let raw = std::fs::read_to_string(&manifest)?;
+                let parsed = SwarmManifest::from_toml_str(&raw)?;
+                let session_id = format!("dag-{}", &Uuid::new_v4().to_string()[..6]);
+                let sock = worktrees
+                    .repo_root()
+                    .join(".chamfer")
+                    .join("run")
+                    .join(format!("{session_id}.sock"));
+                let bus = CoordinatorBus::new(&session_id, Some(sock.clone()));
+                let _ = bus.start_unix_ipc_server()?;
+
+                if os_windows {
+                    for t in &parsed.tasks {
+                        let _ = spawn_popout_os_window(&sock, &t.task_id);
+                    }
+                }
+
+                let deps = Arc::new(RuntimeDeps {
+                    worktrees,
+                    ledger,
+                    sandbox: Arc::new(NativeOsSandbox::new()),
+                    pricing,
+                    bus,
+                });
+
+                let receipt = if tui {
+                    let (rx, tx) = connect_ipc_client(&sock).await?;
+                    let deps_bg = deps.clone();
+                    let router_bg = router.clone();
+                    let sid = session_id.clone();
+                    let handle = tokio::spawn(async move {
+                        run_dag_swarm(&deps_bg, &router_bg, &sid, &parsed, &model, apply).await
+                    });
+                    run_interactive_tui(MultiWindowApp::new(None, Some(sock)), rx, tx).await?;
+                    handle.await??
+                } else {
+                    run_dag_swarm(&deps, &router, &session_id, &parsed, &model, apply).await?
+                };
+                emit_receipt(&receipt, output)?;
+                if receipt.exit_code != 0 {
+                    std::process::exit(receipt.exit_code);
+                }
+            }
+
+            SwarmAction::Race {
+                models,
+                prompt,
+                files,
+                verify_cmd,
+                tui,
+                os_windows,
+                apply,
+                output,
+            } => {
+                let session_id = format!("race-{}", &Uuid::new_v4().to_string()[..6]);
+                let sock = worktrees
+                    .repo_root()
+                    .join(".chamfer")
+                    .join("run")
+                    .join(format!("{session_id}.sock"));
+                let bus = CoordinatorBus::new(&session_id, Some(sock.clone()));
+                let _ = bus.start_unix_ipc_server()?;
+
+                if os_windows {
+                    for idx in 0..models.len() {
+                        let _ = spawn_popout_os_window(&sock, &format!("race-{}", idx + 1));
+                    }
+                }
+
+                let spec = verify_cmd.map(|cmd| SpecContract {
+                    id: "race-task".into(),
+                    title: "Race Task".into(),
+                    intent: prompt.clone(),
+                    target_files: files.clone(),
+                    verify_command: Some(cmd),
+                    ..Default::default()
+                });
+
+                let deps = Arc::new(RuntimeDeps {
+                    worktrees,
+                    ledger,
+                    sandbox: Arc::new(NativeOsSandbox::new()),
+                    pricing,
+                    bus,
+                });
+
+                let outcome = if tui {
+                    let (rx, tx) = connect_ipc_client(&sock).await?;
+                    let deps_bg = deps.clone();
+                    let router_bg = router.clone();
+                    let sid = session_id.clone();
+                    let handle = tokio::spawn(async move {
+                        run_race_swarm(
+                            &deps_bg, &router_bg, &sid, &models, &prompt, spec, files, 1, apply,
+                        )
+                        .await
+                    });
+                    run_interactive_tui(MultiWindowApp::new(None, Some(sock)), rx, tx).await?;
+                    handle.await??
+                } else {
+                    run_race_swarm(
+                        &deps,
+                        &router,
+                        &session_id,
+                        &models,
+                        &prompt,
+                        spec,
+                        files,
+                        1,
+                        apply,
+                    )
+                    .await?
+                };
+
+                match output {
+                    OutputFormat::Json | OutputFormat::Ndjson => {
+                        println!("{}", serde_json::to_string_pretty(&outcome)?);
+                    }
+                    OutputFormat::Human => {
+                        println!("=== Chamfer Tournament Race ({}) ===", outcome.session_id);
+                        for (i, c) in outcome.contenders.iter().enumerate() {
+                            let crown = if i == outcome.winner_index {
+                                " [WINNER]"
+                            } else {
+                                ""
+                            };
+                            println!(
+                                "  {} ({}) -> passed={} | tokens={} | retries={} | dir={}{}",
+                                c.agent_id,
+                                c.model,
+                                c.passed,
+                                c.total_tokens,
+                                c.retries,
+                                c.worktree_path,
+                                crown
+                            );
+                        }
+                        print_human_receipt(&outcome.winner_receipt);
+                    }
+                }
+                if outcome.winner_receipt.exit_code != 0 {
+                    std::process::exit(outcome.winner_receipt.exit_code);
+                }
+            }
+        },
+
+        Commands::Worktree { action } => match action {
+            WorktreeAction::List => {
+                for wt in worktrees.list_active_worktrees()? {
+                    println!("{wt}");
+                }
+            }
+            WorktreeAction::Diff { session, agent } => {
+                let handle = WorktreeHandle {
+                    branch: format!("chamfer/{session}/{agent}"),
+                    path: worktrees.worktrees_base().join(&session).join(&agent),
+                    base_commit: worktrees.head_commit_sha()?,
+                    session_id: session,
+                    agent_id: agent,
+                };
+                let d = worktrees.diff_worktree(&handle)?;
+                println!("{}", d.unified_diff);
+            }
+            WorktreeAction::Apply { session, agent } => {
+                let handle = WorktreeHandle {
+                    branch: format!("chamfer/{session}/{agent}"),
+                    path: worktrees.worktrees_base().join(&session).join(&agent),
+                    base_commit: worktrees.head_commit_sha()?,
+                    session_id: session,
+                    agent_id: agent,
+                };
+                let files = worktrees.apply_worktree_to_repo(&handle)?;
+                println!("Applied {} file(s): {}", files.len(), files.join(", "));
+            }
+            WorktreeAction::Clean => {
+                for path_str in worktrees.list_active_worktrees()? {
+                    let h = WorktreeHandle {
+                        session_id: String::new(),
+                        agent_id: String::new(),
+                        branch: String::new(),
+                        path: PathBuf::from(&path_str),
+                        base_commit: String::new(),
+                    };
+                    worktrees.remove_worktree(&h, false)?;
+                    println!("Removed {path_str}");
+                }
+            }
+        },
+
+        Commands::Dream { action } => match action {
+            DreamAction::Run {
+                model,
+                budget_tokens,
+                no_rem_replay,
+                output,
+            } => {
+                let llm = router.resolve(&model)?;
+                let report = run_dream_cycle(
+                    &worktrees,
+                    ledger,
+                    Arc::new(NativeOsSandbox::new()),
+                    &pricing,
+                    llm,
+                    &DreamConfig {
+                        dreamer_model: model,
+                        max_rule_tokens_per_scope: budget_tokens,
+                        enable_rem_sandbox_replay: !no_rem_replay,
+                        max_rem_replays_per_cycle: 2,
+                    },
+                )
+                .await?;
+                if output == OutputFormat::Human {
+                    println!(
+                        "Dream Cycle Complete: processed={} episodes | rules_upserted={} | evicted={} | priors_tuned={} | rem_replays={} | est_token_delta={}",
+                        report.episodes_processed,
+                        report.rules_upserted,
+                        report.rules_evicted_for_budget,
+                        report.repomap_priors_updated,
+                        report.rem_replays_attempted,
+                        report.estimated_future_token_delta
+                    );
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                }
+            }
+            DreamAction::Daemon {
+                model,
+                interval_secs,
+            } => {
+                let exe = std::env::current_exe()?;
+                let dreamd = exe.with_file_name("chamfer-dreamd");
+                let child = std::process::Command::new(&dreamd)
+                    .args([
+                        "--repo",
+                        &worktrees.repo_root().to_string_lossy(),
+                        "--model",
+                        &model,
+                        "--interval-secs",
+                        &interval_secs.to_string(),
+                    ])
+                    .spawn()
+                    .with_context(|| {
+                        format!("failed launching background daemon {}", dreamd.display())
+                    })?;
+                println!("Launched background chamfer-dreamd (PID {})", child.id());
+            }
+            DreamAction::Rules => {
+                let rules = ledger.list_active_dream_rules()?;
+                if rules.is_empty() {
+                    println!("No active Dream micro-rules.");
+                }
+                for r in rules {
+                    println!(
+                        "[{}] scope={} ({} tok, matches={}, util={:.2}): {}",
+                        r.id, r.scope_glob, r.token_count, r.match_count, r.utility_score, r.rule_text
+                    );
+                }
+            }
+            DreamAction::Log { limit } => {
+                for j in ledger.list_dream_journal(limit)? {
+                    println!(
+                        "[{}] pass={} reverted={} delta={} tok | {} ({})",
+                        j.id, j.pass_name, j.reverted, j.token_delta_est, j.summary, j.created_at
+                    );
+                }
+            }
+            DreamAction::Revert { journal_id } => {
+                if ledger.revert_dream_journal(&journal_id)? {
+                    println!("Reverted Dream Journal entry {journal_id}");
+                } else {
+                    println!("Entry {journal_id} not found or already reverted");
+                }
+            }
+            DreamAction::RecordFeedback {
+                episode_id,
+                session,
+                agent,
+                files,
+            } => {
+                let handle = WorktreeHandle {
+                    branch: format!("chamfer/{session}/{agent}"),
+                    path: worktrees.worktrees_base().join(&session).join(&agent),
+                    base_commit: worktrees.head_commit_sha()?,
+                    session_id: session,
+                    agent_id: agent,
+                };
+                if let Some(diff) = worktrees.compute_human_correction_diff(&handle, &files)? {
+                    ledger.record_user_correction(&episode_id, &diff)?;
+                    println!("Recorded human correction diff ({} bytes) for Dream NREM consolidation.", diff.len());
+                } else {
+                    println!("No divergence between agent worktree and user working files.");
+                }
+            }
+        },
+
+        Commands::Ledger { action } => match action {
+            LedgerAction::Stats => {
+                let s = ledger.aggregate_stats()?;
+                println!("{}", serde_json::to_string_pretty(&s)?);
+            }
+            LedgerAction::Turns { limit } => {
+                for t in ledger.list_recent_turns(limit)? {
+                    println!(
+                        "{} | {}/{} | stage={} | {} | actual: {} in ({} cached) / {} code / {} think | ${:.5} (${:.5} ref)",
+                        t.id,
+                        t.provider,
+                        t.model,
+                        t.stage,
+                        t.breakdown.format_compact_bar(),
+                        t.usage.input_tokens,
+                        t.usage.cached_input_tokens,
+                        t.usage.code_output_tokens,
+                        t.usage.reasoning_tokens,
+                        t.usage.cost_usd,
+                        t.usage.cloud_equiv_usd
+                    );
+                }
+            }
+            LedgerAction::Inspect { turn_id } => {
+                let turns = ledger.list_recent_turns(500)?;
+                let turn = turns
+                    .into_iter()
+                    .find(|t| t.id.starts_with(&turn_id))
+                    .with_context(|| format!("turn '{turn_id}' not found"))?;
+                let req_wire = ledger
+                    .get_wire_blob(&turn.request_sha256)?
+                    .unwrap_or_default();
+                let resp_wire = ledger
+                    .get_wire_blob(&turn.response_sha256)?
+                    .unwrap_or_default();
+                println!("=== VERBATIM HTTP REQUEST PAYLOAD (sha256: {}) ===\n{}\n", turn.request_sha256, req_wire);
+                println!("=== VERBATIM STREAMED RESPONSE WIRE (sha256: {}) ===\n{}", turn.response_sha256, resp_wire);
+            }
+        },
+
+        Commands::Forge { action } => {
+            let forge = detect_remote_forge(worktrees.repo_root())
+                .context("no GitHub/GitLab remote `origin` detected (or configure .chamfer/forges/)")?;
+            match action {
+                ForgeAction::SolveIssue { id, model, output } => {
+                    let issue = forge.fetch_issue_spec(&id).await?;
+                    let session_id = format!("issue-{id}");
+                    let deps = RuntimeDeps {
+                        worktrees,
+                        ledger,
+                        sandbox: Arc::new(NativeOsSandbox::new()),
+                        pricing,
+                        bus: CoordinatorBus::new(&session_id, None),
+                    };
+                    let llm = router.resolve(&model)?;
+                    let res = run_single_agent_pipeline(
+                        &deps,
+                        llm,
+                        AgentRunRequest {
+                            session_id,
+                            agent_id: format!("issue-{id}"),
+                            role: "Forge Issue Solver".into(),
+                            model_spec: model,
+                            task_prompt: format!("ISSUE #{}: {}\n{}", issue.id, issue.title, issue.body),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                    emit_receipt(&res.receipt, output)?;
+                }
+                ForgeAction::Repair {
+                    change,
+                    model,
+                    output,
+                } => {
+                    let reviews = forge.fetch_review_threads(&change).await?;
+                    let ci = forge.fetch_ci_failures(&change).await?;
+                    let mut files = Vec::new();
+                    let mut prompt = format!("Resolve PR/MR #{change} feedback:\n");
+                    for r in &reviews {
+                        if !r.file_path.is_empty() && !files.contains(&r.file_path) {
+                            files.push(r.file_path.clone());
+                        }
+                        prompt.push_str(&format!(
+                            "- {}:{:?} (@{}): {}\n",
+                            r.file_path, r.line, r.reviewer, r.comment
+                        ));
+                    }
+                    for fail in &ci {
+                        prompt.push_str(&format!("- CI FAILURE: {fail}\n"));
+                    }
+                    let session_id = format!("repair-{change}");
+                    let deps = RuntimeDeps {
+                        worktrees,
+                        ledger,
+                        sandbox: Arc::new(NativeOsSandbox::new()),
+                        pricing,
+                        bus: CoordinatorBus::new(&session_id, None),
+                    };
+                    let llm = router.resolve(&model)?;
+                    let res = run_single_agent_pipeline(
+                        &deps,
+                        llm,
+                        AgentRunRequest {
+                            session_id,
+                            agent_id: format!("pr-{change}"),
+                            role: "Forge PR Repair".into(),
+                            model_spec: model,
+                            task_prompt: prompt,
+                            explicit_files: files,
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                    emit_receipt(&res.receipt, output)?;
+                }
+                ForgeAction::Pr {
+                    branch,
+                    base,
+                    title,
+                    body,
+                    draft,
+                } => {
+                    let recent = ledger.list_recent_turns(1)?;
+                    let (model_label, usage) = recent
+                        .first()
+                        .map(|t| (format!("{}/{}", t.provider, t.model), t.usage.clone()))
+                        .unwrap_or_else(|| ("chamfer".into(), Default::default()));
+                    let receipt_md =
+                        format_token_receipt_markdown(&model_label, &usage, &Default::default());
+                    let pr = forge
+                        .upsert_change_request(&ChangeRequestPayload {
+                            source_branch: branch,
+                            target_branch: base,
+                            title,
+                            summary_body: body,
+                            token_receipt_markdown: receipt_md,
+                            draft,
+                        })
+                        .await?;
+                    println!("Published {} #{}: {}", pr.provider, pr.id, pr.url);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    Ok(())
+}
+
+fn emit_receipt(receipt: &chamfer_core::ExecutionReceipt, fmt: OutputFormat) -> Result<()> {
+    match fmt {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(receipt)?),
+        OutputFormat::Ndjson => println!("{}", serde_json::to_string(receipt)?),
+        OutputFormat::Human => print_human_receipt(receipt),
+    }
+    Ok(())
+}
+
+fn print_human_receipt(r: &chamfer_core::ExecutionReceipt) {
+    println!(
+        "\n┌─ CHAMFER RECEIPT [{}] status={} ({}/{}) ─────────────────────────",
+        r.session_id,
+        r.status.to_uppercase(),
+        r.provider,
+        r.model
+    );
+    println!("│ Pre-Flight : {}", r.preflight_breakdown.format_compact_bar());
+    println!(
+        "│ Actual Tok : {} in ({} cached) | {} code out | {} reasoning | {:.1} tok/s | Yield: {:.1}%",
+        r.tokens.input_tokens,
+        r.tokens.cached_input_tokens,
+        r.tokens.code_output_tokens,
+        r.tokens.reasoning_tokens,
+        r.tokens.generation_tok_per_sec(),
+        r.tokens.code_yield_pct()
+    );
+    println!(
+        "│ Cost       : ${:.5} actual (${:.5} cloud reference equivalent) | Retries: {}",
+        r.cost_usd, r.cloud_equiv_usd, r.retries_used
+    );
+    println!(
+        "│ Sandbox/UT : backend={} | AST={} | UTs={} pass, {} fail",
+        r.verification.sandbox_backend,
+        r.verification.syntax_ok,
+        r.verification.tests_passed,
+        r.verification.tests_failed
+    );
+    println!("│ Worktree   : {} (branch: {})", r.worktree_path, r.branch);
+    if !r.files_changed.is_empty() {
+        println!("│ Files      : {}", r.files_changed.join(", "));
+    }
+    if let Some(ref err) = r.verification.distilled_failure {
+        println!("│ Failure    : {}", err.replace('\n', "\n│              "));
+    }
+    println!("└────────────────────────────────────────────────────────────────────────");
+    if !r.diff_unified.is_empty() {
+        println!("{}", r.diff_unified);
+    }
+}

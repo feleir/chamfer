@@ -1,0 +1,30 @@
+id = "chamfer-core-invariants"
+title = "Chamfer Zero-Bloat Core Architectural Specification"
+intent = "Enforce zero JSON tool-schema bloat, strict token accounting, kernel-sandboxed execution, anti-tampering unit-test verification, and bounded <= 200-token Dream memory consolidation."
+target_files = [
+    "crates/chamfer-core/src/lib.rs",
+    "crates/chamfer-patch/src/lib.rs",
+    "crates/chamfer-sandbox/src/lib.rs",
+    "crates/chamfer-dream/src/lib.rs",
+]
+locked_test_files = []
+public_signatures = [
+    "pub trait LlmProvider: Send + Sync",
+    "pub trait SandboxBackend: Send + Sync",
+    "pub trait VcsForge: Send + Sync",
+    "pub struct TokenBreakdown",
+    "pub struct TokenUsage",
+]
+invariants = [
+    "WHEN assembling any code-generation prompt THE SYSTEM SHALL keep the static System Contract under 160 tokens and attach zero JSON tool schemas.",
+    "WHEN injecting Dream consolidated memory rules THE SYSTEM SHALL strictly enforce a <= 200-token cap per matched file scope via utility-and-decay eviction.",
+    "WHEN executing compiler or unit-test verification inside a subagent worktree THE SYSTEM SHALL deny writes to .git metadata, locked test files, and host credential paths.",
+    "WHEN recording an LLM exchange THE SYSTEM SHALL persist exact input, cached_input, reasoning, and code_output token counts alongside Zstd-compressed verbatim wire I/O.",
+]
+edge_cases = [
+    "LLM emits SEARCH/REPLACE block with drifted leading indentation -> fuzzy indentation-preserving matcher applies cleanly.",
+    "Subagent patch attempts to modify an inline #[cfg(test)] module -> TestTamperGuard rejects patch prior to verification.",
+    "Two parallel swarm subagents add distinct functions or imports to the same file -> Tier-2 Tree-sitter AST 3-way merge resolves with 0 LLM tokens.",
+]
+verify_command = "cargo test --workspace"
+max_token_budget = 4096

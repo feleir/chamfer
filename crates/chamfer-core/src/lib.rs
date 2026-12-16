@@ -1,0 +1,251 @@
+pub mod ipc;
+pub mod ledger;
+pub mod spec;
+pub mod traits;
+pub mod types;
+
+pub use ipc::{ControlCommand, SessionEvent, decode_ndjson, encode_ndjson};
+pub use ledger::{
+    DEFAULT_MAX_DREAM_RULE_TOKENS, DreamJournalEntry, DreamRule, EpisodeRecord,
+    LearnedModelProfile, LedgerStats, LedgerStore, RepoMapPrior, TurnRecord,
+};
+pub use spec::{SpecContract, SwarmManifest, TaskContract};
+pub use traits::{
+    ChangeRequestPayload, ChangeRequestReceipt, CompactForgeIssue, InlineReviewTask, LlmProvider,
+    ModelInfo, SandboxBackend, SandboxOutput, SandboxPolicy, SandboxedCommand, StreamCallback,
+    VcsForge,
+};
+pub use types::{
+    AgentStage, ChatMessage, EditFormatKind, ExecutionReceipt, GenerateRequest, GenerateResponse,
+    HeadlessExitCode, MessageRole, RawWireExchange, StreamChunk, ThinkingMode, TokenBreakdown,
+    TokenUsage, VerificationSummary,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use proptest::prelude::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn spec_contract_parses_toml_and_ears_markdown() {
+        let md = r#"# Safe Token Bucket Rate Limiter
+## Intent
+Provide deterministic token bucket rate limiting without mutex poisoning.
+
+## Target Files
+- `src/limiter.rs`
+
+## Locked Tests
+- `tests/limiter_spec.rs`
+
+## Signatures
+- `pub fn try_acquire(&mut self, cost: u32) -> bool`
+
+## Invariants
+- WHEN cost exceeds remaining capacity THE SYSTEM SHALL return false without mutating balance.
+
+## Edge Cases
+- Zero cost acquisition always succeeds.
+
+## Verify Command
+- `cargo test`
+"#;
+        let spec = SpecContract::from_markdown(md).expect("valid markdown spec");
+        assert_eq!(spec.id, "safe-token-bucket-rate-limiter");
+        assert_eq!(spec.target_files, vec!["src/limiter.rs"]);
+        assert_eq!(spec.locked_test_files, vec!["tests/limiter_spec.rs"]);
+        assert_eq!(spec.invariants.len(), 1);
+        let block = spec.to_compact_prompt_block();
+        assert!(block.contains("SPEC [safe-token-bucket-rate-limiter]"));
+        assert!(block.contains("try_acquire"));
+    }
+
+    #[test]
+    fn swarm_manifest_detects_cycles_and_computes_waves() {
+        let toml_ok = r#"
+swarm_name = "auth-refactor"
+verify_command = "cargo test"
+
+[[tasks]]
+task_id = "types"
+role = "Architect-Types"
+objective = "Define TokenClaims"
+owned_files = ["src/claims.rs"]
+
+[[tasks]]
+task_id = "jwt"
+role = "Coder-JWT"
+objective = "Implement verifier"
+owned_files = ["src/jwt.rs"]
+depends_on = ["types"]
+
+[[tasks]]
+task_id = "middleware"
+role = "Coder-Middleware"
+objective = "Axum layer"
+owned_files = ["src/middleware.rs"]
+depends_on = ["types"]
+"#;
+        let manifest = SwarmManifest::from_toml_str(toml_ok).expect("valid DAG");
+        let waves = manifest.topological_waves().expect("waves");
+        assert_eq!(waves.len(), 2);
+        assert_eq!(waves[0].len(), 1);
+        assert_eq!(waves[1].len(), 2);
+
+        let toml_cycle = r#"
+swarm_name = "cyclic"
+[[tasks]]
+task_id = "a"
+role = "A"
+objective = "A"
+owned_files = ["a.rs"]
+depends_on = ["b"]
+[[tasks]]
+task_id = "b"
+role = "B"
+objective = "B"
+owned_files = ["b.rs"]
+depends_on = ["a"]
+"#;
+        assert!(SwarmManifest::from_toml_str(toml_cycle).is_err());
+    }
+
+    #[test]
+    fn ledger_zstd_wire_roundtrip_and_strict_200_token_dream_cap() {
+        let dir = tempdir().unwrap();
+        let store = LedgerStore::open(dir.path().join("ledger.sqlite")).unwrap();
+
+        let wire = RawWireExchange {
+            provider: "ollama".into(),
+            model: "qwen3.5:9b".into(),
+            endpoint: "http://127.0.0.1:11434/api/chat".into(),
+            request_payload: "{\"messages\":[{\"role\":\"user\",\"content\":\"fn add()\"}]}".into(),
+            response_payload: "<<<<<<< SEARCH\n=======\nfn add() {}\n>>>>>>> REPLACE".into(),
+            timestamp_utc: Utc::now().to_rfc3339(),
+        };
+        let bd = TokenBreakdown {
+            system_tokens: 98,
+            dream_rule_tokens: 45,
+            repomap_tokens: 310,
+            dependency_sig_tokens: 120,
+            editable_slice_tokens: 240,
+            spec_ut_tokens: 80,
+        };
+        let usage = TokenUsage {
+            input_tokens: 893,
+            cached_input_tokens: 400,
+            reasoning_tokens: 0,
+            code_output_tokens: 42,
+            prefill_duration_ms: 110,
+            eval_duration_ms: 420,
+            cost_usd: 0.0,
+            cloud_equiv_usd: 0.0021,
+            accepted_diff_tokens: 38,
+        };
+
+        let turn = store
+            .record_turn("sess-1", "coder-1", 0, "generating", &bd, &usage, &wire)
+            .unwrap();
+        let restored_req = store
+            .get_wire_blob(&turn.request_sha256)
+            .unwrap()
+            .expect("blob present");
+        assert_eq!(restored_req, wire.request_payload);
+
+        // Insert 3 rules totaling 260 tokens for `src/**/*.rs` and verify the 200-token hard cap!
+        let now = Utc::now().to_rfc3339();
+        let r1 = DreamRule {
+            id: "r1".into(),
+            scope_glob: "src/**/*.rs".into(),
+            rule_text: "Prefer thiserror::Error over anyhow in library modules.".into(),
+            token_count: 90,
+            utility_score: 0.95,
+            match_count: 3,
+            source_episode_ids: vec!["ep1".into()],
+            active: true,
+            updated_at: now.clone(),
+        };
+        let r2 = DreamRule {
+            id: "r2".into(),
+            scope_glob: "src/**/*.rs".into(),
+            rule_text: "Never call unwrap() on user-supplied paths.".into(),
+            token_count: 85,
+            utility_score: 0.80,
+            match_count: 1,
+            source_episode_ids: vec!["ep2".into()],
+            active: true,
+            updated_at: now.clone(),
+        };
+        let r3 = DreamRule {
+            id: "r3".into(),
+            scope_glob: "src/**/*.rs".into(),
+            rule_text: "Low utility rule that exceeds the 200-token ceiling.".into(),
+            token_count: 85,
+            utility_score: 0.20,
+            match_count: 0,
+            source_episode_ids: vec!["ep3".into()],
+            active: true,
+            updated_at: now.clone(),
+        };
+        store.upsert_dream_rule(&r1).unwrap();
+        store.upsert_dream_rule(&r2).unwrap();
+        store.upsert_dream_rule(&r3).unwrap();
+
+        let (selected, used_tok) = store
+            .select_scoped_rules_within_budget(&["src/api/handler.rs".into()], 200)
+            .unwrap();
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].id, "r1");
+        assert_eq!(selected[1].id, "r2");
+        assert_eq!(used_tok, 175);
+        assert!(used_tok <= DEFAULT_MAX_DREAM_RULE_TOKENS);
+
+        // Test journal rollback
+        let before_snap = serde_json::to_string(&vec![r1.clone()]).unwrap();
+        let after_snap = serde_json::to_string(&vec![r1, r2, r3]).unwrap();
+        store
+            .append_dream_journal(&DreamJournalEntry {
+                id: "dj-1".into(),
+                pass_name: "nrem_rules".into(),
+                summary: "Added r2 and r3".into(),
+                token_delta_est: -120,
+                before_snapshot_json: before_snap,
+                after_snapshot_json: after_snap,
+                episode_ids: vec!["ep2".into()],
+                reverted: false,
+                created_at: now,
+            })
+            .unwrap();
+        assert!(store.revert_dream_journal("dj-1").unwrap());
+        let active_after_revert = store.list_active_dream_rules().unwrap();
+        assert_eq!(active_after_revert.len(), 1);
+        assert_eq!(active_after_revert[0].id, "r1");
+    }
+
+    proptest! {
+        #[test]
+        fn token_breakdown_sum_never_overflows(
+            sys in 0u32..50_000,
+            dream in 0u32..200,
+            repo in 0u32..50_000,
+            deps in 0u32..50_000,
+            slices in 0u32..100_000,
+            spec in 0u32..10_000,
+        ) {
+            let bd = TokenBreakdown {
+                system_tokens: sys,
+                dream_rule_tokens: dream,
+                repomap_tokens: repo,
+                dependency_sig_tokens: deps,
+                editable_slice_tokens: slices,
+                spec_ut_tokens: spec,
+            };
+            prop_assert_eq!(
+                bd.total_estimated_input(),
+                sys + dream + repo + deps + slices + spec
+            );
+        }
+    }
+}

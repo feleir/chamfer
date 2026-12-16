@@ -1,0 +1,21 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Chamfer runtime directories (ephemeral worktrees, sockets, local ledger, sandboxes)
+.chamfer/worktrees/
+.chamfer/ledger/
+.chamfer/run/
+.chamfer/dream-sandbox/
+.chamfer/cache/
+
+# Evaluation virtual environments & outputs
+eval/.venv/
+eval/results/
+__pycache__/
+*.pyc
+
+# macOS / Editor noise
+.DS_Store
+.idea/
+.vscode/

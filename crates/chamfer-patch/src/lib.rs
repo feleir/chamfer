@@ -3,8 +3,8 @@ pub mod syntax;
 
 pub use formats::{
     AppliedPatchSet, DiffLine, FileEditOperation, apply_operation_to_buffer,
-    commit_patch_set_to_disk, parse_anchored_udiff, parse_edits, parse_search_replace,
-    parse_whole_file, stage_operations_on_worktree, system_contract_for,
+    commit_patch_set_to_disk, parse_anchored_udiff, parse_edits, parse_need_context_directives,
+    parse_search_replace, parse_whole_file, stage_operations_on_worktree, system_contract_for,
 };
 pub use syntax::{SyntaxDiagnostic, validate_file_syntax};
 
@@ -24,7 +24,7 @@ mod tests {
             let prompt = system_contract_for(fmt);
             let words = prompt.split_whitespace().count();
             assert!(
-                words <= 70,
+                words <= 85,
                 "system contract for {fmt} grew too large ({words} words)"
             );
             assert!(!prompt.contains("\"properties\""));

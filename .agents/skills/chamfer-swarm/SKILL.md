@@ -55,3 +55,20 @@ chamfer swarm race \
   --apply \
   --output json
 ```
+
+## 3. Long-Horizon Wave-Checkpointed Multi-File Migration (`migrate`)
+
+For multi-file language or architecture migrations (e.g., C/Python → Safe Rust) without $O(N^2)$ `read`/`bash` chat bloat, use `chamfer migrate`. It topologically sorts `#include` / module dependencies bottom-up, bounds each wave to $O(1)$ tokens (injecting only upstream Tree-sitter public signatures), enforces `0 unsafe` blocks, and saves crash-resumable checkpoints to `.chamfer/migrations/<id>.toml`:
+
+```bash
+chamfer migrate \
+  --id c-to-rust-v1 \
+  --source-dir legacy_c \
+  --targets src/tableau.rs,src/encrypt.rs,src/decrypt.rs \
+  --source-lang c \
+  --target-lang rust \
+  --forbid-unsafe \
+  --locked-tests src/bin/test_suite.rs \
+  --model ollama/qwen3.5:9b \
+  --output json
+```

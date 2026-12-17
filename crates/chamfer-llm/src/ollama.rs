@@ -41,8 +41,13 @@ impl OllamaProvider {
         let resolved = base_url
             .or(env_url)
             .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
+        let client = Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(300))
+            .build()
+            .unwrap_or_else(|_| Client::new());
         Self {
-            client: Client::new(),
+            client,
             base_url: resolved.trim_end_matches('/').to_string(),
             pricing,
         }
@@ -193,7 +198,24 @@ impl LlmProvider for OllamaProvider {
         let mut eval_duration_ms = 0u64;
 
         while let Some(chunk_res) = byte_stream.next().await {
-            let bytes = chunk_res.context("error reading Ollama NDJSON stream")?;
+            let bytes = match chunk_res {
+                Ok(b) => b,
+                Err(e) => {
+                    // If Ollama closed the chunked stream abruptly AFTER emitting substantive code,
+                    // salvage the generated code rather than losing the entire turn!
+                    if content_acc.len() >= 64 {
+                        tracing::warn!(
+                            "Ollama stream closed early after {} bytes ({e}); salvaging output",
+                            content_acc.len()
+                        );
+                        if eval_count == 0 {
+                            eval_count = ((content_acc.len() + thinking_acc.len()) / 4) as u32;
+                        }
+                        break;
+                    }
+                    return Err(e).context("error reading Ollama NDJSON stream");
+                }
+            };
             let text = String::from_utf8_lossy(&bytes);
             line_buf.push_str(&text);
 

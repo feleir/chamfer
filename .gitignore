@@ -9,8 +9,9 @@
 .chamfer/dream-sandbox/
 .chamfer/cache/
 
-# Evaluation virtual environments & outputs
+# Evaluation virtual environments, external datasets & outputs
 eval/.venv/
+eval/datasets/
 eval/results/
 __pycache__/
 *.pyc

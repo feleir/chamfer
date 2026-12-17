@@ -70,6 +70,21 @@ cargo build --release
 ./target/release/chamfer ledger turns
 ```
 
+## Empirical Benchmarks & Competitive Comparisons
+
+See **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for full methodology, static code-quality scoring (`cargo clippy`, `ruff`, McCabe Cyclomatic Complexity), harness ablations, and comparisons against **Raw Ollama**, the **Aider Polyglot Leaderboard**, and **CRUST-Bench (arXiv:2504.15254)**:
+
+- **RepoMap + AST Span Slicing (`chamfer bench repomap`):** **`100%` (`4/4`) Top-1 localization** and **`-77.1%` input token reduction** (`2,867` vs. `12,512` tokens) across Chamfer's 43-file workspace at `0` LLM token cost.
+- **EvalPlus `HumanEval+` (80× Edge Cases, `ollama/qwen3.5:4b`):** **`100.0%` Pass@1** (`10/10`) vs. Raw Ollama **`80.0%`** (`8/10`) — **`-65.3%` fewer tokens** (`328.6` vs. `1,183.8` tok/solved) and **`4.71×` faster** (`79.1s` vs. `372.1s`).
+- **Aider Polyglot (`Rust` + `Python`, `ollama/qwen3.5:9b`):** **`16.7%` Pass@1 / `33.3%` Pass@2**, **`100.0 / 100` static code quality** (`0` Clippy/Ruff warnings across all 6 tasks), beating cloud `GPT-4o-mini` (`3.6%` Pass@2) by **`9.25×`** at `$0.00` offline.
+- **CRUST-Bench Multi-File C → Safe Rust Migration (`chamfer migrate` / `chamfer bench crust`):** Strictly bounded **`O(1)` `< 6.6k` peak single-wave input tokens**, **`100%` `0 unsafe` enforcement**, and crash-resumable `.chamfer/migrations/<id>.toml` Git wave checkpoints.
+
+```bash
+# Run built-in Aider Polyglot & CRUST-Bench suites
+./target/release/chamfer bench polyglot --model ollama/qwen3.5:9b --languages rust,python --limit-per-lang 3
+./target/release/chamfer bench crust --model ollama/qwen3.5:9b --projects libbeaufort,CircularBuffer,bitset,chtrie
+```
+
 ## Evaluating with `EleutherAI/lm-evaluation-harness`
 
 ```bash

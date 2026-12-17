@@ -185,7 +185,7 @@ async fn execute_assisted_completion(
     let has_sys = req.messages.iter().any(|m| m.role == "system");
     if !has_sys {
         messages.push(ChatMessage::system(
-            "Output clean, syntactically valid code directly satisfying the prompt without conversational filler.",
+            "Output clean, PEP8/idiomatic, syntactically valid code directly satisfying the prompt without unused imports or conversational filler.",
         ));
     }
     for m in &req.messages {

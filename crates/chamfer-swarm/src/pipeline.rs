@@ -9,8 +9,8 @@ use chamfer_core::{
 };
 use chamfer_llm::PricingRegistry;
 use chamfer_patch::{
-    commit_patch_set_to_disk, parse_edits, stage_operations_on_worktree, system_contract_for,
-    validate_file_syntax,
+    commit_patch_set_to_disk, parse_edits, parse_need_context_directives,
+    stage_operations_on_worktree, system_contract_for, validate_file_syntax,
 };
 use chamfer_sandbox::TestTamperGuard;
 use chamfer_vcs::{WorktreeHandle, WorktreeManager};
@@ -189,15 +189,18 @@ pub async fn run_single_agent_pipeline(
     let mut succeeded = false;
     let mut budget_exceeded = false;
     let mut prompt_files_used: Vec<String> = Vec::new();
+    let mut dynamically_expanded_files: Vec<String> = Vec::new();
+    let mut expansions_used = 0u32;
 
-    for attempt in 0..=req.max_retries {
+    let mut attempt = 0u32;
+    while attempt <= req.max_retries {
         deps.bus.wait_if_paused(&req.agent_id).await;
         if deps.bus.is_aborted() {
             break;
         }
 
         // Re-index & re-slice fresh from current worktree state (Stateless Bounded-Turn O(N) scaling!)
-        let current_index = if attempt == 0 {
+        let current_index = if attempt == 0 && expansions_used == 0 {
             repo_index.clone()
         } else {
             RepoIndex::build(&wt.path)?
@@ -214,12 +217,29 @@ pub async fn run_single_agent_pipeline(
                 // On stateless repair turns, omit RepoMap completely to save another ~500 tokens!
                 String::new()
             },
-            3200,
+            3600,
         )?;
-        if attempt == 0 {
+        if attempt == 0 && expansions_used == 0 {
             prompt_files_used = bundle.editable_files.clone();
             prompt_files_used.extend(bundle.dependency_files.clone());
         }
+
+        // Auto-select WholeFile format when creating a new file or rewriting a single small stub (<75 lines)
+        let active_edit_format = if let Some(explicit_fmt) = req.edit_format_override {
+            explicit_fmt
+        } else if bundle.editable_files.len() == 1 {
+            let single_p = wt.path.join(&bundle.editable_files[0]);
+            let line_cnt = std::fs::read_to_string(&single_p)
+                .map(|s| s.lines().count())
+                .unwrap_or(0);
+            if line_cnt <= 75 {
+                EditFormatKind::WholeFile
+            } else {
+                edit_format
+            }
+        } else {
+            edit_format
+        };
 
         // Fetch path-scoped Dream rules strictly capped at <= 200 tokens
         let (dream_rules, _) = deps
@@ -239,8 +259,18 @@ pub async fn run_single_agent_pipeline(
             s
         };
 
-        // Read locked test excerpt if small so Coder sees exact target assertions
-        let locked_excerpt = read_compact_locked_tests(&wt.path, &spec_locked);
+        // Read locked test excerpt (from explicit Spec OR auto-discovered Read-Only locked test files)
+        let auto_locked: Vec<String> = if !spec_locked.is_empty() {
+            spec_locked.clone()
+        } else if let Some(ref g) = tamper_guard {
+            g.locked_relative_paths()
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let locked_excerpt = read_compact_locked_tests(&wt.path, &auto_locked);
         let spec_task_block = build_green_coder_prompt(
             req.spec.as_ref(),
             &req.task_prompt,
@@ -248,16 +278,26 @@ pub async fn run_single_agent_pipeline(
             repair_diagnostic.as_deref(),
         );
 
-        let sys_contract = system_contract_for(edit_format);
+        let sys_contract = system_contract_for(active_edit_format);
+        let expanded_context_block = read_expanded_files(&wt.path, &dynamically_expanded_files);
+        let combined_dep_sigs = if expanded_context_block.is_empty() {
+            bundle.dependency_signatures_block.clone()
+        } else {
+            format!(
+                "{}\n{}",
+                bundle.dependency_signatures_block, expanded_context_block
+            )
+        };
+
         let breakdown = meter_prompt_breakdown(
             sys_contract,
             &dream_block,
             &bundle.repomap_block,
-            &bundle.dependency_signatures_block,
+            &combined_dep_sigs,
             &bundle.editable_slices_block,
             &spec_task_block,
         );
-        if attempt == 0 {
+        if attempt == 0 && expansions_used == 0 {
             first_breakdown = breakdown;
         }
 
@@ -296,8 +336,8 @@ pub async fn run_single_agent_pipeline(
             user_content.push_str(&bundle.repomap_block);
             user_content.push('\n');
         }
-        if !bundle.dependency_signatures_block.is_empty() {
-            user_content.push_str(&bundle.dependency_signatures_block);
+        if !combined_dep_sigs.is_empty() {
+            user_content.push_str(&combined_dep_sigs);
             user_content.push('\n');
         }
         if !bundle.editable_slices_block.is_empty() {
@@ -316,6 +356,10 @@ pub async fn run_single_agent_pipeline(
             },
         });
 
+        let max_out = match thinking_mode {
+            ThinkingMode::On => 6144,
+            _ => 4096,
+        };
         let gen_req = GenerateRequest {
             model: req.model_spec.clone(),
             messages: vec![
@@ -324,7 +368,7 @@ pub async fn run_single_agent_pipeline(
             ],
             temperature: profile.temperature,
             num_ctx: profile.default_num_ctx,
-            max_output_tokens: None,
+            max_output_tokens: Some(max_out),
             thinking: thinking_mode,
         };
 
@@ -354,6 +398,35 @@ pub async fn run_single_agent_pipeline(
         let mut turn_usage = gen_resp.usage.clone();
         let stage_label = if attempt == 0 { "generate" } else { "repair" };
 
+        // Check if the model requested on-demand AST/file expansion (`NEED_CONTEXT: <path>`)
+        let requested_ctx = parse_need_context_directives(&gen_resp.content);
+        if !requested_ctx.is_empty() && expansions_used < 2 {
+            let mut added_any = false;
+            for req_path in requested_ctx {
+                if wt.path.join(&req_path).is_file()
+                    && !dynamically_expanded_files.contains(&req_path)
+                {
+                    dynamically_expanded_files.push(req_path);
+                    added_any = true;
+                }
+            }
+            if added_any {
+                expansions_used += 1;
+                let _ = deps.ledger.record_turn(
+                    &req.session_id,
+                    &req.agent_id,
+                    attempt,
+                    "context-expand",
+                    &breakdown,
+                    &turn_usage,
+                    &gen_resp.wire,
+                );
+                cumulative_usage.accumulate(&turn_usage);
+                // Re-run stateless turn with newly pulled file WITHOUT consuming a failure retry!
+                continue;
+            }
+        }
+
         // Parse plain-text edit blocks
         deps.bus.publish(SessionEvent::AgentStageChanged {
             agent_id: req.agent_id.clone(),
@@ -366,7 +439,7 @@ pub async fn run_single_agent_pipeline(
             None
         };
 
-        let ops = match parse_edits(&gen_resp.content, edit_format, default_file) {
+        let ops = match parse_edits(&gen_resp.content, active_edit_format, default_file) {
             Ok(o) => o,
             Err(parse_err) => {
                 let _ = deps.ledger.record_turn(
@@ -380,10 +453,11 @@ pub async fn run_single_agent_pipeline(
                 );
                 cumulative_usage.accumulate(&turn_usage);
                 repair_diagnostic = Some(format!(
-                    "Edit format parse error: {parse_err}. Emit valid {edit_format} blocks with file paths."
+                    "Edit format parse error: {parse_err}. Emit valid {active_edit_format} blocks with file paths."
                 ));
                 last_verification.syntax_ok = false;
                 last_verification.distilled_failure = repair_diagnostic.clone();
+                attempt += 1;
                 continue;
             }
         };
@@ -405,6 +479,7 @@ pub async fn run_single_agent_pipeline(
                     "Patch anchor mismatch: {apply_err}. Ensure SEARCH lines match FILE content verbatim."
                 ));
                 last_verification.distilled_failure = repair_diagnostic.clone();
+                attempt += 1;
                 continue;
             }
         };
@@ -441,6 +516,7 @@ pub async fn run_single_agent_pipeline(
             repair_diagnostic = Some(msg.clone());
             last_verification.syntax_ok = false;
             last_verification.distilled_failure = Some(msg);
+            attempt += 1;
             continue;
         }
 
@@ -480,6 +556,7 @@ pub async fn run_single_agent_pipeline(
             repair_diagnostic = Some(tamper_err.to_string());
             last_verification.tests_failed = 1;
             last_verification.distilled_failure = repair_diagnostic.clone();
+            attempt += 1;
             continue;
         }
 
@@ -519,6 +596,7 @@ pub async fn run_single_agent_pipeline(
 
             if ver.tests_failed > 0 || ver.distilled_failure.is_some() {
                 repair_diagnostic = ver.distilled_failure;
+                attempt += 1;
                 continue;
             }
         } else {
@@ -624,16 +702,30 @@ pub async fn run_single_agent_pipeline(
     })
 }
 
-fn read_compact_locked_tests(worktree_root: & std::path::Path, explicit: &[String]) -> Option<String> {
+fn read_compact_locked_tests(worktree_root: &std::path::Path, locked_files: &[String]) -> Option<String> {
     let mut out = String::new();
-    for rel in explicit {
+    for rel in locked_files.iter().take(2) {
         let p = worktree_root.join(rel);
         if let Ok(txt) = std::fs::read_to_string(&p) {
             out.push_str(&format!("// {rel}\n"));
-            let snippet: String = txt.lines().take(60).collect::<Vec<_>>().join("\n");
+            let snippet: String = txt.lines().take(95).collect::<Vec<_>>().join("\n");
             out.push_str(&snippet);
             out.push('\n');
         }
     }
     if out.is_empty() { None } else { Some(out) }
+}
+
+fn read_expanded_files(worktree_root: &std::path::Path, rel_paths: &[String]) -> String {
+    let mut out = String::new();
+    for rel in rel_paths {
+        let p = worktree_root.join(rel);
+        if let Ok(txt) = std::fs::read_to_string(&p) {
+            out.push_str(&format!("// EXPANDED_CONTEXT ({rel}):\n"));
+            let snippet: String = txt.lines().take(180).collect::<Vec<_>>().join("\n");
+            out.push_str(&snippet);
+            out.push('\n');
+        }
+    }
+    out
 }

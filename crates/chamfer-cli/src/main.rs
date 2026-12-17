@@ -2,7 +2,10 @@ mod eval_proxy;
 mod skills;
 
 use anyhow::{Context, Result};
-use chamfer_bench::{run_longitudinal_dream_benchmark, run_repomap_slicing_benchmark};
+use chamfer_bench::{
+    CrustBenchConfig, PolyglotBenchConfig, run_crust_benchmark, run_longitudinal_dream_benchmark,
+    run_polyglot_benchmark, run_repomap_slicing_benchmark,
+};
 use chamfer_core::{
     ChangeRequestPayload, DEFAULT_MAX_DREAM_RULE_TOKENS, EditFormatKind, LedgerStore, LlmProvider,
     SandboxBackend, SpecContract, SwarmManifest, ThinkingMode, encode_ndjson,
@@ -11,8 +14,9 @@ use chamfer_dream::{DreamConfig, run_dream_cycle};
 use chamfer_llm::{OllamaProvider, PricingRegistry, ProviderRouter};
 use chamfer_sandbox::{ContainerSandbox, NativeOsSandbox};
 use chamfer_swarm::{
-    AgentRunRequest, CoordinatorBus, RuntimeDeps, connect_ipc_client, run_dag_swarm,
-    run_race_swarm, run_single_agent_pipeline, run_spec_tdd_pipeline,
+    AgentRunRequest, CoordinatorBus, MigrationPlan, RuntimeDeps, auto_discover_migration_steps,
+    connect_ipc_client, run_checkpointed_migration, run_dag_swarm, run_race_swarm,
+    run_single_agent_pipeline, run_spec_tdd_pipeline,
 };
 use chamfer_tui::{MultiWindowApp, run_interactive_tui, spawn_popout_os_window};
 use chamfer_vcs::{WorktreeHandle, WorktreeManager, detect_remote_forge, format_token_receipt_markdown};
@@ -139,6 +143,43 @@ enum Commands {
     Swarm {
         #[command(subcommand)]
         action: SwarmAction,
+    },
+
+    /// Long-horizon wave-checkpointed multi-file repository migration (`O(1)` bounded context + crash-resumable checkpoints)
+    Migrate {
+        /// Migration session ID (used for resumable `.chamfer/migrations/<id>.toml` checkpoints)
+        #[arg(long, default_value = "repo-migration")]
+        id: String,
+        /// Directory containing legacy source files (relative to `--repo`)
+        #[arg(long)]
+        source_dir: String,
+        /// Target migrated module files (comma-separated, relative to `--repo`)
+        #[arg(long, value_delimiter = ',')]
+        targets: Vec<String>,
+        /// Source language (`c`, `python`, `js`, `ts`)
+        #[arg(long, default_value = "c")]
+        source_lang: String,
+        /// Target language (`rust`, `python`)
+        #[arg(long, default_value = "rust")]
+        target_lang: String,
+        /// Enforce `0 unsafe` blocks in generated Rust modules
+        #[arg(long, default_value_t = true)]
+        forbid_unsafe: bool,
+        /// Read-only locked test files (comma-separated)
+        #[arg(long, value_delimiter = ',')]
+        locked_tests: Vec<String>,
+        /// Intermediate compiler/typecheck gate run after each wave
+        #[arg(long, default_value = "cargo test --no-run --quiet")]
+        intermediate_verify_cmd: String,
+        /// Final test suite gate run after the final wave
+        #[arg(long, default_value = "cargo test --quiet")]
+        final_verify_cmd: String,
+        #[arg(short, long, default_value = "ollama/qwen3.5:9b")]
+        model: String,
+        #[arg(long, default_value_t = 2)]
+        max_retries: u32,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Human)]
+        output: OutputFormat,
     },
 
     /// Attach a standalone native OS terminal window to a live Chamfer Coordinator Unix Socket
@@ -408,6 +449,42 @@ enum BenchAction {
         #[arg(short, long, default_value = "ollama/qwen3.5:4b")]
         model: String,
     },
+    /// Run the established `Aider-AI/polyglot-benchmark` (Rust & Python tracks) with static code-quality scoring
+    Polyglot {
+        #[arg(short, long, default_value = "ollama/qwen3.5:4b")]
+        model: String,
+        #[arg(long, value_delimiter = ',', default_value = "rust,python")]
+        languages: Vec<String>,
+        #[arg(long, default_value_t = 3)]
+        limit_per_lang: usize,
+        #[arg(long, value_delimiter = ',')]
+        exercises: Vec<String>,
+        #[arg(long, default_value_t = 1)]
+        max_retries: u32,
+        #[arg(long)]
+        dataset_dir: Option<PathBuf>,
+        #[arg(long)]
+        markdown_out: Option<PathBuf>,
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+    },
+    /// Run `CRUST-Bench` multi-file C-to-Safe-Rust repository migration benchmark (`0 unsafe` + kernel-locked tests)
+    Crust {
+        #[arg(short, long, default_value = "ollama/qwen3.5:9b")]
+        model: String,
+        #[arg(long, value_delimiter = ',')]
+        projects: Vec<String>,
+        #[arg(long, default_value_t = 4)]
+        limit: usize,
+        #[arg(long, default_value_t = 2)]
+        max_retries: u32,
+        #[arg(long)]
+        dataset_dir: Option<PathBuf>,
+        #[arg(long)]
+        markdown_out: Option<PathBuf>,
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+    },
 }
 
 #[tokio::main]
@@ -486,6 +563,80 @@ async fn main() -> Result<()> {
                 let llm = router.resolve(&model)?;
                 let rep = run_longitudinal_dream_benchmark(llm, &model).await?;
                 println!("{}", serde_json::to_string_pretty(&rep)?);
+            }
+            BenchAction::Polyglot {
+                model,
+                languages,
+                limit_per_lang,
+                exercises,
+                max_retries,
+                dataset_dir,
+                markdown_out,
+                json_out,
+            } => {
+                let ds = dataset_dir
+                    .unwrap_or_else(|| cli.repo.join("eval/datasets/polyglot-benchmark"));
+                let scorecard = run_polyglot_benchmark(&PolyglotBenchConfig {
+                    chamfer_repo_root: cli.repo.clone(),
+                    dataset_dir: ds,
+                    model_spec: model,
+                    languages,
+                    limit_per_language: limit_per_lang,
+                    explicit_exercises: exercises,
+                    max_retries,
+                })
+                .await?;
+                let json_str = serde_json::to_string_pretty(&scorecard)?;
+                let md_str = scorecard.to_markdown_report();
+                if let Some(j_path) = json_out {
+                    if let Some(p) = j_path.parent() {
+                        std::fs::create_dir_all(p)?;
+                    }
+                    std::fs::write(&j_path, &json_str)?;
+                }
+                if let Some(m_path) = markdown_out {
+                    if let Some(p) = m_path.parent() {
+                        std::fs::create_dir_all(p)?;
+                    }
+                    std::fs::write(&m_path, &md_str)?;
+                }
+                println!("{md_str}\n{json_str}");
+            }
+            BenchAction::Crust {
+                model,
+                projects,
+                limit,
+                max_retries,
+                dataset_dir,
+                markdown_out,
+                json_out,
+            } => {
+                let ds =
+                    dataset_dir.unwrap_or_else(|| cli.repo.join("eval/datasets/CRUST-bench"));
+                let scorecard = run_crust_benchmark(&CrustBenchConfig {
+                    chamfer_repo_root: cli.repo.clone(),
+                    dataset_dir: ds,
+                    model_spec: model,
+                    projects,
+                    limit,
+                    max_retries_per_step: max_retries,
+                })
+                .await?;
+                let json_str = serde_json::to_string_pretty(&scorecard)?;
+                let md_str = scorecard.to_markdown_report();
+                if let Some(j_path) = json_out {
+                    if let Some(p) = j_path.parent() {
+                        std::fs::create_dir_all(p)?;
+                    }
+                    std::fs::write(&j_path, &json_str)?;
+                }
+                if let Some(m_path) = markdown_out {
+                    if let Some(p) = m_path.parent() {
+                        std::fs::create_dir_all(p)?;
+                    }
+                    std::fs::write(&m_path, &md_str)?;
+                }
+                println!("{md_str}\n{json_str}");
             }
         },
         other => run_repo_command(&cli.repo, other).await?,
@@ -1221,6 +1372,70 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
                         .await?;
                     println!("Published {} #{}: {}", pr.provider, pr.id, pr.url);
                 }
+            }
+        }
+        Commands::Migrate {
+            id,
+            source_dir,
+            targets,
+            source_lang,
+            target_lang,
+            forbid_unsafe,
+            locked_tests,
+            intermediate_verify_cmd,
+            final_verify_cmd,
+            model,
+            max_retries,
+            output,
+        } => {
+            let steps = auto_discover_migration_steps(
+                worktrees.repo_root(),
+                &source_dir,
+                &targets,
+                &source_lang,
+            )?;
+            let plan = MigrationPlan {
+                migration_id: id.clone(),
+                source_language: source_lang,
+                target_language: target_lang,
+                forbid_unsafe,
+                locked_test_files: locked_tests,
+                intermediate_verify_cmd: if intermediate_verify_cmd.trim().is_empty() {
+                    None
+                } else {
+                    Some(intermediate_verify_cmd)
+                },
+                final_verify_cmd,
+                steps,
+            };
+            let deps = RuntimeDeps {
+                worktrees,
+                ledger,
+                sandbox: Arc::new(NativeOsSandbox::new()),
+                pricing,
+                bus: CoordinatorBus::new(&id, None),
+            };
+            let outcome =
+                run_checkpointed_migration(&deps, &router, plan, &model, max_retries).await?;
+            match output {
+                OutputFormat::Json | OutputFormat::Ndjson => {
+                    println!("{}", serde_json::to_string_pretty(&outcome)?);
+                }
+                OutputFormat::Human => {
+                    println!(
+                        "Migration [{}] status={} | modules={}/{} | unsafe_found={} | peak_step_in={} tok | total_tok={}",
+                        outcome.migration_id,
+                        outcome.status,
+                        outcome.modules_completed,
+                        outcome.modules_total,
+                        outcome.unsafe_blocks_found,
+                        outcome.peak_single_step_input_tokens,
+                        outcome.cumulative_tokens.total_tokens()
+                    );
+                }
+            }
+            if outcome.status != "passed" {
+                std::process::exit(1);
             }
         }
         _ => {}

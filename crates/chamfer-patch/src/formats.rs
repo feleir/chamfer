@@ -10,16 +10,18 @@ pub fn system_contract_for(format: EditFormatKind) -> &'static str {
     match format {
         EditFormatKind::SearchReplace => {
             "You are Chamfer, a surgical code generator. Emit ONLY plain-text file edits—no prose, no JSON tool calls.\n\
+If a needed file is missing from context, emit ONLY: NEED_CONTEXT: <relative_path>\n\
 For each edit, write the relative file path on its own line followed immediately by:\n\
 <<<<<<< SEARCH\n\
-<exact existing lines, or empty for new file>\n\
+<only the 3-8 changed lines + 2 context lines; never full file>\n\
 =======\n\
 <replacement lines>\n\
 >>>>>>> REPLACE"
         }
         EditFormatKind::AnchoredUdiff => {
             "You are Chamfer, a surgical code generator. Emit ONLY standard unified diffs—no prose, no JSON tool calls.\n\
-Use exact context lines around changes:\n\
+If a needed file is missing from context, emit ONLY: NEED_CONTEXT: <relative_path>\n\
+Use exact context lines:\n\
 --- a/<relative_path>\n\
 +++ b/<relative_path>\n\
 @@ ... @@\n\
@@ -29,13 +31,43 @@ Use exact context lines around changes:\n\
         }
         EditFormatKind::WholeFile => {
             "You are Chamfer, a surgical code generator. Emit ONLY complete file blocks—no prose, no JSON tool calls.\n\
+If a needed file is missing from context, emit ONLY: NEED_CONTEXT: <relative_path>\n\
 For each modified or created file:\n\
 FILE: <relative_path>\n\
 ```\n\
-<full file source>\n\
+<full idiomatic file source>\n\
 ```"
         }
     }
+}
+
+/// Extracts any `NEED_CONTEXT: <relative_path>` directives requested by the LLM for on-demand AST expansion.
+pub fn parse_need_context_directives(raw_output: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for line in raw_output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("NEED_CONTEXT:") {
+            for item in rest.split(',') {
+                let cleaned = item
+                    .trim()
+                    .trim_matches('`')
+                    .split("::")
+                    .next()
+                    .unwrap_or("")
+                    .split(':')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !cleaned.is_empty()
+                    && !cleaned.contains("..")
+                    && !paths.contains(&cleaned.to_string())
+                {
+                    paths.push(cleaned.to_string());
+                }
+            }
+        }
+    }
+    paths
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,10 +313,22 @@ pub fn parse_whole_file(
 
     while i < lines.len() {
         let line = lines[i];
-        if let Some(p) = clean_candidate_path(line) {
+        let trimmed = line.trim();
+        // Only accept explicit `FILE:` headers or true path-only lines (not prose sentences ending in `.`)
+        if (trimmed.starts_with("FILE:")
+            || trimmed.starts_with("File:")
+            || (!trimmed.contains(' ') && trimmed.contains('/')))
+            && let Some(p) = clean_candidate_path(line)
+        {
+            pending_file = Some(p);
+        } else if default_file.is_none()
+            && !trimmed.contains(' ')
+            && let Some(p) = clean_candidate_path(line)
+        {
             pending_file = Some(p);
         }
-        if line.trim_start().starts_with("```") {
+
+        if trimmed.starts_with("```") {
             if pending_file.is_none() {
                 pending_file = clean_candidate_path(line)
                     .or_else(|| default_file.map(ToString::to_string));
@@ -308,6 +352,31 @@ pub fn parse_whole_file(
         }
         i += 1;
     }
+
+    // Fallback for single-file tasks where a local model emitted raw unfenced code directly
+    if ops.is_empty()
+        && let Some(single) = default_file
+    {
+        let trimmed_raw = raw.trim();
+        let looks_like_raw_code = trimmed_raw.starts_with("def ")
+            || trimmed_raw.starts_with("import ")
+            || trimmed_raw.starts_with("from ")
+            || trimmed_raw.starts_with("class ")
+            || trimmed_raw.starts_with("pub ")
+            || trimmed_raw.starts_with("use ")
+            || trimmed_raw.starts_with("fn ")
+            || trimmed_raw.starts_with("mod ")
+            || trimmed_raw.starts_with("#![");
+        if looks_like_raw_code && !trimmed_raw.contains("<<<<<<<") {
+            let mut content = trimmed_raw.to_string();
+            content.push('\n');
+            ops.push(FileEditOperation::WholeFile {
+                file_path: single.to_string(),
+                content,
+            });
+        }
+    }
+
     Ok(ops)
 }
 
@@ -414,6 +483,23 @@ fn apply_search_replace_buffer(
                 trailing_newline,
             ));
         }
+    }
+
+    // Tier 4: Small-file complete-module replacement fallback (when existing file <= 90 lines
+    // and REPLACE is a complete syntactically valid module replacing a starter stub)
+    if src_lines.len() <= 90
+        && replace_lines.len() >= 3
+        && (replace.contains("pub fn ")
+            || replace.contains("fn ")
+            || replace.contains("def ")
+            || replace.contains("class "))
+        && crate::syntax::validate_file_syntax(file_path, replace).is_empty()
+    {
+        let mut out = replace.to_string();
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        return Ok(out);
     }
 
     bail!("failed to match SEARCH block in '{file_path}'")

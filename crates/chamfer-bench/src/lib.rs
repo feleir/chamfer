@@ -1,3 +1,16 @@
+pub mod crust;
+pub mod polyglot;
+pub mod quality;
+
+pub use crust::{
+    CrustBenchConfig, CrustBenchmarkScorecard, CrustRepoScore, run_crust_benchmark,
+};
+pub use polyglot::{
+    LanguageAggregate, PolyglotBenchConfig, PolyglotBenchmarkScorecard, PolyglotTaskScore,
+    run_polyglot_benchmark,
+};
+pub use quality::{CodeQualityMetrics, evaluate_code_quality};
+
 use anyhow::Result;
 use chamfer_context::{RepoIndex, build_surgical_context, count_tokens};
 use chamfer_core::{EditFormatKind, EpisodeRecord, LedgerStore, LlmProvider};

@@ -213,7 +213,7 @@ pub async fn run_polyglot_benchmark(cfg: &PolyglotBenchConfig) -> Result<Polyglo
                 ex_name,
                 cfg.model_spec
             );
-            let score = evaluate_single_polyglot_exercise(
+            let score = match evaluate_single_polyglot_exercise(
                 &lang_norm,
                 &ex_dir,
                 &cfg.model_spec,
@@ -225,7 +225,30 @@ pub async fn run_polyglot_benchmark(cfg: &PolyglotBenchConfig) -> Result<Polyglo
                 &venv_ruff,
                 &shared_cargo_target,
             )
-            .await?;
+            .await
+            {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("[polyglot]   -> {lang_norm}::{ex_name} error: {err:#}");
+                    PolyglotTaskScore {
+                        language: lang_norm.clone(),
+                        exercise: ex_name,
+                        pass_at_1: false,
+                        pass_at_2: false,
+                        retries_used: cfg.max_retries,
+                        tests_passed: 0,
+                        tests_failed: 1,
+                        input_tokens: 0,
+                        cached_input_tokens: 0,
+                        code_output_tokens: 0,
+                        reasoning_tokens: 0,
+                        total_tokens: 0,
+                        elapsed_ms: 0,
+                        quality: CodeQualityMetrics::default(),
+                        failure_reason: Some(format!("{err:#}")),
+                    }
+                }
+            };
             eprintln!(
                 "[polyglot]   -> {}::{} pass@1={} pass@2={} retries={} tok={} quality={:.1}",
                 lang_norm,

@@ -11,6 +11,10 @@ use reqwest::Client;
 use serde::Deserialize;
 use std::time::Instant;
 
+/// Hard ceiling on streamed `<think>` characters (~512 tokens) before auto-transitioning a local model
+/// to direct `think: false` code emission, preventing 9B models from burning 100% of `num_predict` in `<think>`.
+const MAX_STREAMED_THINKING_CHARS: usize = 2048;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct OllamaRunningModel {
     pub name: String,
@@ -43,7 +47,7 @@ impl OllamaProvider {
             .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
         let client = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(15))
-            .timeout(std::time::Duration::from_secs(300))
+            .timeout(std::time::Duration::from_secs(420))
             .build()
             .unwrap_or_else(|_| Client::new());
         Self {
@@ -196,6 +200,7 @@ impl LlmProvider for OllamaProvider {
         let mut eval_count = 0u32;
         let mut prefill_duration_ms = 0u64;
         let mut eval_duration_ms = 0u64;
+        let mut thinking_cap_triggered = false;
 
         while let Some(chunk_res) = byte_stream.next().await {
             let bytes = match chunk_res {
@@ -257,6 +262,73 @@ impl LlmProvider for OllamaProvider {
                     prefill_duration_ms =
                         frame["prompt_eval_duration"].as_u64().unwrap_or(0) / 1_000_000;
                     eval_duration_ms = frame["eval_duration"].as_u64().unwrap_or(0) / 1_000_000;
+                }
+            }
+
+            // Enforce hard <= 512-token thinking budget: if the model is stuck inside `<think>` with 0 code emitted,
+            // drop the runaway stream and transition immediately to `think: false` code emission seeded with the notes!
+            if req.thinking == ThinkingMode::On
+                && content_acc.is_empty()
+                && thinking_acc.len() >= MAX_STREAMED_THINKING_CHARS
+            {
+                thinking_cap_triggered = true;
+                break;
+            }
+        }
+        drop(byte_stream);
+
+        if thinking_cap_triggered || (req.thinking == ThinkingMode::On && content_acc.trim().is_empty() && !thinking_acc.is_empty()) {
+            let capped_notes: String = thinking_acc.chars().take(MAX_STREAMED_THINKING_CHARS).collect();
+            let capped_think_tok = (capped_notes.len() / 4) as u32;
+            let mut followup_msgs = messages.clone();
+            followup_msgs.push(serde_json::json!({
+                "role": "user",
+                "content": format!(
+                    "REASONING_SCRATCHPAD (budget reached):\n{capped_notes}\n\nNow emit ONLY the final plain-text code edit immediately:"
+                )
+            }));
+            let mut followup_body = body.clone();
+            followup_body["messages"] = serde_json::json!(followup_msgs);
+            followup_body["think"] = serde_json::json!(false);
+
+            let resp2 = self
+                .client
+                .post(&endpoint)
+                .header("Content-Type", "application/json")
+                .body(serde_json::to_string(&followup_body)?)
+                .send()
+                .await
+                .with_context(|| format!("failed connecting to Ollama followup {endpoint}"))?;
+            if resp2.status().is_success() {
+                let mut s2 = resp2.bytes_stream();
+                let mut lb2 = String::new();
+                while let Some(Ok(b2)) = s2.next().await {
+                    lb2.push_str(&String::from_utf8_lossy(&b2));
+                    while let Some(nl) = lb2.find('\n') {
+                        let ln: String = lb2.drain(..=nl).collect();
+                        let tr = ln.trim();
+                        if tr.is_empty() {
+                            continue;
+                        }
+                        raw_wire_response.push_str(tr);
+                        raw_wire_response.push('\n');
+                        if let Ok(fr) = serde_json::from_str::<serde_json::Value>(tr) {
+                            if let Some(cd) = fr["message"]["content"].as_str()
+                                && !cd.is_empty()
+                            {
+                                content_acc.push_str(cd);
+                                on_chunk(StreamChunk::ContentDelta(cd.to_string()));
+                            }
+                            if fr["done"].as_bool().unwrap_or(false) {
+                                prompt_eval_count +=
+                                    fr["prompt_eval_count"].as_u64().unwrap_or(0) as u32;
+                                prompt_eval_cached_count +=
+                                    fr["prompt_eval_cached_count"].as_u64().unwrap_or(0) as u32;
+                                eval_count = capped_think_tok
+                                    + (fr["eval_count"].as_u64().unwrap_or(0) as u32);
+                            }
+                        }
+                    }
                 }
             }
         }

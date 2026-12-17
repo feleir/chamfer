@@ -74,4 +74,53 @@ mod tests {
             bundle.sliced_bundle_tokens
         );
     }
+
+    #[test]
+    fn giant_2500_line_class_is_auto_budget_sliced_and_micro_localizer_parses_targets() {
+        let dir = tempdir().unwrap();
+        let pkg = dir.path().join("django").join("sql");
+        std::fs::create_dir_all(&pkg).unwrap();
+
+        let mut giant_query_py = String::from("class Query:\n");
+        for idx in 0..300 {
+            giant_query_py.push_str(&format!(
+                "    def helper_method_{idx}(self, x):\n        a = x + {idx}\n        b = a * 2\n        c = b - 1\n        return c\n\n"
+            ));
+        }
+        giant_query_py.push_str(
+            "    def resolve_window_expression(self, expr):\n        return expr.wrap()\n",
+        );
+        std::fs::write(pkg.join("query.py"), &giant_query_py).unwrap();
+
+        let index = RepoIndex::build(dir.path()).unwrap();
+        let (ranked, repomap) = index.rank_and_render_repomap(
+            "fix bug in Query.resolve_window_expression",
+            &[],
+            &[],
+            400,
+        );
+        let bundle = build_surgical_context(
+            dir.path(),
+            &index,
+            "fix bug in Query.resolve_window_expression",
+            &[],
+            &ranked,
+            repomap,
+            2400,
+        )
+        .unwrap();
+
+        assert!(bundle.sliced_bundle_tokens < 2400);
+        assert!(bundle.editable_slices_block.contains("class Query"));
+        assert!(
+            bundle
+                .editable_slices_block
+                .contains("def resolve_window_expression")
+        );
+
+        let menu = index.render_localization_candidates("resolve_window_expression", &ranked, 10);
+        assert!(menu.contains("django/sql/query.py"));
+        let parsed = index.parse_localized_targets("TARGET_FILES: `django/sql/query.py`, missing.py", 2);
+        assert_eq!(parsed, vec!["django/sql/query.py".to_string()]);
+    }
 }

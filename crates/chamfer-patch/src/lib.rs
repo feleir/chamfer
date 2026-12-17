@@ -6,7 +6,10 @@ pub use formats::{
     commit_patch_set_to_disk, parse_anchored_udiff, parse_edits, parse_need_context_directives,
     parse_search_replace, parse_whole_file, stage_operations_on_worktree, system_contract_for,
 };
-pub use syntax::{SyntaxDiagnostic, validate_file_syntax};
+pub use syntax::{
+    SyntaxDiagnostic, extract_public_interface_signatures, validate_file_syntax,
+    verify_public_signatures_preserved,
+};
 
 #[cfg(test)]
 mod tests {
@@ -79,6 +82,23 @@ pub fn compute(&self, x: i32) -> i32 {
 
         let broken_py = "def greet(name: str)\n    return name\n"; // missing `:`
         assert!(!validate_file_syntax("app.py", broken_py).is_empty());
+    }
+
+    #[test]
+    fn interface_signature_guard_catches_option_wrapping_in_zero_ms() {
+        let starter = "pub fn leftpad(s: &str, pad: &str, min_len: usize, dst: &mut [u8]) -> usize {\n    unimplemented!()\n}\n";
+        let sigs = extract_public_interface_signatures("src/leftpad.rs", starter);
+        assert_eq!(sigs.len(), 1);
+
+        // Valid implementation (even adding local `mut min_len: usize`) -> 0 violations!
+        let valid = "pub fn leftpad(s: &str, pad: &str, mut min_len: usize, dst: &mut [u8]) -> usize {\n    min_len += 0;\n    s.len().min(dst.len())\n}\n";
+        assert!(verify_public_signatures_preserved("src/leftpad.rs", &sigs, valid).is_empty());
+
+        // Invalid signature mutation (`s: &str` -> `s: Option<&str>`) -> caught immediately in 0 ms!
+        let mutated = "pub fn leftpad(s: Option<&str>, pad: &str, min_len: usize, dst: &mut [u8]) -> usize {\n    0\n}\n";
+        let errs = verify_public_signatures_preserved("src/leftpad.rs", &sigs, mutated);
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("altered public signature"));
     }
 
     proptest! {

@@ -2,7 +2,7 @@ use crate::bus::CoordinatorBus;
 use crate::pipeline::{AgentRunRequest, RuntimeDeps, run_single_agent_pipeline};
 use anyhow::{Context, Result};
 use chamfer_context::RepoIndex;
-use chamfer_core::{SpecContract, ThinkingMode, TokenUsage, VerificationSummary};
+use chamfer_core::{SpecContract, TokenUsage, VerificationSummary};
 use chamfer_llm::ProviderRouter;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -367,9 +367,9 @@ pub async fn run_checkpointed_migration(
         }
 
         let safety_rule = if plan.forbid_unsafe {
-            "CRITICAL SAFETY INVARIANT: Emit 100% safe, idiomatic Rust. Do NOT use `unsafe` blocks, raw pointers (`*const`/`*mut`), or `libc` FFI. Replace every `unimplemented!()` body while preserving the EXACT public function/struct/const signatures in the target file."
+            "CRITICAL SAFETY & SIGNATURE INVARIANT: Emit 100% safe, idiomatic Rust (`0 unsafe` blocks, no raw pointers `*const`/`*mut`, no `libc`). NEVER change any existing `pub fn` or `pub struct` parameter/return types in the target file (e.g. do NOT change `&str` to `Option<&str>`). Only replace `unimplemented!()` bodies."
         } else {
-            "Replace every `unimplemented!()` body while preserving exact public function and struct signatures."
+            "NEVER change any existing `pub fn` or `pub struct` parameter/return types; only replace `unimplemented!()` bodies."
         };
 
         let verify_cmd = if is_final_step {
@@ -399,7 +399,17 @@ Implement the complete `{target_file}` module cleanly.",
             bus: CoordinatorBus::new(&step_session, None),
         };
 
-        let step_spec = if plan.locked_test_files.is_empty() {
+        let starter_pub_sigs: Vec<String> = std::fs::read_to_string(repo_root.join(&target_file))
+            .ok()
+            .map(|src| {
+                chamfer_patch::extract_public_interface_signatures(&target_file, &src)
+                    .into_iter()
+                    .map(|(_, sig)| sig)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let step_spec = if plan.locked_test_files.is_empty() && starter_pub_sigs.is_empty() {
             None
         } else {
             Some(SpecContract {
@@ -410,6 +420,7 @@ Implement the complete `{target_file}` module cleanly.",
                     plan.source_language, plan.target_language, target_file
                 ),
                 target_files: vec![target_file.clone()],
+                public_signatures: starter_pub_sigs,
                 locked_test_files: plan.locked_test_files.clone(),
                 verify_command: verify_cmd.clone(),
                 ..Default::default()
@@ -434,9 +445,10 @@ Implement the complete `{target_file}` module cleanly.",
                 protect_inline_cfg_test: true,
                 max_retries: max_retries_per_step,
                 max_input_token_budget: 14_000,
-                // Let pipeline auto-pick WholeFile for initial stub (<75 lines) and auto-switch to surgical SearchReplace for compiler repairs!
+                // Let pipeline auto-pick WholeFile for initial stub (<75 lines), surgical SearchReplace for repairs,
+                // and Adaptive Stage-Gated Thinking (Off on Attempt 0 -> On during Attempt >= 1 compiler/test repairs)!
                 edit_format_override: None,
-                thinking_override: Some(ThinkingMode::Off),
+                thinking_override: None,
                 auto_apply_to_main: true,
             },
         )

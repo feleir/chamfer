@@ -9,8 +9,9 @@ use chamfer_core::{
 };
 use chamfer_llm::PricingRegistry;
 use chamfer_patch::{
-    commit_patch_set_to_disk, parse_edits, parse_need_context_directives,
-    stage_operations_on_worktree, system_contract_for, validate_file_syntax,
+    commit_patch_set_to_disk, extract_public_interface_signatures, parse_edits,
+    parse_need_context_directives, stage_operations_on_worktree, system_contract_for,
+    validate_file_syntax, verify_public_signatures_preserved,
 };
 use chamfer_sandbox::TestTamperGuard;
 use chamfer_vcs::{WorktreeHandle, WorktreeManager};
@@ -18,6 +19,7 @@ use chamfer_verify::{
     build_green_coder_prompt, detect_verify_command, run_sandboxed_verification,
 };
 use chrono::Utc;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -152,8 +154,73 @@ pub async fn run_single_agent_pipeline(
 
     let priors = deps.ledger.list_repomap_priors().unwrap_or_default();
     let repo_index = RepoIndex::build(&wt.path)?;
-    let (ranked_files, repomap_block) =
+    let (mut ranked_files, mut repomap_block) =
         repo_index.rank_and_render_repomap(&query_text, &target_files, &priors, 550);
+
+    let mut cumulative_usage = TokenUsage::default();
+
+    // Zero-Tool Micro-Localization Pass for Large Unpinned Repositories (>40 indexed files, e.g. SWE-bench):
+    // Picks 1-2 exact production target files from Top-18 PageRank candidates in ~500 tokens (<1s) before slicing!
+    if target_files.is_empty() && repo_index.files.len() > 40 {
+        let menu = repo_index.render_localization_candidates(&query_text, &ranked_files, 18);
+        if !menu.is_empty() {
+            let loc_req = GenerateRequest {
+                model: req.model_spec.clone(),
+                messages: vec![
+                    ChatMessage::system(
+                        "You are Chamfer's fault localizer. Pick the 1 to 2 source files most likely needing edits. Output ONLY: TARGET_FILES: <path1>, <path2>",
+                    ),
+                    ChatMessage::user(format!(
+                        "ISSUE:\n{}\n\nCANDIDATE_FILES:\n{menu}",
+                        query_text.chars().take(1800).collect::<String>()
+                    )),
+                ],
+                temperature: 0.0,
+                num_ctx: profile.default_num_ctx,
+                max_output_tokens: Some(96),
+                thinking: ThinkingMode::Off,
+            };
+            if let Ok(loc_resp) = llm.generate(loc_req).await {
+                let _ = deps.ledger.record_turn(
+                    &req.session_id,
+                    &req.agent_id,
+                    0,
+                    "localize",
+                    &TokenBreakdown::default(),
+                    &loc_resp.usage,
+                    &loc_resp.wire,
+                );
+                cumulative_usage.accumulate(&loc_resp.usage);
+                let picked = repo_index.parse_localized_targets(&loc_resp.content, 2);
+                if !picked.is_empty() {
+                    target_files = picked;
+                    (ranked_files, repomap_block) = repo_index.rank_and_render_repomap(
+                        &query_text,
+                        &target_files,
+                        &priors,
+                        550,
+                    );
+                }
+            }
+        }
+    }
+
+    // Snapshot starter public signatures if SpecContract enforces public_signatures (0-ms InterfaceSignatureGuard!)
+    let mut locked_interface_sigs: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    if req
+        .spec
+        .as_ref()
+        .is_some_and(|s| !s.public_signatures.is_empty())
+    {
+        for rel in &target_files {
+            if let Ok(starter_src) = std::fs::read_to_string(wt.path.join(rel)) {
+                let sigs = extract_public_interface_signatures(rel, &starter_src);
+                if !sigs.is_empty() {
+                    locked_interface_sigs.insert(rel.clone(), sigs);
+                }
+            }
+        }
+    }
 
     deps.bus.publish(SessionEvent::AgentStageChanged {
         agent_id: req.agent_id.clone(),
@@ -172,7 +239,6 @@ pub async fn run_single_agent_pipeline(
             }
         });
 
-    let mut cumulative_usage = TokenUsage::default();
     let mut first_breakdown = TokenBreakdown::default();
     let mut last_verification = VerificationSummary {
         syntax_ok: true,
@@ -192,26 +258,36 @@ pub async fn run_single_agent_pipeline(
     let mut dynamically_expanded_files: Vec<String> = Vec::new();
     let mut expansions_used = 0u32;
 
-    let mut attempt = 0u32;
-    while attempt <= req.max_retries {
+    // Separate cheap compiler/syntax/format repairs from functional test-assertion retries,
+    // while tracking the highest-scoring worktree snapshot `(compiled_ok, tests_passed, -tests_failed)`!
+    let mut func_attempt = 0u32;
+    let mut compile_repairs_used = 0u32;
+    let max_compile_repairs = if req.max_retries > 0 { 2u32 } else { 0u32 };
+    let max_total_turns = req.max_retries + max_compile_repairs + 1;
+    let mut turn_idx = 0u32;
+    let mut initial_file_states: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut best_snapshot: Option<BestWorktreeSnapshot> = None;
+    let mut restored_to_best_on_exit = false;
+
+    while func_attempt <= req.max_retries && turn_idx < max_total_turns {
         deps.bus.wait_if_paused(&req.agent_id).await;
         if deps.bus.is_aborted() {
             break;
         }
 
         // Re-index & re-slice fresh from current worktree state (Stateless Bounded-Turn O(N) scaling!)
-        let current_index = if attempt == 0 && expansions_used == 0 {
+        let current_index = if turn_idx == 0 && expansions_used == 0 {
             repo_index.clone()
         } else {
             RepoIndex::build(&wt.path)?
         };
-        let bundle = build_surgical_context(
+        let mut bundle = build_surgical_context(
             &wt.path,
             &current_index,
             &query_text,
             &target_files,
             &ranked_files,
-            if attempt == 0 {
+            if turn_idx == 0 {
                 repomap_block.clone()
             } else {
                 // On stateless repair turns, omit RepoMap completely to save another ~500 tokens!
@@ -219,7 +295,7 @@ pub async fn run_single_agent_pipeline(
             },
             3600,
         )?;
-        if attempt == 0 && expansions_used == 0 {
+        if turn_idx == 0 && expansions_used == 0 {
             prompt_files_used = bundle.editable_files.clone();
             prompt_files_used.extend(bundle.dependency_files.clone());
         }
@@ -259,7 +335,7 @@ pub async fn run_single_agent_pipeline(
             s
         };
 
-        // Read locked test excerpt (from explicit Spec OR auto-discovered Read-Only locked test files)
+        // Extract full-file imports/exports + representative assertions across matched Read-Only locked tests
         let auto_locked: Vec<String> = if !spec_locked.is_empty() {
             spec_locked.clone()
         } else if let Some(ref g) = tamper_guard {
@@ -270,7 +346,12 @@ pub async fn run_single_agent_pipeline(
         } else {
             Vec::new()
         };
-        let locked_excerpt = read_compact_locked_tests(&wt.path, &auto_locked);
+        let locked_excerpt = extract_locked_test_contract_summary(
+            &wt.path,
+            &auto_locked,
+            &bundle.editable_files,
+            !spec_locked.is_empty(),
+        );
         let spec_task_block = build_green_coder_prompt(
             req.spec.as_ref(),
             &req.task_prompt,
@@ -280,7 +361,7 @@ pub async fn run_single_agent_pipeline(
 
         let sys_contract = system_contract_for(active_edit_format);
         let expanded_context_block = read_expanded_files(&wt.path, &dynamically_expanded_files);
-        let combined_dep_sigs = if expanded_context_block.is_empty() {
+        let mut combined_dep_sigs = if expanded_context_block.is_empty() {
             bundle.dependency_signatures_block.clone()
         } else {
             format!(
@@ -289,7 +370,10 @@ pub async fn run_single_agent_pipeline(
             )
         };
 
-        let breakdown = meter_prompt_breakdown(
+        let effective_cap = deps
+            .bus
+            .effective_budget(&req.agent_id, req.max_input_token_budget);
+        let mut breakdown = meter_prompt_breakdown(
             sys_contract,
             &dream_block,
             &bundle.repomap_block,
@@ -297,19 +381,41 @@ pub async fn run_single_agent_pipeline(
             &bundle.editable_slices_block,
             &spec_task_block,
         );
-        if attempt == 0 && expansions_used == 0 {
+
+        // Dynamic Auto-Shrink Safety Valve: if a huge 3,000-line file pushed pre-flight tokens over cap,
+        // re-slice automatically with a tighter AST span budget before ever failing `budget_exceeded`!
+        if breakdown.total_estimated_input() > effective_cap {
+            let tight_slice_cap = (effective_cap / 3).clamp(800, 1800);
+            bundle = build_surgical_context(
+                &wt.path,
+                &current_index,
+                &query_text,
+                &target_files,
+                &ranked_files,
+                String::new(),
+                tight_slice_cap,
+            )?;
+            combined_dep_sigs = bundle.dependency_signatures_block.clone();
+            breakdown = meter_prompt_breakdown(
+                sys_contract,
+                &dream_block,
+                &bundle.repomap_block,
+                &combined_dep_sigs,
+                &bundle.editable_slices_block,
+                &spec_task_block,
+            );
+        }
+
+        if turn_idx == 0 && expansions_used == 0 {
             first_breakdown = breakdown;
         }
 
         deps.bus.publish(SessionEvent::PreFlightMetered {
             agent_id: req.agent_id.clone(),
-            turn_index: attempt,
+            turn_index: turn_idx,
             breakdown,
         });
 
-        let effective_cap = deps
-            .bus
-            .effective_budget(&req.agent_id, req.max_input_token_budget);
         if breakdown.total_estimated_input() > effective_cap {
             budget_exceeded = true;
             deps.bus.publish(SessionEvent::AgentStageChanged {
@@ -348,17 +454,26 @@ pub async fn run_single_agent_pipeline(
 
         deps.bus.publish(SessionEvent::AgentStageChanged {
             agent_id: req.agent_id.clone(),
-            stage: if attempt == 0 {
+            stage: if turn_idx == 0 {
                 AgentStage::Generating
             } else {
-                retries_used = attempt;
-                AgentStage::Repairing { attempt }
+                retries_used = turn_idx;
+                AgentStage::Repairing { attempt: turn_idx }
             },
         });
 
-        let max_out = match thinking_mode {
-            ThinkingMode::On => 6144,
-            _ => 4096,
+        // Adaptive Stage-Gated Thinking (now protected by OllamaProvider's hard <= 512-token thinking cap!):
+        // Turn 0 runs fast with 0 thinking overhead; repair turns (`turn_idx >= 1`) get a <= 512-token reasoning scratchpad!
+        let active_thinking = if let Some(explicit) = req.thinking_override {
+            explicit
+        } else if turn_idx >= 1 && profile.supports_thinking {
+            ThinkingMode::On
+        } else {
+            thinking_mode
+        };
+        let max_out = match active_thinking {
+            ThinkingMode::On => 3584,
+            _ => 3072,
         };
         let gen_req = GenerateRequest {
             model: req.model_spec.clone(),
@@ -369,7 +484,7 @@ pub async fn run_single_agent_pipeline(
             temperature: profile.temperature,
             num_ctx: profile.default_num_ctx,
             max_output_tokens: Some(max_out),
-            thinking: thinking_mode,
+            thinking: active_thinking,
         };
 
         let bus_for_stream = deps.bus.clone();
@@ -396,7 +511,7 @@ pub async fn run_single_agent_pipeline(
             .await?;
 
         let mut turn_usage = gen_resp.usage.clone();
-        let stage_label = if attempt == 0 { "generate" } else { "repair" };
+        let stage_label = if turn_idx == 0 { "generate" } else { "repair" };
 
         // Check if the model requested on-demand AST/file expansion (`NEED_CONTEXT: <path>`)
         let requested_ctx = parse_need_context_directives(&gen_resp.content);
@@ -415,7 +530,7 @@ pub async fn run_single_agent_pipeline(
                 let _ = deps.ledger.record_turn(
                     &req.session_id,
                     &req.agent_id,
-                    attempt,
+                    turn_idx,
                     "context-expand",
                     &breakdown,
                     &turn_usage,
@@ -445,7 +560,7 @@ pub async fn run_single_agent_pipeline(
                 let _ = deps.ledger.record_turn(
                     &req.session_id,
                     &req.agent_id,
-                    attempt,
+                    turn_idx,
                     stage_label,
                     &breakdown,
                     &turn_usage,
@@ -457,7 +572,13 @@ pub async fn run_single_agent_pipeline(
                 ));
                 last_verification.syntax_ok = false;
                 last_verification.distilled_failure = repair_diagnostic.clone();
-                attempt += 1;
+                advance_repair_counters(
+                    true,
+                    &mut compile_repairs_used,
+                    max_compile_repairs,
+                    &mut func_attempt,
+                    &mut turn_idx,
+                );
                 continue;
             }
         };
@@ -468,7 +589,7 @@ pub async fn run_single_agent_pipeline(
                 let _ = deps.ledger.record_turn(
                     &req.session_id,
                     &req.agent_id,
-                    attempt,
+                    turn_idx,
                     stage_label,
                     &breakdown,
                     &turn_usage,
@@ -479,54 +600,81 @@ pub async fn run_single_agent_pipeline(
                     "Patch anchor mismatch: {apply_err}. Ensure SEARCH lines match FILE content verbatim."
                 ));
                 last_verification.distilled_failure = repair_diagnostic.clone();
-                attempt += 1;
+                advance_repair_counters(
+                    true,
+                    &mut compile_repairs_used,
+                    max_compile_repairs,
+                    &mut func_attempt,
+                    &mut turn_idx,
+                );
                 continue;
             }
         };
 
-        // 0-ms Tree-sitter Syntax Gate BEFORE writing or invoking slow compiler tools!
+        // 0-ms Tree-sitter Syntax Gate + Public Interface Signature Guard BEFORE writing or invoking slow compiler tools!
         deps.bus.publish(SessionEvent::AgentStageChanged {
             agent_id: req.agent_id.clone(),
             stage: AgentStage::CheckingSyntax,
         });
 
         let mut syntax_diags = Vec::new();
+        let mut sig_violations = Vec::new();
         for (rel, new_src) in &staged.modified_files {
             syntax_diags.extend(validate_file_syntax(rel, new_src));
+            if let Some(expected_sigs) = locked_interface_sigs.get(rel) {
+                sig_violations.extend(verify_public_signatures_preserved(
+                    rel,
+                    expected_sigs,
+                    new_src,
+                ));
+            }
         }
 
-        if !syntax_diags.is_empty() {
-            syntax_error_count += syntax_diags.len() as u32;
+        if !syntax_diags.is_empty() || !sig_violations.is_empty() {
+            syntax_error_count += (syntax_diags.len() + sig_violations.len()) as u32;
             let _ = deps.ledger.record_turn(
                 &req.session_id,
                 &req.agent_id,
-                attempt,
+                turn_idx,
                 stage_label,
                 &breakdown,
                 &turn_usage,
                 &gen_resp.wire,
             );
             cumulative_usage.accumulate(&turn_usage);
-            // Keep worktree untouched on AST syntax rejection so disk never holds broken syntax!
-            let msg = syntax_diags
-                .iter()
-                .map(|d| d.to_compact_line())
-                .collect::<Vec<_>>()
-                .join("\n");
+            // Keep worktree untouched on AST syntax or signature rejection so disk never holds broken code!
+            let mut lines: Vec<String> =
+                syntax_diags.iter().map(|d| d.to_compact_line()).collect();
+            lines.extend(sig_violations);
+            let msg = lines.join("\n");
             repair_diagnostic = Some(msg.clone());
             last_verification.syntax_ok = false;
             last_verification.distilled_failure = Some(msg);
-            attempt += 1;
+            advance_repair_counters(
+                true,
+                &mut compile_repairs_used,
+                max_compile_repairs,
+                &mut func_attempt,
+                &mut turn_idx,
+            );
             continue;
         }
 
-        // Syntax is valid -> commit patched files to isolated worktree!
+        // Record baseline starter contents for any newly touched file before modifying worktree disk
+        for rel in staged.modified_files.keys() {
+            initial_file_states
+                .entry(rel.clone())
+                .or_insert_with(|| std::fs::read_to_string(wt.path.join(rel)).ok());
+        }
+
+        // Syntax & public signatures are valid -> commit patched files to isolated worktree!
         commit_patch_set_to_disk(&wt.path, &staged)?;
+        restored_to_best_on_exit = false;
         turn_usage.accepted_diff_tokens = count_tokens(&staged.unified_diff);
         let turn_rec = deps.ledger.record_turn(
             &req.session_id,
             &req.agent_id,
-            attempt,
+            turn_idx,
             stage_label,
             &breakdown,
             &turn_usage,
@@ -549,14 +697,26 @@ pub async fn run_single_agent_pipeline(
             unified_diff: wt_diff.unified_diff.clone(),
         });
 
-        // Verify tamper guard even if external command is disabled
+        // Verify tamper guard even if external command is disabled; if violated, roll back immediately!
         if let Some(ref guard) = tamper_guard
             && let Err(tamper_err) = guard.verify_untampered(&wt.path)
         {
+            restore_worktree_snapshot(
+                &wt.path,
+                &initial_file_states,
+                best_snapshot.as_ref().map(|b| &b.files),
+            );
+            restored_to_best_on_exit = best_snapshot.is_some();
             repair_diagnostic = Some(tamper_err.to_string());
             last_verification.tests_failed = 1;
             last_verification.distilled_failure = repair_diagnostic.clone();
-            attempt += 1;
+            advance_repair_counters(
+                true,
+                &mut compile_repairs_used,
+                max_compile_repairs,
+                &mut func_attempt,
+                &mut turn_idx,
+            );
             continue;
         }
 
@@ -595,8 +755,53 @@ pub async fn run_single_agent_pipeline(
             });
 
             if ver.tests_failed > 0 || ver.distilled_failure.is_some() {
-                repair_diagnostic = ver.distilled_failure;
-                attempt += 1;
+                let is_compile_err = is_compile_or_import_failure(&ver);
+                let score = (!is_compile_err, ver.tests_passed, -(ver.tests_failed as i64));
+                let mut diag_msg = ver.distilled_failure.clone().unwrap_or_default();
+
+                match best_snapshot {
+                    None => {
+                        let snap = capture_worktree_snapshot(&wt.path, &initial_file_states);
+                        best_snapshot = Some(BestWorktreeSnapshot {
+                            score,
+                            files: snap,
+                            verification: ver,
+                        });
+                    }
+                    Some(ref best) => {
+                        if score >= best.score {
+                            let snap = capture_worktree_snapshot(&wt.path, &initial_file_states);
+                            best_snapshot = Some(BestWorktreeSnapshot {
+                                score,
+                                files: snap,
+                                verification: ver,
+                            });
+                        } else {
+                            // Candidate regressed vs. earlier snapshot (e.g. 9/10 passed -> broken compile or 6/10 passed):
+                            // restore the best worktree snapshot so the next repair turn starts cleanly without cascading regressions!
+                            restore_worktree_snapshot(
+                                &wt.path,
+                                &initial_file_states,
+                                Some(&best.files),
+                            );
+                            restored_to_best_on_exit = true;
+                            diag_msg.push_str(&format!(
+                                "\n(Note: candidate regressed vs best snapshot [{} passed, {} failed]; worktree restored to best snapshot.)",
+                                best.score.1,
+                                -best.score.2
+                            ));
+                        }
+                    }
+                }
+
+                repair_diagnostic = Some(diag_msg);
+                advance_repair_counters(
+                    is_compile_err,
+                    &mut compile_repairs_used,
+                    max_compile_repairs,
+                    &mut func_attempt,
+                    &mut turn_idx,
+                );
                 continue;
             }
         } else {
@@ -606,6 +811,13 @@ pub async fn run_single_agent_pipeline(
 
         succeeded = true;
         break;
+    }
+
+    if !succeeded
+        && restored_to_best_on_exit
+        && let Some(ref best) = best_snapshot
+    {
+        last_verification = best.verification.clone();
     }
 
     let final_diff = deps.worktrees.diff_worktree(&wt)?;
@@ -702,17 +914,222 @@ pub async fn run_single_agent_pipeline(
     })
 }
 
-fn read_compact_locked_tests(worktree_root: &std::path::Path, locked_files: &[String]) -> Option<String> {
-    let mut out = String::new();
-    for rel in locked_files.iter().take(2) {
-        let p = worktree_root.join(rel);
-        if let Ok(txt) = std::fs::read_to_string(&p) {
-            out.push_str(&format!("// {rel}\n"));
-            let snippet: String = txt.lines().take(95).collect::<Vec<_>>().join("\n");
-            out.push_str(&snippet);
-            out.push('\n');
+struct BestWorktreeSnapshot {
+    score: (bool, u32, i64),
+    files: BTreeMap<String, Option<String>>,
+    verification: VerificationSummary,
+}
+
+fn advance_repair_counters(
+    is_compile_or_format: bool,
+    compile_repairs_used: &mut u32,
+    max_compile_repairs: u32,
+    func_attempt: &mut u32,
+    turn_idx: &mut u32,
+) {
+    if is_compile_or_format && *compile_repairs_used < max_compile_repairs {
+        *compile_repairs_used += 1;
+    } else {
+        *func_attempt += 1;
+    }
+    *turn_idx += 1;
+}
+
+fn is_compile_or_import_failure(ver: &VerificationSummary) -> bool {
+    if !ver.syntax_ok {
+        return true;
+    }
+    let Some(ref d) = ver.distilled_failure else {
+        return false;
+    };
+    let has_compile_marker = d.contains("error[E")
+        || d.contains("could not compile")
+        || d.contains("SyntaxError")
+        || d.contains("IndentationError")
+        || d.contains("ImportError")
+        || d.contains("ModuleNotFoundError")
+        || d.contains("ERROR collecting");
+    has_compile_marker || (ver.tests_passed == 0 && d.contains("error:"))
+}
+
+fn capture_worktree_snapshot(
+    worktree_root: &std::path::Path,
+    tracked_initial_files: &BTreeMap<String, Option<String>>,
+) -> BTreeMap<String, Option<String>> {
+    let mut snap = BTreeMap::new();
+    for rel in tracked_initial_files.keys() {
+        snap.insert(
+            rel.clone(),
+            std::fs::read_to_string(worktree_root.join(rel)).ok(),
+        );
+    }
+    snap
+}
+
+fn restore_worktree_snapshot(
+    worktree_root: &std::path::Path,
+    tracked_initial_files: &BTreeMap<String, Option<String>>,
+    best_files: Option<&BTreeMap<String, Option<String>>>,
+) {
+    for (rel, init_opt) in tracked_initial_files {
+        let target_opt = best_files
+            .and_then(|b| b.get(rel))
+            .unwrap_or(init_opt);
+        let full = worktree_root.join(rel);
+        match target_opt {
+            Some(contents) => {
+                if let Some(parent) = full.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&full, contents);
+            }
+            None => {
+                let _ = std::fs::remove_file(&full);
+            }
         }
     }
+}
+
+/// Scans the ENTIRE matched locked test file(s) so imports, symbol exports, nested module paths,
+/// and builder call-sites appearing past line 95 are never truncated, while filtering out unrelated
+/// test files in massive 2,500-file repositories (`django`, `sympy`).
+pub fn extract_locked_test_contract_summary(
+    worktree_root: &std::path::Path,
+    locked_files: &[String],
+    editable_files: &[String],
+    explicit_spec_locked: bool,
+) -> Option<String> {
+    if locked_files.is_empty() {
+        return None;
+    }
+
+    let selected: Vec<&String> = if explicit_spec_locked {
+        locked_files.iter().take(3).collect()
+    } else if locked_files.len() <= 4 {
+        locked_files.iter().take(2).collect()
+    } else {
+        // Large repo (>4 test files): match test filenames against editable target stems!
+        let stems: Vec<String> = editable_files
+            .iter()
+            .filter_map(|f| {
+                std::path::Path::new(f)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_ascii_lowercase().replace('-', "_"))
+            })
+            .filter(|s| s.len() >= 3 && s != "lib" && s != "mod" && s != "__init__")
+            .collect();
+        if stems.is_empty() {
+            return None;
+        }
+        locked_files
+            .iter()
+            .filter(|lf| {
+                let lower = lf.to_ascii_lowercase().replace('-', "_");
+                stems.iter().any(|st| lower.contains(st))
+            })
+            .take(2)
+            .collect()
+    };
+
+    if selected.is_empty() {
+        return None;
+    }
+
+    let mut out = String::new();
+    for rel in selected {
+        let p = worktree_root.join(rel);
+        let Ok(txt) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        let all_lines: Vec<&str> = txt.lines().collect();
+        out.push_str(&format!("// {rel} (full-file contract summary)\n"));
+        if all_lines.len() <= 105 {
+            out.push_str(&txt);
+            if !txt.ends_with('\n') {
+                out.push('\n');
+            }
+            continue;
+        }
+
+        // 1) Collect ALL `use` / `import` / `from` / `mod` declarations across the entire test file (lines 0..N)
+        let mut import_lines: Vec<String> = Vec::new();
+        let mut in_multiline_use = false;
+        for line in &all_lines {
+            let trimmed = line.trim();
+            if in_multiline_use {
+                import_lines.push((*line).to_string());
+                if trimmed.contains(';') || trimmed.ends_with(')') {
+                    in_multiline_use = false;
+                }
+                if import_lines.len() >= 35 {
+                    break;
+                }
+                continue;
+            }
+            let is_import = trimmed.starts_with("use ")
+                || trimmed.starts_with("pub use ")
+                || trimmed.starts_with("extern crate ")
+                || trimmed.starts_with("import ")
+                || trimmed.starts_with("from ");
+            if is_import {
+                import_lines.push((*line).to_string());
+                let opens_rust_use = (trimmed.starts_with("use ") || trimmed.starts_with("pub use "))
+                    && !trimmed.contains(';');
+                let opens_py_from = trimmed.starts_with("from ")
+                    && trimmed.contains('(')
+                    && !trimmed.contains(')');
+                if opens_rust_use || opens_py_from {
+                    in_multiline_use = true;
+                }
+                if import_lines.len() >= 35 {
+                    break;
+                }
+            }
+        }
+
+        if !import_lines.is_empty() {
+            out.push_str("// [All imports & required symbol exports across full test suite]:\n");
+            for il in &import_lines {
+                out.push_str(il);
+                out.push('\n');
+            }
+        }
+
+        // 2) Keep top ~40 setup/helper lines + scan remaining lines (40..N) for test headers & public API call sites!
+        let head_limit = 40.min(all_lines.len());
+        for line in &all_lines[..head_limit] {
+            if !import_lines.iter().any(|il| il == line) {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+
+        let mut tail_contracts = Vec::new();
+        for line in &all_lines[head_limit..] {
+            let trimmed = line.trim();
+            if trimmed.starts_with("fn ")
+                || trimmed.starts_with("def test")
+                || trimmed.starts_with("class Test")
+                || trimmed.starts_with("assert")
+                || trimmed.contains("::new(")
+                || trimmed.contains(".with_")
+                || trimmed.starts_with("let expected")
+            {
+                tail_contracts.push(*line);
+                if tail_contracts.len() >= 50 {
+                    break;
+                }
+            }
+        }
+        if !tail_contracts.is_empty() {
+            out.push_str("// [Additional test signatures & API call-sites from lines 41..EOF]:\n");
+            for tl in tail_contracts {
+                out.push_str(tl);
+                out.push('\n');
+            }
+        }
+    }
+
     if out.is_empty() { None } else { Some(out) }
 }
 

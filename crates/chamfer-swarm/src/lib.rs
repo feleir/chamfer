@@ -8,7 +8,10 @@ pub use migration::{
     MigrationOutcome, MigrationPlan, MigrationStep, StepTelemetry, auto_discover_migration_steps,
     contains_rust_unsafe_keyword, run_checkpointed_migration,
 };
-pub use pipeline::{AgentPipelineResult, AgentRunRequest, RuntimeDeps, run_single_agent_pipeline};
+pub use pipeline::{
+    AgentPipelineResult, AgentRunRequest, RuntimeDeps, extract_locked_test_contract_summary,
+    run_single_agent_pipeline,
+};
 pub use swarms::{
     RaceContenderSummary, RaceSwarmOutcome, run_dag_swarm, run_race_swarm, run_spec_tdd_pipeline,
 };
@@ -174,5 +177,140 @@ mod tests {
         assert_eq!(loaded.steps.len(), 2);
         assert!(!contains_rust_unsafe_keyword("// unsafe in comment only\npub fn ok() {}"));
         assert!(contains_rust_unsafe_keyword("pub fn bad() { unsafe { std::ptr::null::<u8>(); } }"));
+    }
+
+    #[test]
+    fn full_file_locked_test_contract_extractor_captures_late_imports_and_filters_large_repos() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+        let mut big_test = String::from("// header\n");
+        for i in 0..135 {
+            big_test.push_str(&format!("// filler comment line {i}\n"));
+        }
+        big_test.push_str("use go_counting::{Board, WHITE};\n");
+        big_test.push_str("fn test_late_export() {\n    assert_eq!(Board::new().color(), WHITE);\n}\n");
+        std::fs::write(dir.path().join("tests/go_counting.rs"), &big_test).unwrap();
+
+        for idx in 0..5 {
+            std::fs::write(
+                dir.path().join(format!("tests/unrelated_{idx}.rs")),
+                "#[test]\nfn noise() {}\n",
+            )
+            .unwrap();
+        }
+
+        let locked = vec![
+            "tests/unrelated_0.rs".into(),
+            "tests/unrelated_1.rs".into(),
+            "tests/unrelated_2.rs".into(),
+            "tests/unrelated_3.rs".into(),
+            "tests/unrelated_4.rs".into(),
+            "tests/go_counting.rs".into(),
+        ];
+        let editable = vec!["src/go_counting.rs".into()];
+        let summary =
+            extract_locked_test_contract_summary(dir.path(), &locked, &editable, false)
+                .expect("matched go_counting test contract");
+        assert!(
+            summary.contains("use go_counting::{Board, WHITE};"),
+            "late import after line 135 must be extracted: {summary}"
+        );
+        assert!(summary.contains("fn test_late_export()"));
+        assert!(!summary.contains("unrelated_0"));
+    }
+
+    #[tokio::test]
+    async fn separated_compile_repairs_and_monotonic_best_snapshot_rollback_prevent_regression() {
+        let dir = tempdir().unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.name", "Test"],
+            vec!["config", "user.email", "test@local"],
+        ] {
+            Command::new("git")
+                .args(&args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+        }
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/calc.rs"),
+            "pub fn clamp_pos(x: i32) -> i32 {\n    0\n}\n",
+        )
+        .unwrap();
+        Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+
+        let deps = RuntimeDeps {
+            worktrees: WorktreeManager::discover(dir.path(), None).unwrap(),
+            ledger: Arc::new(LedgerStore::open_in_repo(dir.path()).unwrap()),
+            sandbox: Arc::new(NativeOsSandbox::new()),
+            pricing: PricingRegistry::default(),
+            bus: CoordinatorBus::new("sess-rollback", None),
+        };
+
+        // Turn 0: Mutates `pub fn clamp_pos(x: i32)` -> `Option<i32>` -> caught in 0ms by InterfaceSignatureGuard
+        //         (consumes 1 cheap compile/signature repair; `func_attempt` stays 0!).
+        // Turn 1: Preserves signature and passes 2/3 assertions (`MARKER_BEST`) -> saved as best_snapshot (`func_attempt` -> 1).
+        // Turn 2: Regresses to 0/3 assertions (`MARKER_REGRESSED`) -> rolled back to `MARKER_BEST` on disk!
+        let mock = Arc::new(MockLlmProvider::with_outputs(vec![
+            "FILE: src/calc.rs\n```\npub fn clamp_pos(x: Option<i32>) -> i32 {\n    x.unwrap_or(0)\n}\n```\n".into(),
+            "FILE: src/calc.rs\n```\n// MARKER_BEST\npub fn clamp_pos(x: i32) -> i32 {\n    x.max(0)\n}\n```\n".into(),
+            "FILE: src/calc.rs\n```\n// MARKER_REGRESSED\npub fn clamp_pos(x: i32) -> i32 {\n    -999\n}\n```\n".into(),
+        ]));
+
+        let verify_py = "python3 -c 's=open(\"src/calc.rs\").read(); \
+            p = (2 if \"MARKER_BEST\" in s else 0); \
+            f = (1 if \"MARKER_BEST\" in s else 3); \
+            print(f\"test result: FAILED. {p} passed; {f} failed;\"); \
+            raise SystemExit(1)'";
+
+        let res = run_single_agent_pipeline(
+            &deps,
+            mock,
+            AgentRunRequest {
+                session_id: "sess-rollback".into(),
+                agent_id: "coder-rs".into(),
+                model_spec: "mock/coder".into(),
+                task_prompt: "Implement clamp_pos".into(),
+                spec: Some(chamfer_core::SpecContract {
+                    id: "spec-clamp".into(),
+                    title: "Clamp positive".into(),
+                    intent: "Preserve signature".into(),
+                    target_files: vec!["src/calc.rs".into()],
+                    public_signatures: vec!["pub fn clamp_pos(x: i32) -> i32".into()],
+                    ..Default::default()
+                }),
+                explicit_files: vec!["src/calc.rs".into()],
+                verify_enabled: true,
+                verify_command_override: Some(verify_py.into()),
+                lock_tests: false,
+                max_retries: 1,
+                auto_apply_to_main: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Even with `max_retries: 1`, Turn 0's 0-ms signature violation used a cheap compile repair,
+        // allowing Turn 1 AND Turn 2 (`retries_used == 2`) to run, and Turn 2's regression rolled back to `MARKER_BEST`!
+        assert_eq!(res.receipt.retries_used, 2);
+        assert_eq!(res.receipt.verification.tests_passed, 2);
+        assert_eq!(res.receipt.verification.tests_failed, 1);
+        let wt_file = std::fs::read_to_string(res.worktree.path.join("src/calc.rs")).unwrap();
+        assert!(
+            wt_file.contains("MARKER_BEST") && !wt_file.contains("MARKER_REGRESSED"),
+            "worktree should hold rolled-back best snapshot, got:\n{wt_file}"
+        );
     }
 }

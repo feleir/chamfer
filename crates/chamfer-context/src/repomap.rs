@@ -135,6 +135,11 @@ impl RepoIndex {
             let mut edge_weights: HashMap<NodeIndex, f64> = HashMap::new();
             for (ident, count) in &info_a.referenced_identifiers {
                 if let Some(def_files) = self.symbol_to_files.get(ident) {
+                    // Skip ubiquitous boilerplate names (e.g. `__init__`, `setUp`) defined in >40 files
+                    // so 2,500-file repos keep sparse, high-signal O(N) PageRank dependency graphs!
+                    if def_files.len() > 40 {
+                        continue;
+                    }
                     let idf = 1.0 / (def_files.len() as f64);
                     for file_b in def_files {
                         if file_b != file_a
@@ -187,6 +192,16 @@ impl RepoIndex {
                         .unwrap_or(1) as f64;
                     score += 180.0 / df;
                 }
+            }
+            // Deprioritize test/doc files unless explicitly pinned so production modules rank #1-#3
+            if !pinned_set.contains(rel.as_str())
+                && (rel.starts_with("tests/")
+                    || rel.contains("/tests/")
+                    || rel.contains("/test_")
+                    || rel.ends_with("_test.py")
+                    || rel.starts_with("docs/"))
+            {
+                score *= 0.2;
             }
             if let Some(&mult) = file_penalty.get(rel) {
                 score *= mult;
@@ -271,6 +286,72 @@ impl RepoIndex {
         }
 
         (ranked_files, repomap_out)
+    }
+
+    /// Renders a compact Top-K production-file candidate menu (~400-550 tokens) for Chamfer's
+    /// Zero-Tool Micro-Localization pass on large (>40-file) unpinned repositories.
+    pub fn render_localization_candidates(
+        &self,
+        query: &str,
+        ranked_files: &[String],
+        top_k: usize,
+    ) -> String {
+        let query_tokens = extract_query_terms(query);
+        let mut out = String::new();
+        for rel in ranked_files.iter().take(top_k) {
+            let Some(info) = self.files.get(rel) else {
+                continue;
+            };
+            let mut sorted_defs: Vec<&SymbolDef> = info.definitions.iter().collect();
+            sorted_defs.sort_by_key(|d| {
+                let hit = query_tokens.iter().any(|qt| {
+                    d.name.eq_ignore_ascii_case(qt)
+                        || d.name.to_ascii_lowercase().contains(&qt.to_ascii_lowercase())
+                });
+                (!hit, d.start_line)
+            });
+            let syms: Vec<&str> = sorted_defs
+                .into_iter()
+                .take(8)
+                .map(|d| d.name.as_str())
+                .collect();
+            if syms.is_empty() {
+                out.push_str(&format!("- {rel} ({} lines)\n", info.line_count));
+            } else {
+                out.push_str(&format!(
+                    "- {rel} ({}L): [{}]\n",
+                    info.line_count,
+                    syms.join(", ")
+                ));
+            }
+        }
+        out
+    }
+
+    /// Parses `TARGET_FILES: path1, path2` (or bare file paths) emitted by the Micro-Localization turn,
+    /// validating every candidate against `self.files` (and rejecting test files unless no prod file matched).
+    pub fn parse_localized_targets(&self, raw_response: &str, max_targets: usize) -> Vec<String> {
+        let mut picked = Vec::new();
+        for line in raw_response.lines() {
+            let trimmed = line.trim();
+            let payload = trimmed
+                .strip_prefix("TARGET_FILES:")
+                .or_else(|| trimmed.strip_prefix("FILES:"))
+                .unwrap_or(trimmed);
+            for token in payload.split([',', ' ', '\t', '`', '"', '\'']) {
+                let cleaned = token.trim().trim_start_matches("./").trim_matches('*');
+                if cleaned.is_empty() {
+                    continue;
+                }
+                if self.files.contains_key(cleaned) && !picked.contains(&cleaned.to_string()) {
+                    picked.push(cleaned.to_string());
+                    if picked.len() >= max_targets {
+                        return picked;
+                    }
+                }
+            }
+        }
+        picked
     }
 }
 

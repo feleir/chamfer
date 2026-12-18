@@ -682,6 +682,26 @@ async fn cmd_models(repo_dir: &Path) -> Result<()> {
         Err(e) => println!("  (Ollama daemon unreachable: {e})"),
     }
 
+    let router = ProviderRouter::new(pricing.clone(), None);
+    if let Ok(gemini) = router.resolve("gemini/gemini-2.5-flash") {
+        println!("\n=== Live Google Gemini Models (Authenticated) ===");
+        match gemini.list_models().await {
+            Ok(gmodels) => {
+                for gm in gmodels {
+                    println!(
+                        "  gemini/{:<32} ctx={:<8} | thinking={}",
+                        gm.id,
+                        gm.context_length
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "-".into()),
+                        gm.supports_thinking
+                    );
+                }
+            }
+            Err(e) => println!("  (Gemini API error: {e})"),
+        }
+    }
+
     println!("\n=== Configured Chamfer Model Profiles ===");
     let mut keys: Vec<&String> = pricing.models.keys().collect();
     keys.sort();

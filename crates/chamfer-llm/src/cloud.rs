@@ -441,14 +441,56 @@ impl LlmProvider for GeminiProvider {
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>> {
-        Ok(vec![ModelInfo {
-            id: "gemini-2.5-pro".into(),
-            provider: "gemini".into(),
-            size_bytes: None,
-            context_length: Some(1_000_000),
-            supports_thinking: true,
-            runner: None,
-        }])
+        let endpoint = format!("{}/models", self.api_base);
+        let resp = self
+            .client
+            .get(&endpoint)
+            .header("x-goog-api-key", &self.api_key)
+            .send()
+            .await
+            .context("failed querying Gemini models list")?;
+        if !resp.status().is_success() {
+            bail!(
+                "Gemini models HTTP {}: {}",
+                resp.status(),
+                resp.text().await.unwrap_or_default()
+            );
+        }
+        let body: serde_json::Value = resp.json().await?;
+        let mut out = Vec::new();
+        if let Some(arr) = body["models"].as_array() {
+            for m in arr {
+                let raw_name = m["name"].as_str().unwrap_or("");
+                let id = raw_name.strip_prefix("models/").unwrap_or(raw_name);
+                let methods = m["supportedGenerationMethods"]
+                    .as_array()
+                    .map(|a| a.iter().any(|v| v.as_str() == Some("generateContent")))
+                    .unwrap_or(false);
+                if methods
+                    && id.starts_with("gemini-")
+                    && !id.contains("tts")
+                    && !id.contains("image")
+                    && !id.contains("embedding")
+                    && !id.contains("robotics")
+                    && !id.contains("computer-use")
+                {
+                    let ctx = m["inputTokenLimit"].as_u64().map(|v| v as u32);
+                    let thinking = m["thinking"]
+                        .as_bool()
+                        .unwrap_or(id.contains("2.5") || id.contains("gemini-3"));
+                    out.push(ModelInfo {
+                        id: id.to_string(),
+                        provider: "gemini".into(),
+                        size_bytes: None,
+                        context_length: ctx,
+                        supports_thinking: thinking,
+                        runner: Some("google-cloud".into()),
+                    });
+                }
+            }
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(out)
     }
 
     async fn stream_generate(
@@ -486,11 +528,34 @@ impl LlmProvider for GeminiProvider {
             }
         }
 
+        let base_max_out = req.max_output_tokens.unwrap_or(4096);
+        let mut gen_cfg = serde_json::json!({
+            "temperature": req.temperature,
+            "maxOutputTokens": if matches!(req.thinking, chamfer_core::ThinkingMode::On) {
+                base_max_out.saturating_add(1536)
+            } else {
+                base_max_out.max(2048)
+            },
+        });
+        if matches!(req.thinking, chamfer_core::ThinkingMode::Off)
+            && model_name.contains("2.5-flash")
+        {
+            gen_cfg["thinkingConfig"] = serde_json::json!({ "thinkingBudget": 0 });
+        } else if matches!(req.thinking, chamfer_core::ThinkingMode::On)
+            && (model_name.contains("2.5")
+                || model_name.contains("gemini-3")
+                || model_name.contains("gemini-4")
+                || model_name.contains("latest"))
+        {
+            gen_cfg["thinkingConfig"] = serde_json::json!({
+                "thinkingBudget": 1024,
+                "includeThoughts": true
+            });
+        }
+
         let mut payload = serde_json::json!({
             "contents": contents,
-            "generationConfig": {
-                "temperature": req.temperature,
-            }
+            "generationConfig": gen_cfg,
         });
         if !system_text.is_empty() {
             payload["systemInstruction"] = serde_json::json!({
@@ -501,15 +566,32 @@ impl LlmProvider for GeminiProvider {
         let timestamp_utc = Utc::now().to_rfc3339();
         let started = Instant::now();
 
-        let resp = self
-            .client
-            .post(&endpoint)
-            .header("x-goog-api-key", &self.api_key)
-            .header("content-type", "application/json")
-            .body(request_payload.clone())
-            .send()
-            .await
-            .context("failed connecting to Gemini API")?;
+        let mut attempt = 0u32;
+        let resp = loop {
+            let candidate = self
+                .client
+                .post(&endpoint)
+                .header("x-goog-api-key", &self.api_key)
+                .header("content-type", "application/json")
+                .body(request_payload.clone())
+                .send()
+                .await
+                .context("failed connecting to Gemini API")?;
+
+            if candidate.status().as_u16() == 429 && attempt < 3 {
+                let err_text = candidate.text().await.unwrap_or_default();
+                // Fail fast if quota limit for this model is literally 0 on the current plan tier
+                if err_text.contains("limit: 0") {
+                    bail!(
+                        "Gemini HTTP 429 Quota Zero (model requires paid billing tier): {err_text}"
+                    );
+                }
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_secs(12 * u64::from(attempt))).await;
+                continue;
+            }
+            break candidate;
+        };
 
         if !resp.status().is_success() {
             bail!(

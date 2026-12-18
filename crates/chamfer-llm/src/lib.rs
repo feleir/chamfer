@@ -26,6 +26,29 @@ impl ProviderRouter {
         }
     }
 
+    pub fn resolve_api_key(env_vars: &[&str], key_filename: &str) -> Option<String> {
+        for var in env_vars {
+            if let Ok(val) = std::env::var(var) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        let home = std::env::var("HOME").ok()?;
+        let path = std::path::PathBuf::from(home)
+            .join(".config")
+            .join("chamfer")
+            .join(key_filename);
+        let raw = std::fs::read_to_string(path).ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
     pub fn resolve(&self, model_spec: &str) -> Result<Arc<dyn LlmProvider>> {
         let (provider, _) = PricingRegistry::split_model_spec(model_spec);
         match provider.as_str() {
@@ -34,7 +57,7 @@ impl ProviderRouter {
                 self.pricing.clone(),
             ))),
             "openai" => {
-                let key = std::env::var("OPENAI_API_KEY").ok();
+                let key = Self::resolve_api_key(&["OPENAI_API_KEY"], "openai_api_key");
                 let base = std::env::var("OPENAI_BASE_URL")
                     .unwrap_or_else(|_| "https://api.openai.com/v1".into());
                 Ok(Arc::new(OpenAiCompatProvider::new(
@@ -45,8 +68,10 @@ impl ProviderRouter {
                 )))
             }
             "openrouter" => {
-                let key = std::env::var("OPENROUTER_API_KEY")
-                    .context("OPENROUTER_API_KEY environment variable required")?;
+                let key = Self::resolve_api_key(&["OPENROUTER_API_KEY"], "openrouter_api_key")
+                    .context(
+                        "OPENROUTER_API_KEY env var or ~/.config/chamfer/openrouter_api_key required",
+                    )?;
                 Ok(Arc::new(OpenAiCompatProvider::new(
                     "openrouter",
                     "https://openrouter.ai/api/v1",
@@ -55,8 +80,10 @@ impl ProviderRouter {
                 )))
             }
             "deepseek" => {
-                let key = std::env::var("DEEPSEEK_API_KEY")
-                    .context("DEEPSEEK_API_KEY environment variable required")?;
+                let key = Self::resolve_api_key(&["DEEPSEEK_API_KEY"], "deepseek_api_key")
+                    .context(
+                        "DEEPSEEK_API_KEY env var or ~/.config/chamfer/deepseek_api_key required",
+                    )?;
                 Ok(Arc::new(OpenAiCompatProvider::new(
                     "deepseek",
                     "https://api.deepseek.com/v1",
@@ -70,13 +97,15 @@ impl ProviderRouter {
                 Ok(Arc::new(OpenAiCompatProvider::new(
                     "openai",
                     base,
-                    std::env::var("OPENAI_API_KEY").ok(),
+                    Self::resolve_api_key(&["OPENAI_API_KEY"], "openai_api_key"),
                     self.pricing.clone(),
                 )))
             }
             "anthropic" => {
-                let key = std::env::var("ANTHROPIC_API_KEY")
-                    .context("ANTHROPIC_API_KEY environment variable required")?;
+                let key = Self::resolve_api_key(&["ANTHROPIC_API_KEY"], "anthropic_api_key")
+                    .context(
+                        "ANTHROPIC_API_KEY env var or ~/.config/chamfer/anthropic_api_key required",
+                    )?;
                 Ok(Arc::new(AnthropicProvider::new(
                     key,
                     std::env::var("ANTHROPIC_BASE_URL").ok(),
@@ -84,9 +113,11 @@ impl ProviderRouter {
                 )))
             }
             "gemini" => {
-                let key = std::env::var("GEMINI_API_KEY")
-                    .or_else(|_| std::env::var("GOOGLE_API_KEY"))
-                    .context("GEMINI_API_KEY environment variable required")?;
+                let key =
+                    Self::resolve_api_key(&["GEMINI_API_KEY", "GOOGLE_API_KEY"], "gemini_api_key")
+                        .context(
+                            "GEMINI_API_KEY env var or ~/.config/chamfer/gemini_api_key required",
+                        )?;
                 Ok(Arc::new(GeminiProvider::new(
                     key,
                     None,

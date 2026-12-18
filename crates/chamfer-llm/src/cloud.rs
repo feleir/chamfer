@@ -422,8 +422,13 @@ pub struct GeminiProvider {
 
 impl GeminiProvider {
     pub fn new(api_key: String, api_base: Option<String>, pricing: PricingRegistry) -> Self {
+        let client = Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(20))
+            .timeout(std::time::Duration::from_secs(180))
+            .build()
+            .unwrap_or_else(|_| Client::new());
         Self {
-            client: Client::new(),
+            client,
             api_base: api_base
                 .unwrap_or_else(|| "https://generativelanguage.googleapis.com/v1beta".into())
                 .trim_end_matches('/')
@@ -568,26 +573,42 @@ impl LlmProvider for GeminiProvider {
 
         let mut attempt = 0u32;
         let resp = loop {
-            let candidate = self
+            let send_res = self
                 .client
                 .post(&endpoint)
                 .header("x-goog-api-key", &self.api_key)
                 .header("content-type", "application/json")
                 .body(request_payload.clone())
                 .send()
-                .await
-                .context("failed connecting to Gemini API")?;
+                .await;
 
-            if candidate.status().as_u16() == 429 && attempt < 3 {
+            let candidate = match send_res {
+                Ok(c) => c,
+                Err(_e) if attempt < 3 => {
+                    attempt += 1;
+                    tokio::time::sleep(std::time::Duration::from_secs(6 * u64::from(attempt)))
+                        .await;
+                    continue;
+                }
+                Err(e) => return Err(e).context("failed connecting to Gemini API"),
+            };
+
+            let status_u16 = candidate.status().as_u16();
+            if (status_u16 == 429 || status_u16 == 503) && attempt < 4 {
                 let err_text = candidate.text().await.unwrap_or_default();
                 // Fail fast if quota limit for this model is literally 0 on the current plan tier
-                if err_text.contains("limit: 0") {
+                if status_u16 == 429 && err_text.contains("limit: 0") {
                     bail!(
                         "Gemini HTTP 429 Quota Zero (model requires paid billing tier): {err_text}"
                     );
                 }
                 attempt += 1;
-                tokio::time::sleep(std::time::Duration::from_secs(12 * u64::from(attempt))).await;
+                let wait_secs = if status_u16 == 503 {
+                    5 * u64::from(attempt)
+                } else {
+                    12 * u64::from(attempt)
+                };
+                tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
                 continue;
             }
             break candidate;

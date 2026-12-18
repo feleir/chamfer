@@ -159,6 +159,83 @@ def run_bcb_unittest_sandboxed(cand_code: str, test_code: str) -> tuple[bool, st
             return False, str(exc)[:300]
 
 
+def call_raw_gemini(model_spec: str, instruct_prompt: str, code_prompt: str) -> dict:
+    t0 = time.time()
+    model_name = model_spec.split("/", 1)[-1]
+    key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    if not key:
+        key_file = Path.home() / ".config" / "chamfer" / "gemini_api_key"
+        if key_file.is_file():
+            key = key_file.read_text(encoding="utf-8").strip()
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:streamGenerateContent?alt=sse"
+    payload = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "text": f"{instruct_prompt}\n\nStarter signature & imports:\n```python\n{code_prompt}\n```"
+                    }
+                ],
+            }
+        ],
+        "generationConfig": {"temperature": 0.0, "maxOutputTokens": 4096},
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"x-goog-api-key": key or "", "Content-Type": "application/json"},
+        method="POST",
+    )
+    raw = ""
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(req, timeout=180) as resp:
+                raw = resp.read().decode("utf-8", errors="ignore")
+            break
+        except Exception:
+            if attempt == 3:
+                return {
+                    "content": "",
+                    "input_tokens": 0,
+                    "reasoning_tokens": 0,
+                    "code_output_tokens": 0,
+                    "total_tokens": 0,
+                    "elapsed_ms": int((time.time() - t0) * 1000),
+                }
+            time.sleep(6.0 * (attempt + 1))
+
+    content_parts = []
+    in_tok = reason_tok = code_tok = 0
+    for line in raw.splitlines():
+        line = line.strip()
+        if line.startswith("data:"):
+            try:
+                frame = json.loads(line[5:].strip())
+            except Exception:
+                continue
+            for p in (
+                frame.get("candidates", [{}])[0]
+                .get("content", {})
+                .get("parts", [])
+            ):
+                if not p.get("thought", False) and p.get("text"):
+                    content_parts.append(p["text"])
+            meta = frame.get("usageMetadata") or {}
+            if meta:
+                in_tok = int(meta.get("promptTokenCount", in_tok))
+                reason_tok = int(meta.get("thoughtsTokenCount", reason_tok))
+                code_tok = int(meta.get("candidatesTokenCount", code_tok))
+    return {
+        "content": "".join(content_parts),
+        "input_tokens": in_tok,
+        "reasoning_tokens": reason_tok,
+        "code_output_tokens": code_tok,
+        "total_tokens": in_tok + reason_tok + code_tok,
+        "elapsed_ms": int((time.time() - t0) * 1000),
+    }
+
+
 def call_raw_ollama(ollama_url: str, model_tag: str, instruct_prompt: str, code_prompt: str) -> dict:
     t0 = time.time()
     payload = {
@@ -448,7 +525,11 @@ def main() -> None:
 
             raw_str = "skipped"
             if idx < args.ab_limit:
-                raw_res = call_raw_ollama(args.ollama_url, args.model_tag, instruct, cprompt)
+                first_tier = args.model_tag.split(",")[0].strip()
+                if first_tier.startswith("gemini/"):
+                    raw_res = call_raw_gemini(first_tier, instruct, cprompt)
+                else:
+                    raw_res = call_raw_ollama(args.ollama_url, first_tier.removeprefix("ollama/"), instruct, cprompt)
                 raw_code = extract_python_code(raw_res["content"], entry, cprompt)
                 raw_q = score_python_quality(raw_code, ruff_bin)
                 raw_ok, _ = (

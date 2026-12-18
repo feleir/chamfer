@@ -121,7 +121,8 @@ impl RepoIndex {
         for p in dream_priors {
             if p.file_a == p.file_b {
                 // Self-prior tracks dead-weight context suppression vs hit utility
-                let ratio = (p.hit_count as f64 + 1.0) / (p.hit_count as f64 + p.miss_count as f64 + 1.0);
+                let ratio =
+                    (p.hit_count as f64 + 1.0) / (p.hit_count as f64 + p.miss_count as f64 + 1.0);
                 file_penalty.insert(p.file_a.clone(), ratio.clamp(0.2, 2.0));
             } else {
                 prior_boosts.insert((p.file_a.clone(), p.file_b.clone()), p.weight_boost);
@@ -257,13 +258,14 @@ impl RepoIndex {
                 } else {
                     for edge in graph.edges(u) {
                         let v = edge.target();
-                        next[v.index()] += damping * ranks[u.index()] * (*edge.weight() / out_weight);
+                        next[v.index()] +=
+                            damping * ranks[u.index()] * (*edge.weight() / out_weight);
                     }
                 }
             }
             for i in 0..n {
-                next[i] +=
-                    (1.0 - damping) * personalization[i] + damping * dangling_mass * personalization[i];
+                next[i] += (1.0 - damping) * personalization[i]
+                    + damping * dangling_mass * personalization[i];
             }
             ranks = next;
         }
@@ -290,7 +292,9 @@ impl RepoIndex {
                 sorted_defs.sort_by_key(|d| {
                     let hit = query_tokens.iter().any(|qt| {
                         d.name.eq_ignore_ascii_case(qt)
-                            || d.name.to_ascii_lowercase().contains(&qt.to_ascii_lowercase())
+                            || d.name
+                                .to_ascii_lowercase()
+                                .contains(&qt.to_ascii_lowercase())
                     });
                     (!hit, d.start_line)
                 });
@@ -331,7 +335,9 @@ impl RepoIndex {
             sorted_defs.sort_by_key(|d| {
                 let hit = query_tokens.iter().any(|qt| {
                     d.name.eq_ignore_ascii_case(qt)
-                        || d.name.to_ascii_lowercase().contains(&qt.to_ascii_lowercase())
+                        || d.name
+                            .to_ascii_lowercase()
+                            .contains(&qt.to_ascii_lowercase())
                 });
                 (!hit, d.start_line)
             });
@@ -474,17 +480,62 @@ fn extract_compact_signature(node: Node<'_>, src: &[u8]) -> String {
 
 pub(crate) fn extract_query_terms(query: &str) -> HashSet<String> {
     const STOPWORDS: &[&str] = &[
-        "the", "and", "for", "with", "from", "that", "this", "when", "where", "which", "while",
-        "have", "has", "had", "will", "would", "could", "should", "does", "did", "not", "are",
-        "was", "were", "into", "only", "also", "than", "then", "there", "here", "after", "before",
-        "using", "used", "use", "make", "made", "some", "more", "most", "such", "each", "both",
-        "issue", "github", "resolve", "cleanly", "minimal", "idiomatic", "modify", "files",
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "that",
+        "this",
+        "when",
+        "where",
+        "which",
+        "while",
+        "have",
+        "has",
+        "had",
+        "will",
+        "would",
+        "could",
+        "should",
+        "does",
+        "did",
+        "not",
+        "are",
+        "was",
+        "were",
+        "into",
+        "only",
+        "also",
+        "than",
+        "then",
+        "there",
+        "here",
+        "after",
+        "before",
+        "using",
+        "used",
+        "use",
+        "make",
+        "made",
+        "some",
+        "more",
+        "most",
+        "such",
+        "each",
+        "both",
+        "issue",
+        "github",
+        "resolve",
+        "cleanly",
+        "minimal",
+        "idiomatic",
+        "modify",
+        "files",
     ];
     query
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .filter(|w| {
-            w.len() >= 3 && !STOPWORDS.contains(&w.to_ascii_lowercase().as_str())
-        })
+        .filter(|w| w.len() >= 3 && !STOPWORDS.contains(&w.to_ascii_lowercase().as_str()))
         .map(ToString::to_string)
         .collect()
 }

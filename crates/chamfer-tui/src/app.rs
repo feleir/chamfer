@@ -267,7 +267,12 @@ impl MultiWindowApp {
             )),
         ]);
         let line2 = Line::from(vec![
-            Span::styled(" TOKENS ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                " TOKENS ",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::raw(format!(
                 "In: {} ({} cached) | Out: {} code / {} think | Yield: {:.1}% | Cost: ${:.5} (${:.5} cloud ref)",
                 tot.input_tokens,

@@ -137,7 +137,9 @@ async fn run_nrem_rule_consolidation_pass(
             digest.push_str(&human_diff.chars().take(600).collect::<String>());
             digest.push('\n');
         } else if ep.retry_count > 0 && ep.ut_passed && !ep.agent_diff.is_empty() {
-            digest.push_str("WINNING_AFTER_RETRY_DIFF (pattern that resolved Turn-0 test failure):\n");
+            digest.push_str(
+                "WINNING_AFTER_RETRY_DIFF (pattern that resolved Turn-0 test failure):\n",
+            );
             digest.push_str(&ep.agent_diff.chars().take(650).collect::<String>());
             digest.push('\n');
         }
@@ -175,8 +177,7 @@ No markdown fences, no commentary.";
         if let Some(mut dup) = existing
             .iter()
             .find(|r| {
-                r.scope_glob == scope
-                    && jaccard_word_similarity(&r.rule_text, &rule_text) >= 0.65
+                r.scope_glob == scope && jaccard_word_similarity(&r.rule_text, &rule_text) >= 0.65
             })
             .cloned()
         {

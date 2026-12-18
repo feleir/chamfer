@@ -148,10 +148,18 @@ mod tests {
         let legacy = dir.path().join("legacy_c");
         std::fs::create_dir_all(&legacy).unwrap();
         // `xml.c` depends on `vec.h`, while `vec.c` has 0 internal dependencies -> `vec` must migrate first!
-        std::fs::write(legacy.join("vec.h"), "typedef struct Vec { int len; } Vec;\n").unwrap();
+        std::fs::write(
+            legacy.join("vec.h"),
+            "typedef struct Vec { int len; } Vec;\n",
+        )
+        .unwrap();
         std::fs::write(legacy.join("vec.c"), "#include \"vec.h\"\n").unwrap();
         std::fs::write(legacy.join("xml.h"), "#include \"vec.h\"\n").unwrap();
-        std::fs::write(legacy.join("xml.c"), "#include \"xml.h\"\n#include \"vec.h\"\n").unwrap();
+        std::fs::write(
+            legacy.join("xml.c"),
+            "#include \"xml.h\"\n#include \"vec.h\"\n",
+        )
+        .unwrap();
 
         let targets = vec!["src/xml.rs".to_string(), "src/vec.rs".to_string()];
         let steps = auto_discover_migration_steps(dir.path(), "legacy_c", &targets, "c").unwrap();
@@ -175,8 +183,12 @@ mod tests {
             .unwrap()
             .expect("saved checkpoint");
         assert_eq!(loaded.steps.len(), 2);
-        assert!(!contains_rust_unsafe_keyword("// unsafe in comment only\npub fn ok() {}"));
-        assert!(contains_rust_unsafe_keyword("pub fn bad() { unsafe { std::ptr::null::<u8>(); } }"));
+        assert!(!contains_rust_unsafe_keyword(
+            "// unsafe in comment only\npub fn ok() {}"
+        ));
+        assert!(contains_rust_unsafe_keyword(
+            "pub fn bad() { unsafe { std::ptr::null::<u8>(); } }"
+        ));
     }
 
     #[test]
@@ -188,7 +200,8 @@ mod tests {
             big_test.push_str(&format!("// filler comment line {i}\n"));
         }
         big_test.push_str("use go_counting::{Board, WHITE};\n");
-        big_test.push_str("fn test_late_export() {\n    assert_eq!(Board::new().color(), WHITE);\n}\n");
+        big_test
+            .push_str("fn test_late_export() {\n    assert_eq!(Board::new().color(), WHITE);\n}\n");
         std::fs::write(dir.path().join("tests/go_counting.rs"), &big_test).unwrap();
 
         for idx in 0..5 {
@@ -208,9 +221,8 @@ mod tests {
             "tests/go_counting.rs".into(),
         ];
         let editable = vec!["src/go_counting.rs".into()];
-        let summary =
-            extract_locked_test_contract_summary(dir.path(), &locked, &editable, false)
-                .expect("matched go_counting test contract");
+        let summary = extract_locked_test_contract_summary(dir.path(), &locked, &editable, false)
+            .expect("matched go_counting test contract");
         assert!(
             summary.contains("use go_counting::{Board, WHITE};"),
             "late import after line 135 must be extracted: {summary}"
@@ -400,7 +412,11 @@ mod tests {
                 .unwrap();
         }
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
-        std::fs::write(dir.path().join("src/svc.py"), "def compute() -> int:\n    return 1\n").unwrap();
+        std::fs::write(
+            dir.path().join("src/svc.py"),
+            "def compute() -> int:\n    return 1\n",
+        )
+        .unwrap();
         Command::new("git")
             .args(["add", "-A"])
             .current_dir(dir.path())

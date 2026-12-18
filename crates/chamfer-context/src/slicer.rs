@@ -79,7 +79,9 @@ pub fn build_surgical_context(
             sorted_defs.sort_by_key(|d| {
                 let hit = query_terms.iter().any(|qt| {
                     d.name.eq_ignore_ascii_case(qt)
-                        || d.name.to_ascii_lowercase().contains(&qt.to_ascii_lowercase())
+                        || d.name
+                            .to_ascii_lowercase()
+                            .contains(&qt.to_ascii_lowercase())
                 });
                 (!hit, d.start_line)
             });
@@ -107,13 +109,8 @@ pub fn build_surgical_context(
             continue;
         }
         let source = std::fs::read_to_string(&full_path)?;
-        let sliced = slice_single_editable_file(
-            edit_rel,
-            &source,
-            index,
-            &query_terms,
-            max_lines_per_file,
-        );
+        let sliced =
+            slice_single_editable_file(edit_rel, &source, index, &query_terms, max_lines_per_file);
         let entry = format!("FILE: {edit_rel}\n```\n{sliced}\n```\n");
         let tok = count_tokens(&entry);
         if used_slice_tokens.saturating_add(tok) <= max_slice_tokens || slices_block.is_empty() {
@@ -122,9 +119,8 @@ pub fn build_surgical_context(
         }
     }
 
-    let sliced_bundle_tokens = count_tokens(&repomap_block)
-        + count_tokens(&dep_block)
-        + count_tokens(&slices_block);
+    let sliced_bundle_tokens =
+        count_tokens(&repomap_block) + count_tokens(&dep_block) + count_tokens(&slices_block);
 
     Ok(SlicedContextBundle {
         editable_files,
@@ -186,9 +182,7 @@ fn slice_single_editable_file(
             if span_len <= 140 && s_line < e_line {
                 let body_slice = &lines[s_line..e_line];
                 for t in query_terms {
-                    if t.len() >= 6
-                        && body_slice.iter().any(|l| l.contains(t.as_str()))
-                    {
+                    if t.len() >= 6 && body_slice.iter().any(|l| l.contains(t.as_str())) {
                         score += 25;
                     }
                 }
@@ -209,9 +203,10 @@ fn slice_single_editable_file(
         }
         matched_any_symbol = true;
         let span_len = def.end_line.saturating_sub(def.start_line);
-        let has_nested_children = info.definitions.iter().any(|child| {
-            child.start_line > def.start_line && child.end_line <= def.end_line
-        });
+        let has_nested_children = info
+            .definitions
+            .iter()
+            .any(|child| child.start_line > def.start_line && child.end_line <= def.end_line);
         // If this is a giant container class/impl (e.g. >130-line class) with nested methods,
         // keep ONLY its 14-line class header so nested matching methods are sliced surgically without blowing budget!
         let (start_idx, end_idx) = if span_len > 130 && has_nested_children {

@@ -399,7 +399,7 @@ dependencies = [
 
 [[package]]
 name = "chamfer-bench"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chamfer-context",
@@ -423,7 +423,7 @@ dependencies = [
 
 [[package]]
 name = "chamfer-cli"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -452,7 +452,7 @@ dependencies = [
 
 [[package]]
 name = "chamfer-context"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chamfer-core",
@@ -470,7 +470,7 @@ dependencies = [
 
 [[package]]
 name = "chamfer-core"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "chamfer-dream"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chamfer-context",
@@ -515,7 +515,7 @@ dependencies = [
 
 [[package]]
 name = "chamfer-llm"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "chamfer-patch"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chamfer-core",
@@ -552,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "chamfer-sandbox"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "chamfer-swarm"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chamfer-context",
@@ -593,7 +593,7 @@ dependencies = [
 
 [[package]]
 name = "chamfer-tui"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chamfer-core",
@@ -606,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "chamfer-vcs"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "chamfer-verify"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",

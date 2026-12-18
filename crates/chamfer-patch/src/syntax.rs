@@ -51,11 +51,7 @@ pub fn validate_file_syntax(file_path: &str, source: &str) -> Vec<SyntaxDiagnost
     }
 }
 
-fn validate_treesitter(
-    file_path: &str,
-    source: &str,
-    language: Language,
-) -> Vec<SyntaxDiagnostic> {
+fn validate_treesitter(file_path: &str, source: &str, language: Language) -> Vec<SyntaxDiagnostic> {
     let mut parser = Parser::new();
     if parser.set_language(&language).is_err() {
         return Vec::new();

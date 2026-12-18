@@ -153,8 +153,8 @@ impl WorktreeManager {
     /// Computes unified diff and modified file list against `base_commit` (including committed branch edits & untracked files).
     pub fn diff_worktree(&self, handle: &WorktreeHandle) -> Result<WorktreeDiff> {
         let status_out = run_git(&handle.path, &["status", "--porcelain", "-uall"])?;
-        let committed_names =
-            run_git(&handle.path, &["diff", "--name-only", &handle.base_commit]).unwrap_or_default();
+        let committed_names = run_git(&handle.path, &["diff", "--name-only", &handle.base_commit])
+            .unwrap_or_default();
         let mut changed_files = Vec::new();
         for name in committed_names.lines() {
             let trimmed = name.trim();

@@ -455,9 +455,11 @@ Implement the complete `{target_file}` module cleanly.",
         )
         .await?;
 
-        let step_in = res.receipt.preflight_breakdown.total_estimated_input().max(
-            res.receipt.tokens.input_tokens / (res.receipt.retries_used + 1).max(1),
-        );
+        let step_in = res
+            .receipt
+            .preflight_breakdown
+            .total_estimated_input()
+            .max(res.receipt.tokens.input_tokens / (res.receipt.retries_used + 1).max(1));
         peak_single_step_input_tokens = peak_single_step_input_tokens.max(step_in);
         cumulative_tokens.accumulate(&res.receipt.tokens);
         last_verification = res.receipt.verification.clone();
@@ -481,7 +483,10 @@ Implement the complete `{target_file}` module cleanly.",
                     "user.email=chamfer@local",
                     "commit",
                     "-m",
-                    &format!("chamfer-migrate({}): completed {}", plan.migration_id, target_file),
+                    &format!(
+                        "chamfer-migrate({}): completed {}",
+                        plan.migration_id, target_file
+                    ),
                 ])
                 .current_dir(repo_root)
                 .output();

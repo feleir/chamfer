@@ -139,7 +139,10 @@ impl VcsForge for GitHubForge {
                 thread_id: c["id"].to_string(),
                 file_path: c["path"].as_str().unwrap_or_default().to_string(),
                 line: c["line"].as_u64().map(|n| n as u32),
-                reviewer: c["user"]["login"].as_str().unwrap_or("reviewer").to_string(),
+                reviewer: c["user"]["login"]
+                    .as_str()
+                    .unwrap_or("reviewer")
+                    .to_string(),
                 comment: c["body"].as_str().unwrap_or_default().to_string(),
             })
             .collect())
@@ -188,7 +191,10 @@ impl VcsForge for GitHubForge {
                 if conclusion == "failure" || conclusion == "timed_out" {
                     let name = r["name"].as_str().unwrap_or("check");
                     let summary = r["output"]["summary"].as_str().unwrap_or("");
-                    failures.push(format!("{name}: {}", summary.chars().take(400).collect::<String>()));
+                    failures.push(format!(
+                        "{name}: {}",
+                        summary.chars().take(400).collect::<String>()
+                    ));
                 }
             }
         }
@@ -481,8 +487,7 @@ impl VcsForge for CustomCliForge {
             .current_dir(&self.repo_root)
             .output()
             .await?;
-        let parsed: Vec<InlineReviewTask> =
-            serde_json::from_slice(&out.stdout).unwrap_or_default();
+        let parsed: Vec<InlineReviewTask> = serde_json::from_slice(&out.stdout).unwrap_or_default();
         Ok(parsed)
     }
 

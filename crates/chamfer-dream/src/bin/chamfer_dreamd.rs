@@ -11,7 +11,11 @@ use std::time::Duration;
 
 /// Standalone Background Sleep & Self-Improvement Daemon for Chamfer (`chamfer-dreamd`).
 #[derive(Debug, Parser)]
-#[command(name = "chamfer-dreamd", version, about = "Chamfer background Dreaming & memory consolidation daemon")]
+#[command(
+    name = "chamfer-dreamd",
+    version,
+    about = "Chamfer background Dreaming & memory consolidation daemon"
+)]
 struct DreamDaemonArgs {
     /// Repository directory to monitor and consolidate
     #[arg(long, default_value = ".")]
@@ -42,8 +46,7 @@ struct DreamDaemonArgs {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
 

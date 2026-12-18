@@ -216,11 +216,7 @@ impl SwarmManifest {
         for task in &self.tasks {
             for dep in &task.depends_on {
                 if !ids.contains(dep.as_str()) {
-                    anyhow::bail!(
-                        "task '{}' depends on unknown task '{}'",
-                        task.task_id,
-                        dep
-                    );
+                    anyhow::bail!("task '{}' depends on unknown task '{}'", task.task_id, dep);
                 }
             }
         }

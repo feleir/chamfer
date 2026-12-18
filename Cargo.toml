@@ -16,25 +16,35 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.3.0"
 edition = "2024"
+rust-version = "1.87"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/chamfer-rs/chamfer"
+documentation = "https://github.com/chamfer-rs/chamfer/tree/main/docs"
+keywords = ["ai", "codegen", "agent", "llm", "ollama"]
+categories = ["command-line-utilities", "development-tools"]
 
 [workspace.lints.rust]
 unsafe_code = "warn"
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
 [workspace.dependencies]
-chamfer-core = { path = "crates/chamfer-core" }
-chamfer-sandbox = { path = "crates/chamfer-sandbox" }
-chamfer-context = { path = "crates/chamfer-context" }
-chamfer-patch = { path = "crates/chamfer-patch" }
-chamfer-verify = { path = "crates/chamfer-verify" }
-chamfer-llm = { path = "crates/chamfer-llm" }
-chamfer-vcs = { path = "crates/chamfer-vcs" }
-chamfer-swarm = { path = "crates/chamfer-swarm" }
-chamfer-dream = { path = "crates/chamfer-dream" }
-chamfer-tui = { path = "crates/chamfer-tui" }
-chamfer-bench = { path = "crates/chamfer-bench" }
+chamfer-core = { version = "0.3.0", path = "crates/chamfer-core" }
+chamfer-sandbox = { version = "0.3.0", path = "crates/chamfer-sandbox" }
+chamfer-context = { version = "0.3.0", path = "crates/chamfer-context" }
+chamfer-patch = { version = "0.3.0", path = "crates/chamfer-patch" }
+chamfer-verify = { version = "0.3.0", path = "crates/chamfer-verify" }
+chamfer-llm = { version = "0.3.0", path = "crates/chamfer-llm" }
+chamfer-vcs = { version = "0.3.0", path = "crates/chamfer-vcs" }
+chamfer-swarm = { version = "0.3.0", path = "crates/chamfer-swarm" }
+chamfer-dream = { version = "0.3.0", path = "crates/chamfer-dream" }
+chamfer-tui = { version = "0.3.0", path = "crates/chamfer-tui" }
+chamfer-bench = { version = "0.3.0", path = "crates/chamfer-bench" }
 
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }

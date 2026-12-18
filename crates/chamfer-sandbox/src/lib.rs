@@ -108,7 +108,11 @@ impl SandboxBackend for ContainerSandbox {
                 && let Ok(rel) = full.strip_prefix(&canon_wt)
             {
                 args.push("-v".into());
-                args.push(format!("{}:/workspace/{}:ro", full.display(), rel.display()));
+                args.push(format!(
+                    "{}:/workspace/{}:ro",
+                    full.display(),
+                    rel.display()
+                ));
             }
         }
         args.push("-w".into());
@@ -121,7 +125,14 @@ impl SandboxBackend for ContainerSandbox {
         args.push(cmd.program.clone());
         args.extend(cmd.args.clone());
 
-        run_with_timeout(&self.runtime_binary, &args, &canon_wt, policy, "oci-container").await
+        run_with_timeout(
+            &self.runtime_binary,
+            &args,
+            &canon_wt,
+            policy,
+            "oci-container",
+        )
+        .await
     }
 }
 
@@ -170,8 +181,14 @@ pub fn build_macos_seatbelt_profile(
     sbpl.push_str("  (literal \"/dev/zero\")\n");
     sbpl.push_str("  (literal \"/dev/tty\")\n");
     sbpl.push_str("  (literal \"/dev/dtracehelper\")\n");
-    sbpl.push_str(&format!("  (subpath \"{}\")\n", escape_sbpl_string(&canon_wt)));
-    sbpl.push_str(&format!("  (subpath \"{}\")\n", escape_sbpl_string(&canon_tmp)));
+    sbpl.push_str(&format!(
+        "  (subpath \"{}\")\n",
+        escape_sbpl_string(&canon_wt)
+    ));
+    sbpl.push_str(&format!(
+        "  (subpath \"{}\")\n",
+        escape_sbpl_string(&canon_tmp)
+    ));
     for extra in &policy.extra_writable_dirs {
         let canon_extra = canonicalize_existing_or_parent(extra)?;
         sbpl.push_str(&format!(
@@ -185,8 +202,14 @@ pub fn build_macos_seatbelt_profile(
     // In SBPL, later rules override earlier rules.
     let git_entry = canon_wt.join(".git");
     sbpl.push_str("(deny file-write*\n");
-    sbpl.push_str(&format!("  (literal \"{}\")\n", escape_sbpl_string(&git_entry)));
-    sbpl.push_str(&format!("  (subpath \"{}\")\n", escape_sbpl_string(&git_entry)));
+    sbpl.push_str(&format!(
+        "  (literal \"{}\")\n",
+        escape_sbpl_string(&git_entry)
+    ));
+    sbpl.push_str(&format!(
+        "  (subpath \"{}\")\n",
+        escape_sbpl_string(&git_entry)
+    ));
     for locked in &policy.readonly_locked_paths {
         let full = if locked.is_absolute() {
             canonicalize_existing_or_parent(locked)?
@@ -296,9 +319,9 @@ async fn execute_linux_landlock(
     unsafe {
         std_cmd.pre_exec(move || {
             let abi = ABI::V4;
-            let mut ruleset = Ruleset::default().handle_access(AccessFs::from_all(abi)).map_err(
-                |e| std::io::Error::other(format!("landlock fs init: {e}")),
-            )?;
+            let mut ruleset = Ruleset::default()
+                .handle_access(AccessFs::from_all(abi))
+                .map_err(|e| std::io::Error::other(format!("landlock fs init: {e}")))?;
             if !allow_net {
                 ruleset = ruleset
                     .handle_access(AccessNet::from_all(abi))
@@ -394,7 +417,9 @@ async fn run_with_timeout(
             timed_out: false,
             backend_used: backend_label.to_string(),
         }),
-        Ok(Err(e)) => Err(e).with_context(|| format!("failed spawning sandboxed command {program}")),
+        Ok(Err(e)) => {
+            Err(e).with_context(|| format!("failed spawning sandboxed command {program}"))
+        }
         Err(_) => Ok(SandboxOutput {
             exit_code: 124,
             stdout: String::new(),
@@ -466,10 +491,7 @@ impl TestTamperGuard {
     }
 
     pub fn locked_relative_paths(&self) -> Vec<PathBuf> {
-        self.locked_file_hashes
-            .keys()
-            .map(PathBuf::from)
-            .collect()
+        self.locked_file_hashes.keys().map(PathBuf::from).collect()
     }
 
     /// Verifies that no locked test file was deleted/modified and no pre-existing inline `#[cfg(test)]`
@@ -492,7 +514,9 @@ impl TestTamperGuard {
             for (rel, expected_blocks) in &self.inline_rust_test_hashes {
                 let full = worktree_root.join(rel);
                 if !full.exists() {
-                    bail!("test tampering detected: source file '{rel}' containing #[cfg(test)] was deleted");
+                    bail!(
+                        "test tampering detected: source file '{rel}' containing #[cfg(test)] was deleted"
+                    );
                 }
                 let src = std::fs::read_to_string(&full)?;
                 let actual_blocks = extract_rust_cfg_test_hashes(&src);
@@ -545,7 +569,9 @@ fn walk_worktree_files(
                 .replace('\\', "/");
             if test_globs.is_match(&rel) {
                 let bytes = std::fs::read(&path)?;
-                locked_files.entry(rel).or_insert_with(|| sha256_bytes(&bytes));
+                locked_files
+                    .entry(rel)
+                    .or_insert_with(|| sha256_bytes(&bytes));
             } else if protect_inline
                 && rel.ends_with(".rs")
                 && let Ok(src) = std::fs::read_to_string(&path)
@@ -694,7 +720,11 @@ mod tests {
         let outside = tempdir().unwrap();
         std::fs::create_dir_all(wt.path().join("src")).unwrap();
         std::fs::create_dir_all(wt.path().join("tests")).unwrap();
-        std::fs::write(wt.path().join(".git"), "gitdir: /fake/main/.git/worktrees/w1\n").unwrap();
+        std::fs::write(
+            wt.path().join(".git"),
+            "gitdir: /fake/main/.git/worktrees/w1\n",
+        )
+        .unwrap();
         std::fs::write(wt.path().join("tests/locked.rs"), "assert!(true);\n").unwrap();
 
         let policy = SandboxPolicy {

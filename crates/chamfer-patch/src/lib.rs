@@ -105,13 +105,25 @@ pub fn compute(&self, x: i32) -> i32 {
     #[test]
     fn fenced_bare_conflict_markers_parse_as_search_replace_and_never_pollute_whole_file() {
         let fenced_sr = "```python beer_song.py\n<<<<<<<\ndef recite():\n    return []\n=======\ndef recite():\n    return ['ok']\n>>>>>>>\n```\n";
-        let ops = parse_edits(fenced_sr, EditFormatKind::SearchReplace, Some("beer_song.py")).unwrap();
+        let ops = parse_edits(
+            fenced_sr,
+            EditFormatKind::SearchReplace,
+            Some("beer_song.py"),
+        )
+        .unwrap();
         assert_eq!(ops.len(), 1);
         assert!(matches!(ops[0], FileEditOperation::SearchReplace { .. }));
 
         // Truncated conflict block missing `<<<<<<<` must NEVER be swallowed as raw WholeFile code!
         let malformed = "```python\n=======\ndef recite():\n    pass\n>>>>>>> REPLACE\n```\n";
-        assert!(parse_edits(malformed, EditFormatKind::SearchReplace, Some("beer_song.py")).is_err());
+        assert!(
+            parse_edits(
+                malformed,
+                EditFormatKind::SearchReplace,
+                Some("beer_song.py")
+            )
+            .is_err()
+        );
     }
 
     #[test]

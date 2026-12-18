@@ -1,4 +1,6 @@
-use crate::pipeline::{AgentPipelineResult, AgentRunRequest, RuntimeDeps, run_single_agent_pipeline};
+use crate::pipeline::{
+    AgentPipelineResult, AgentRunRequest, RuntimeDeps, run_single_agent_pipeline,
+};
 use anyhow::{Context, Result};
 use chamfer_core::{
     ExecutionReceipt, HeadlessExitCode, SessionEvent, SpecContract, SwarmManifest, TokenUsage,
@@ -290,7 +292,11 @@ pub async fn run_dag_swarm(
     };
 
     deps.bus.publish(SessionEvent::SwarmCombined {
-        integration_worktree: combine.integration_handle.path.to_string_lossy().into_owned(),
+        integration_worktree: combine
+            .integration_handle
+            .path
+            .to_string_lossy()
+            .into_owned(),
         integration_branch: combine.integration_handle.branch.clone(),
         tier_used: combine.tier_used.to_string(),
         conflicts_remaining: combine.unresolved_conflicts.len(),
@@ -319,7 +325,11 @@ pub async fn run_dag_swarm(
         } else {
             HeadlessExitCode::VerificationFailed as i32
         },
-        worktree_path: combine.integration_handle.path.to_string_lossy().into_owned(),
+        worktree_path: combine
+            .integration_handle
+            .path
+            .to_string_lossy()
+            .into_owned(),
         branch: combine.integration_handle.branch,
         files_changed: combined_diff.changed_files,
         diff_unified: combined_diff.unified_diff,

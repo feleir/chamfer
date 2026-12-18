@@ -110,7 +110,8 @@ pub struct TokenUsage {
 
 impl TokenUsage {
     pub fn total_output_tokens(&self) -> u32 {
-        self.reasoning_tokens.saturating_add(self.code_output_tokens)
+        self.reasoning_tokens
+            .saturating_add(self.code_output_tokens)
     }
 
     pub fn total_tokens(&self) -> u32 {

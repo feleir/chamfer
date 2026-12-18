@@ -52,8 +52,10 @@ pub fn compute_window_rects(
             let mut out = vec![(clamped_focus, cols[0])];
             let others: Vec<usize> = (0..count).filter(|&i| i != clamped_focus).collect();
             let ratio = (100 / others.len().max(1)) as u16;
-            let constraints: Vec<Constraint> =
-                others.iter().map(|_| Constraint::Percentage(ratio)).collect();
+            let constraints: Vec<Constraint> = others
+                .iter()
+                .map(|_| Constraint::Percentage(ratio))
+                .collect();
             let stack_rects = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints(constraints)

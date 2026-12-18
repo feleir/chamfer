@@ -189,7 +189,12 @@ fn clean_candidate_path(line: &str) -> Option<String> {
 }
 
 fn looks_like_path(s: &str) -> bool {
-    if s.is_empty() || s.contains(' ') || s.starts_with('<') || s.starts_with('>') || s.starts_with('=') {
+    if s.is_empty()
+        || s.contains(' ')
+        || s.starts_with('<')
+        || s.starts_with('>')
+        || s.starts_with('=')
+    {
         return false;
     }
     (s.contains('/') || s.contains('.'))
@@ -324,10 +329,7 @@ pub fn parse_anchored_udiff(
     Ok(ops)
 }
 
-pub fn parse_whole_file(
-    raw: &str,
-    default_file: Option<&str>,
-) -> Result<Vec<FileEditOperation>> {
+pub fn parse_whole_file(raw: &str, default_file: Option<&str>) -> Result<Vec<FileEditOperation>> {
     let lines: Vec<&str> = raw.lines().collect();
     let mut ops = Vec::new();
     let mut pending_file: Option<String> = None;
@@ -352,8 +354,8 @@ pub fn parse_whole_file(
 
         if trimmed.starts_with("```") {
             if pending_file.is_none() {
-                pending_file = clean_candidate_path(line)
-                    .or_else(|| default_file.map(ToString::to_string));
+                pending_file =
+                    clean_candidate_path(line).or_else(|| default_file.map(ToString::to_string));
             }
             if let Some(file) = pending_file.take() {
                 i += 1;
@@ -412,10 +414,7 @@ pub fn parse_whole_file(
 }
 
 /// Applies an edit operation to an in-memory string (None if file does not yet exist).
-pub fn apply_operation_to_buffer(
-    existing: Option<&str>,
-    op: &FileEditOperation,
-) -> Result<String> {
+pub fn apply_operation_to_buffer(existing: Option<&str>, op: &FileEditOperation) -> Result<String> {
     match op {
         FileEditOperation::WholeFile { content, .. } => Ok(content.clone()),
         FileEditOperation::SearchReplace {
@@ -622,7 +621,8 @@ fn try_apply_elided_search_replace(
             if s_part.trim() == r_part.trim() {
                 continue;
             }
-            working = apply_search_replace_buffer(Some(&working), file_path, s_part, r_part).ok()?;
+            working =
+                apply_search_replace_buffer(Some(&working), file_path, s_part, r_part).ok()?;
         }
         return Some(working);
     }
@@ -765,10 +765,7 @@ pub fn stage_operations_on_worktree(
 
     let mut full_diff = String::new();
     for (rel, new_content) in &buffers {
-        let old_content = originals
-            .get(rel)
-            .and_then(|o| o.as_deref())
-            .unwrap_or("");
+        let old_content = originals.get(rel).and_then(|o| o.as_deref()).unwrap_or("");
         if old_content != new_content {
             let diff = TextDiff::from_lines(old_content, new_content)
                 .unified_diff()

@@ -55,7 +55,11 @@ mod tests {
         )
         .unwrap();
 
-        assert!(bundle.editable_slices_block.contains("pub fn calculate_fee"));
+        assert!(
+            bundle
+                .editable_slices_block
+                .contains("pub fn calculate_fee")
+        );
         assert!(
             bundle
                 .editable_slices_block
@@ -120,7 +124,8 @@ mod tests {
 
         let menu = index.render_localization_candidates("resolve_window_expression", &ranked, 10);
         assert!(menu.contains("django/sql/query.py"));
-        let parsed = index.parse_localized_targets("TARGET_FILES: `django/sql/query.py`, missing.py", 2);
+        let parsed =
+            index.parse_localized_targets("TARGET_FILES: `django/sql/query.py`, missing.py", 2);
         assert_eq!(parsed, vec!["django/sql/query.py".to_string()]);
     }
 }

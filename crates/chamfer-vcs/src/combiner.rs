@@ -91,12 +91,12 @@ pub fn combine_agent_worktrees(
 
         let mut all_resolved_in_this_branch = true;
         for rel_file in conflicted_files {
-            let base_blob =
-                run_git(&integration.path, &["show", &format!(":1:{rel_file}")]).unwrap_or_default();
-            let ours_blob =
-                run_git(&integration.path, &["show", &format!(":2:{rel_file}")]).unwrap_or_default();
-            let theirs_blob =
-                run_git(&integration.path, &["show", &format!(":3:{rel_file}")]).unwrap_or_default();
+            let base_blob = run_git(&integration.path, &["show", &format!(":1:{rel_file}")])
+                .unwrap_or_default();
+            let ours_blob = run_git(&integration.path, &["show", &format!(":2:{rel_file}")])
+                .unwrap_or_default();
+            let theirs_blob = run_git(&integration.path, &["show", &format!(":3:{rel_file}")])
+                .unwrap_or_default();
 
             if let Some(merged_text) =
                 try_tier2_structural_merge(&rel_file, &base_blob, &ours_blob, &theirs_blob)
@@ -166,12 +166,7 @@ pub fn try_tier2_structural_merge(
     ast_three_way_merge(file_path, base, ours, theirs)
 }
 
-fn try_external_mergiraf(
-    file_path: &str,
-    base: &str,
-    ours: &str,
-    theirs: &str,
-) -> Option<String> {
+fn try_external_mergiraf(file_path: &str, base: &str, ours: &str, theirs: &str) -> Option<String> {
     let dir = tempfile::tempdir().ok()?;
     let ext = Path::new(file_path)
         .extension()
@@ -321,7 +316,11 @@ fn extract_top_level_items(source: &str, language: &Language) -> Option<Vec<AstD
         let kind = child.kind();
         let text = child.utf8_text(bytes).ok()?;
         // Attach doc comments and attributes (`#[derive(...)]`) to the declaration that follows!
-        if kind == "line_comment" || kind == "block_comment" || kind == "attribute_item" || kind == "comment" {
+        if kind == "line_comment"
+            || kind == "block_comment"
+            || kind == "attribute_item"
+            || kind == "comment"
+        {
             pending_prefix.push_str(text);
             pending_prefix.push('\n');
             continue;
@@ -368,10 +367,7 @@ fn derive_ast_item_key(node: Node<'_>, src: &[u8], anon_idx: &mut usize) -> Stri
             .unwrap_or("inherent");
         return format!("impl::{tr}::{ty}");
     }
-    if kind == "use_declaration"
-        || kind == "import_statement"
-        || kind == "import_from_statement"
-    {
+    if kind == "use_declaration" || kind == "import_statement" || kind == "import_from_statement" {
         let norm: String = node
             .utf8_text(src)
             .unwrap_or("")

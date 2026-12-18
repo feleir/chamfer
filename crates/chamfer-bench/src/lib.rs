@@ -2,9 +2,7 @@ pub mod crust;
 pub mod polyglot;
 pub mod quality;
 
-pub use crust::{
-    CrustBenchConfig, CrustBenchmarkScorecard, CrustRepoScore, run_crust_benchmark,
-};
+pub use crust::{CrustBenchConfig, CrustBenchmarkScorecard, CrustRepoScore, run_crust_benchmark};
 pub use polyglot::{
     LanguageAggregate, PolyglotBenchConfig, PolyglotBenchmarkScorecard, PolyglotTaskScore,
     run_polyglot_benchmark,
@@ -83,8 +81,7 @@ pub fn run_repomap_slicing_benchmark(
         } else {
             vec![top.clone()]
         };
-        let bundle =
-            build_surgical_context(repo_root, &index, q, &target, &ranked, repomap, 2400)?;
+        let bundle = build_surgical_context(repo_root, &index, q, &target, &ranked, repomap, 2400)?;
         samples.push(QuerySlicingMetric {
             query: q.clone(),
             top_localized_file: top,

@@ -1,0 +1,25 @@
+name: Bug Report
+description: Report a bug in Chamfer's CLI, patch engine, OS sandbox, TUI, or Dreaming daemon
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Chamfer Version & OS
+      placeholder: "chamfer 0.3.0 on macOS 15.x (Apple M2 16 GB) / Ubuntu 24.04"
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model / Cascade Specification
+      placeholder: "ollama/qwen3.5:9b or --cascade ollama/qwen3.5:4b,ollama/qwen3.5:9b"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproduction & Verbatim Ledger Turn (if applicable)
+      description: Paste the CLI command, JSON receipt, or `chamfer ledger inspect <turn-id>` excerpt.
+    validations:
+      required: true

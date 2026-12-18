@@ -1,5 +1,10 @@
 # Chamfer
 
+[![CI](https://github.com/chamfer-rs/chamfer/actions/workflows/ci.yml/badge.svg)](https://github.com/chamfer-rs/chamfer/actions/workflows/ci.yml)
+[![Version](https://img.shields.io/badge/version-0.3.0-blue.svg)](CHANGELOG.md)
+[![Rust 2024](https://img.shields.io/badge/rust-1.87%2B%20(2024)-orange.svg)](Cargo.toml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](LICENSE-MIT)
+
 **Chamfer** is an open-source, ultra-low-token, pure code-generation agentic harness written in **Rust**.
 
 Instead of treating the LLM as an operating system—stuffing 15,000+ tokens of JSON tool schemas, MCP catalogs, embedded skills, and append-only bash transcripts into every prompt—**Chamfer moves all deterministic mechanics into compiled Rust** and lets the LLM do strictly one thing: **emit surgical plain-text code edits**.
@@ -38,11 +43,15 @@ Instead of treating the LLM as an operating system—stuffing 15,000+ tokens of 
 
 ---
 
-## Quickstart
+## Installation & Quickstart
 
 ```bash
-# Build release binaries (`chamfer` and `chamfer-dreamd`)
-cargo build --release
+# Option A: Install both `chamfer` and `chamfer-dreamd` locally via Cargo (Rust 1.87+)
+cargo install --path crates/chamfer-cli
+cargo install --path crates/chamfer-dream
+
+# Option B: Build workspace release binaries in `./target/release/`
+cargo build --release --bin chamfer --bin chamfer-dreamd
 
 # Inspect local Ollama models (VRAM, MLX/GGUF runner, thinking support) & profiles
 ./target/release/chamfer models
@@ -101,6 +110,14 @@ eval/.venv/bin/python eval/run_swebench_verified.py --model ollama/qwen3.5:9b --
 chmod +x eval/lm_eval/run_lm_eval_ab.sh
 ./eval/lm_eval/run_lm_eval_ab.sh qwen3.5:4b mbpp 25
 ```
+
+## Documentation & Community
+
+- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md):** 12-crate workspace architecture, BSP TUI + OS pop-out windows, Tree-sitter PageRank RepoMap, OS kernel sandboxing, and `chamfer-dreamd` NREM/REM consolidation design.
+- **[docs/BENCHMARKS.md](docs/BENCHMARKS.md):** Full `v0.1 → v0.2 → v0.3` benchmark tables, static code quality scoring, and external leaderboard & SWE-bench harness token comparisons.
+- **[CONTRIBUTING.md](CONTRIBUTING.md):** Zero-Prompt-Bloat & Zero-Overfitting engineering invariants, local dev checks, and extension seams.
+- **[SECURITY.md](SECURITY.md):** macOS Seatbelt / Linux Landlock defense-in-depth boundaries and private vulnerability reporting.
+- **[CHANGELOG.md](CHANGELOG.md):** Semantic release history (`v0.1.0` → `v0.3.0`).
 
 ## License
 

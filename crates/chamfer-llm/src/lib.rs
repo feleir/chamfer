@@ -105,15 +105,13 @@ mod tests {
     #[test]
     fn pricing_registry_computes_cache_discounts_and_ollama_cloud_equivalent() {
         let reg = PricingRegistry::load_builtin().unwrap();
-        let (local_cost, local_equiv) =
-            reg.compute_costs("ollama/qwen3.5:9b", 2_000, 1_000, 400);
+        let (local_cost, local_equiv) = reg.compute_costs("ollama/qwen3.5:9b", 2_000, 1_000, 400);
         assert_eq!(local_cost, 0.0);
         // 2000 * $3/1M + 400 * $15/1M = $0.006 + $0.006 = $0.012
         assert!((local_equiv - 0.012).abs() < 1e-8);
 
         // Anthropic cache hit discount: 1000 uncached ($3/1M) + 9000 cached ($0.30/1M) + 500 out ($15/1M)
-        let (anth_cost, _) =
-            reg.compute_costs("anthropic/claude-sonnet-4-5", 10_000, 9_000, 500);
+        let (anth_cost, _) = reg.compute_costs("anthropic/claude-sonnet-4-5", 10_000, 9_000, 500);
         let expected = (1_000.0 * 3.0 + 9_000.0 * 0.30 + 500.0 * 15.0) / 1_000_000.0;
         assert!((anth_cost - expected).abs() < 1e-8);
     }

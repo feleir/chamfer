@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-Dwarnings"
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Format & Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy across all workspace targets
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test-and-invariants:
+    name: Sandbox, Unit Tests & Zero-Prompt-Bloat Gate (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Configure Git identity for isolated worktree tests
+        run: |
+          git config --global user.name "Chamfer CI"
+          git config --global user.email "ci@chamfer.local"
+      - name: Run deterministic unit, property, AST-merge & kernel-sandbox tests
+        run: cargo test --workspace
+      - name: Build release binaries (`chamfer` & `chamfer-dreamd`)
+        run: cargo build --release --bin chamfer --bin chamfer-dreamd
+      - name: Verify CLI version & deterministic RepoMap AST-slicing benchmark (0 LLM tokens)
+        run: |
+          ./target/release/chamfer --version
+          ./target/release/chamfer-dreamd --help >/dev/null
+          ./target/release/chamfer bench repomap

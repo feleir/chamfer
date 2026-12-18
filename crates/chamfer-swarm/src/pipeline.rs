@@ -15,9 +15,7 @@ use chamfer_patch::{
 };
 use chamfer_sandbox::TestTamperGuard;
 use chamfer_vcs::{WorktreeHandle, WorktreeManager};
-use chamfer_verify::{
-    build_green_coder_prompt, detect_verify_command, run_sandboxed_verification,
-};
+use chamfer_verify::{build_green_coder_prompt, detect_verify_command, run_sandboxed_verification};
 use chrono::Utc;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -111,9 +109,9 @@ pub async fn run_single_agent_pipeline(
     llm: Arc<dyn LlmProvider>,
     req: AgentRunRequest,
 ) -> Result<AgentPipelineResult> {
-    let wt = deps
-        .worktrees
-        .create_worktree(&req.session_id, &req.agent_id, req.base_ref.as_deref())?;
+    let wt =
+        deps.worktrees
+            .create_worktree(&req.session_id, &req.agent_id, req.base_ref.as_deref())?;
 
     deps.bus.publish(SessionEvent::AgentSpawned {
         agent_id: req.agent_id.clone(),
@@ -723,8 +721,7 @@ pub async fn run_single_agent_pipeline(
             );
             cumulative_usage.accumulate(&turn_usage);
             // Keep worktree untouched on AST syntax or signature rejection so disk never holds broken code!
-            let mut lines: Vec<String> =
-                syntax_diags.iter().map(|d| d.to_compact_line()).collect();
+            let mut lines: Vec<String> = syntax_diags.iter().map(|d| d.to_compact_line()).collect();
             lines.extend(sig_violations);
             let msg = lines.join("\n");
             repair_diagnostic = Some(msg.clone());
@@ -859,7 +856,11 @@ pub async fn run_single_agent_pipeline(
 
             if ver.tests_failed > 0 || ver.distilled_failure.is_some() {
                 let is_compile_err = is_compile_or_import_failure(&ver);
-                let score = (!is_compile_err, ver.tests_passed, -(ver.tests_failed as i64));
+                let score = (
+                    !is_compile_err,
+                    ver.tests_passed,
+                    -(ver.tests_failed as i64),
+                );
                 let mut diag_msg = ver.distilled_failure.clone().unwrap_or_default();
 
                 // Early Compiler-Stall Stop: if two consecutive verified turns fail to compile with 0 tests passing
@@ -1105,8 +1106,12 @@ fn parse_and_stage_with_editable_inference(
                     if matches.len() == 1 {
                         let resolved = matches[0].clone();
                         match op {
-                            chamfer_patch::FileEditOperation::SearchReplace { file_path, .. }
-                            | chamfer_patch::FileEditOperation::UnifiedDiffHunk { file_path, .. }
+                            chamfer_patch::FileEditOperation::SearchReplace {
+                                file_path, ..
+                            }
+                            | chamfer_patch::FileEditOperation::UnifiedDiffHunk {
+                                file_path, ..
+                            }
                             | chamfer_patch::FileEditOperation::WholeFile { file_path, .. } => {
                                 *file_path = resolved;
                             }
@@ -1217,9 +1222,7 @@ fn restore_worktree_snapshot(
     best_files: Option<&BTreeMap<String, Option<String>>>,
 ) {
     for (rel, init_opt) in tracked_initial_files {
-        let target_opt = best_files
-            .and_then(|b| b.get(rel))
-            .unwrap_or(init_opt);
+        let target_opt = best_files.and_then(|b| b.get(rel)).unwrap_or(init_opt);
         let full = worktree_root.join(rel);
         match target_opt {
             Some(contents) => {
@@ -1318,11 +1321,11 @@ pub fn extract_locked_test_contract_summary(
                 || trimmed.starts_with("from ");
             if is_import {
                 import_lines.push((*line).to_string());
-                let opens_rust_use = (trimmed.starts_with("use ") || trimmed.starts_with("pub use "))
+                let opens_rust_use = (trimmed.starts_with("use ")
+                    || trimmed.starts_with("pub use "))
                     && !trimmed.contains(';');
-                let opens_py_from = trimmed.starts_with("from ")
-                    && trimmed.contains('(')
-                    && !trimmed.contains(')');
+                let opens_py_from =
+                    trimmed.starts_with("from ") && trimmed.contains('(') && !trimmed.contains(')');
                 if opens_rust_use || opens_py_from {
                     in_multiline_use = true;
                 }

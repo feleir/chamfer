@@ -151,7 +151,12 @@ impl LedgerStore {
     }
 
     pub fn open_in_repo(repo_root: &Path) -> Result<Self> {
-        Self::open(repo_root.join(".chamfer").join("ledger").join("chamfer.sqlite"))
+        Self::open(
+            repo_root
+                .join(".chamfer")
+                .join("ledger")
+                .join("chamfer.sqlite"),
+        )
     }
 
     pub fn db_path(&self) -> &Path {
@@ -819,8 +824,7 @@ impl LedgerStore {
                 ))
             },
         )?;
-        let episodes: i64 =
-            conn.query_row("SELECT COUNT(*) FROM episodes", [], |r| r.get(0))?;
+        let episodes: i64 = conn.query_row("SELECT COUNT(*) FROM episodes", [], |r| r.get(0))?;
         let active_rules: i64 = conn.query_row(
             "SELECT COUNT(*) FROM dream_rules WHERE active = 1",
             [],

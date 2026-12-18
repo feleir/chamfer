@@ -3,6 +3,12 @@ name = "chamfer-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
 description = "Command-line interface and lm-evaluation-harness OpenAI-compatible eval proxy for Chamfer."
 
 [lints]

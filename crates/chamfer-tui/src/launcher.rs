@@ -18,7 +18,9 @@ pub enum DetectedTerminal {
 /// Auto-detects the user's native OS terminal emulator so Chamfer can pop out separate
 /// multi-monitor OS windows attached to live IPC agent streams—zero `tmux` required!
 pub fn detect_host_terminal() -> DetectedTerminal {
-    let term_prog = std::env::var("TERM_PROGRAM").unwrap_or_default().to_ascii_lowercase();
+    let term_prog = std::env::var("TERM_PROGRAM")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     if term_prog.contains("ghostty") || std::env::var("GHOSTTY_RESOURCES_DIR").is_ok() {
         return DetectedTerminal::Ghostty;
     }

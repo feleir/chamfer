@@ -3,6 +3,12 @@ name = "chamfer-patch"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
 description = "Plain-text Search/Replace, Anchored UDiff, WholeFile patch engines and 0-ms Tree-sitter syntax gate."
 
 [lints]

@@ -19,7 +19,9 @@ use chamfer_swarm::{
     run_single_agent_pipeline, run_spec_tdd_pipeline,
 };
 use chamfer_tui::{MultiWindowApp, run_interactive_tui, spawn_popout_os_window};
-use chamfer_vcs::{WorktreeHandle, WorktreeManager, detect_remote_forge, format_token_receipt_markdown};
+use chamfer_vcs::{
+    WorktreeHandle, WorktreeManager, detect_remote_forge, format_token_receipt_markdown,
+};
 use clap::{Parser, Subcommand, ValueEnum};
 use eval_proxy::{EvalProxyState, run_eval_proxy_server};
 use std::io::Read;
@@ -297,7 +299,11 @@ enum SwarmAction {
     },
     /// Run a Multi-Model Tournament Race across isolated sandboxed worktrees
     Race {
-        #[arg(long, value_delimiter = ',', default_value = "ollama/qwen3.5:4b,ollama/qwen3.5:9b")]
+        #[arg(
+            long,
+            value_delimiter = ',',
+            default_value = "ollama/qwen3.5:4b,ollama/qwen3.5:9b"
+        )]
         models: Vec<String>,
         #[arg(short, long)]
         prompt: String,
@@ -497,8 +503,7 @@ enum BenchAction {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "warn".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
         )
         .with_writer(std::io::stderr)
         .init();
@@ -617,8 +622,7 @@ async fn main() -> Result<()> {
                 markdown_out,
                 json_out,
             } => {
-                let ds =
-                    dataset_dir.unwrap_or_else(|| cli.repo.join("eval/datasets/CRUST-bench"));
+                let ds = dataset_dir.unwrap_or_else(|| cli.repo.join("eval/datasets/CRUST-bench"));
                 let scorecard = run_crust_benchmark(&CrustBenchConfig {
                     chamfer_repo_root: cli.repo.clone(),
                     dataset_dir: ds,
@@ -768,7 +772,9 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
                 let (rx, tx) = connect_ipc_client(&sock).await?;
                 let deps_bg = deps.clone();
                 let handle =
-                    tokio::spawn(async move { run_single_agent_pipeline(&deps_bg, llm, req).await });
+                    tokio::spawn(
+                        async move { run_single_agent_pipeline(&deps_bg, llm, req).await },
+                    );
                 run_interactive_tui(MultiWindowApp::new(None, Some(sock)), rx, tx).await?;
                 let res = handle.await??;
                 print_human_receipt(&res.receipt);
@@ -853,11 +859,7 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
                     max_retries,
                     max_input_token_budget: budget,
                     edit_format_override: fmt_override,
-                    thinking_override: if think {
-                        Some(ThinkingMode::On)
-                    } else {
-                        None
-                    },
+                    thinking_override: if think { Some(ThinkingMode::On) } else { None },
                     auto_apply_to_main: apply,
                     ..Default::default()
                 },
@@ -1201,7 +1203,12 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
                 for r in rules {
                     println!(
                         "[{}] scope={} ({} tok, matches={}, util={:.2}): {}",
-                        r.id, r.scope_glob, r.token_count, r.match_count, r.utility_score, r.rule_text
+                        r.id,
+                        r.scope_glob,
+                        r.token_count,
+                        r.match_count,
+                        r.utility_score,
+                        r.rule_text
                     );
                 }
             }
@@ -1235,7 +1242,10 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
                 };
                 if let Some(diff) = worktrees.compute_human_correction_diff(&handle, &files)? {
                     ledger.record_user_correction(&episode_id, &diff)?;
-                    println!("Recorded human correction diff ({} bytes) for Dream NREM consolidation.", diff.len());
+                    println!(
+                        "Recorded human correction diff ({} bytes) for Dream NREM consolidation.",
+                        diff.len()
+                    );
                 } else {
                     println!("No divergence between agent worktree and user working files.");
                 }
@@ -1277,14 +1287,21 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
                 let resp_wire = ledger
                     .get_wire_blob(&turn.response_sha256)?
                     .unwrap_or_default();
-                println!("=== VERBATIM HTTP REQUEST PAYLOAD (sha256: {}) ===\n{}\n", turn.request_sha256, req_wire);
-                println!("=== VERBATIM STREAMED RESPONSE WIRE (sha256: {}) ===\n{}", turn.response_sha256, resp_wire);
+                println!(
+                    "=== VERBATIM HTTP REQUEST PAYLOAD (sha256: {}) ===\n{}\n",
+                    turn.request_sha256, req_wire
+                );
+                println!(
+                    "=== VERBATIM STREAMED RESPONSE WIRE (sha256: {}) ===\n{}",
+                    turn.response_sha256, resp_wire
+                );
             }
         },
 
         Commands::Forge { action } => {
-            let forge = detect_remote_forge(worktrees.repo_root())
-                .context("no GitHub/GitLab remote `origin` detected (or configure .chamfer/forges/)")?;
+            let forge = detect_remote_forge(worktrees.repo_root()).context(
+                "no GitHub/GitLab remote `origin` detected (or configure .chamfer/forges/)",
+            )?;
             match action {
                 ForgeAction::SolveIssue { id, model, output } => {
                     let issue = forge.fetch_issue_spec(&id).await?;
@@ -1305,7 +1322,10 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
                             agent_id: format!("issue-{id}"),
                             role: "Forge Issue Solver".into(),
                             model_spec: model,
-                            task_prompt: format!("ISSUE #{}: {}\n{}", issue.id, issue.title, issue.body),
+                            task_prompt: format!(
+                                "ISSUE #{}: {}\n{}",
+                                issue.id, issue.title, issue.body
+                            ),
                             ..Default::default()
                         },
                     )
@@ -1473,7 +1493,10 @@ fn print_human_receipt(r: &chamfer_core::ExecutionReceipt) {
         r.provider,
         r.model
     );
-    println!("│ Pre-Flight : {}", r.preflight_breakdown.format_compact_bar());
+    println!(
+        "│ Pre-Flight : {}",
+        r.preflight_breakdown.format_compact_bar()
+    );
     println!(
         "│ Actual Tok : {} in ({} cached) | {} code out | {} reasoning | {:.1} tok/s | Yield: {:.1}%",
         r.tokens.input_tokens,

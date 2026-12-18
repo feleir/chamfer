@@ -89,7 +89,10 @@ impl PolyglotBenchmarkScorecard {
             self.model
         ));
         md.push_str("| Metric | Value |\n| :--- | :--- |\n");
-        md.push_str(&format!("| **Tasks Evaluated** | `{}` |\n", self.total_tasks));
+        md.push_str(&format!(
+            "| **Tasks Evaluated** | `{}` |\n",
+            self.total_tasks
+        ));
         md.push_str(&format!(
             "| **Pass@1 (First-Shot, 0 Retries)** | **`{:.1}%`** (`{}/{}`) |\n",
             self.pass_at_1_pct, self.pass_at_1_count, self.total_tasks
@@ -146,7 +149,9 @@ impl PolyglotBenchmarkScorecard {
 
 /// Runs tasks from `Aider-AI/polyglot-benchmark` inside isolated OS-sandboxed Git worktrees
 /// (strictly stripping `.meta` reference solutions and enforcing Read-Only kernel test locks!).
-pub async fn run_polyglot_benchmark(cfg: &PolyglotBenchConfig) -> Result<PolyglotBenchmarkScorecard> {
+pub async fn run_polyglot_benchmark(
+    cfg: &PolyglotBenchConfig,
+) -> Result<PolyglotBenchmarkScorecard> {
     if !cfg.dataset_dir.exists() {
         bail!(
             "Polyglot dataset not found at {}. Clone https://github.com/Aider-AI/polyglot-benchmark.git into eval/datasets/polyglot-benchmark.",
@@ -154,8 +159,8 @@ pub async fn run_polyglot_benchmark(cfg: &PolyglotBenchConfig) -> Result<Polyglo
         );
     }
 
-    let repo_canon =
-        std::fs::canonicalize(&cfg.chamfer_repo_root).unwrap_or_else(|_| cfg.chamfer_repo_root.clone());
+    let repo_canon = std::fs::canonicalize(&cfg.chamfer_repo_root)
+        .unwrap_or_else(|_| cfg.chamfer_repo_root.clone());
     let pricing = PricingRegistry::load_with_repo_overrides(Some(&repo_canon))?;
     let router = ProviderRouter::new(pricing.clone(), None);
     let specs: Vec<String> = cfg
@@ -197,7 +202,10 @@ pub async fn run_polyglot_benchmark(cfg: &PolyglotBenchConfig) -> Result<Polyglo
             .join("exercises")
             .join("practice");
         if !practice_dir.is_dir() {
-            bail!("unsupported or missing polyglot track: {}", practice_dir.display());
+            bail!(
+                "unsupported or missing polyglot track: {}",
+                practice_dir.display()
+            );
         }
 
         let mut exercise_dirs: Vec<PathBuf> = std::fs::read_dir(&practice_dir)?
@@ -315,7 +323,10 @@ pub async fn run_polyglot_benchmark(cfg: &PolyglotBenchConfig) -> Result<Polyglo
         .iter()
         .map(|t| t.cached_input_tokens as u64)
         .sum();
-    let tot_code: u64 = task_scores.iter().map(|t| t.code_output_tokens as u64).sum();
+    let tot_code: u64 = task_scores
+        .iter()
+        .map(|t| t.code_output_tokens as u64)
+        .sum();
     let tot_reason: u64 = task_scores.iter().map(|t| t.reasoning_tokens as u64).sum();
     let tot_tok: u64 = task_scores.iter().map(|t| t.total_tokens as u64).sum();
 

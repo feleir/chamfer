@@ -338,8 +338,7 @@ impl LlmProvider for OllamaProvider {
         }
 
         // Also split inline `<think>...</think>` blocks if a custom model emitted inline tags
-        let (final_thinking, final_content) =
-            split_inline_think_tags(thinking_acc, content_acc);
+        let (final_thinking, final_content) = split_inline_think_tags(thinking_acc, content_acc);
 
         let (reasoning_tokens, code_output_tokens) =
             partition_output_tokens(eval_count, &final_thinking, &final_content);

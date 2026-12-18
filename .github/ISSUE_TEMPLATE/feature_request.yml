@@ -1,0 +1,26 @@
+name: Feature / Extension Proposal
+description: Propose a new LLM provider, VCS Forge, Tree-sitter language grammar, or harness improvement
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: Target Subsystem Crate
+      options:
+        - chamfer-context (RepoMap / Tree-sitter AST Slicing)
+        - chamfer-patch (Edit Formats / Syntax Gate)
+        - chamfer-sandbox (Seatbelt / Landlock / Container)
+        - chamfer-llm (Provider Adapter / Pricing)
+        - chamfer-vcs (Worktrees / 3-Way AST Merge / Forges)
+        - chamfer-swarm (Pipeline / Cascade / DAG / Race / Migrate)
+        - chamfer-dream (Offline NREM / Context Diet / REM Replay)
+        - chamfer-tui (Ratatui BSP Tiling / OS Pop-Out Windows)
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Design & Token-Budget Impact
+      description: Explain how this fits Chamfer's zero-tool-schema, bounded-token design.
+    validations:
+      required: true

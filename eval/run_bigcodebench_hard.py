@@ -218,6 +218,101 @@ def call_raw_ollama(ollama_url: str, model_tag: str, instruct_prompt: str, code_
     }
 
 
+def run_chamfer_exec_bcb(
+    chamfer_bin: str,
+    py_bin: str,
+    model_tag: str,
+    instruct_prompt: str,
+    code_prompt: str,
+    test_code: str,
+    max_retries: int = 1,
+) -> tuple[str, bool, bool, dict]:
+    with tempfile.TemporaryDirectory() as td:
+        canon_td = os.path.realpath(td)
+        sol_path = os.path.join(canon_td, "solution.py")
+        tst_path = os.path.join(canon_td, "test_solution.py")
+        Path(sol_path).write_text(code_prompt.rstrip() + "\n    pass\n", encoding="utf-8")
+        Path(tst_path).write_text(
+            "from solution import *\n\n"
+            + test_code
+            + "\n\nif __name__ == '__main__':\n    unittest.main(verbosity=1)\n",
+            encoding="utf-8",
+        )
+        for gcmd in [
+            ["git", "init", "--quiet", "-b", "main"],
+            ["git", "config", "user.name", "BCB"],
+            ["git", "config", "user.email", "bcb@chamfer.local"],
+            ["git", "add", "-A"],
+            ["git", "commit", "--quiet", "-m", "init"],
+        ]:
+            subprocess.run(gcmd, cwd=canon_td, check=True)
+
+        verify_cmd = f"MPLBACKEND=Agg '{py_bin}' test_solution.py"
+        task_prompt = (
+            "Implement `solution.py` satisfying every library, return-type, and edge-case requirement below. "
+            "Keep all required imports in `solution.py` and do NOT modify `test_solution.py`.\n\n"
+            f"{instruct_prompt}"
+        )
+        t0 = time.time()
+        receipt = {}
+        try:
+            proc = subprocess.run(
+                [
+                    chamfer_bin,
+                    "--repo",
+                    canon_td,
+                    "exec",
+                    "--stdin",
+                    "--files",
+                    "solution.py",
+                    "--model",
+                    f"ollama/{model_tag}",
+                    "--verify-cmd",
+                    verify_cmd,
+                    "--max-retries",
+                    str(max_retries),
+                    "--apply",
+                    "--output",
+                    "json",
+                ],
+                input=task_prompt,
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            try:
+                receipt = json.loads(proc.stdout)
+            except Exception:
+                pass
+        except subprocess.TimeoutExpired:
+            pass
+        elapsed_ms = int((time.time() - t0) * 1000)
+
+        final_code = Path(sol_path).read_text(encoding="utf-8", errors="ignore")
+        # Double-verify against pristine test harness outside agent worktree
+        verified_ok, _ = run_bcb_unittest_sandboxed(final_code, test_code)
+        retries_used = int(receipt.get("retries_used", 0))
+        p1 = verified_ok and retries_used == 0
+        p2 = verified_ok
+        tok = receipt.get("tokens", {})
+        in_tok = int(tok.get("input_tokens", 0))
+        reason_tok = int(tok.get("reasoning_tokens", 0))
+        code_tok = int(tok.get("code_output_tokens", 0))
+        return (
+            final_code,
+            p1,
+            p2,
+            {
+                "input_tokens": in_tok,
+                "reasoning_tokens": reason_tok,
+                "code_output_tokens": code_tok,
+                "total_tokens": in_tok + reason_tok + code_tok,
+                "retries_used": retries_used,
+                "elapsed_ms": elapsed_ms,
+            },
+        )
+
+
 def call_chamfer_proxy(proxy_url: str, model_spec: str, user_msg: str) -> dict:
     t0 = time.time()
     payload = {
@@ -307,16 +402,18 @@ def main() -> None:
     parser.add_argument("--ollama-url", default="http://127.0.0.1:11434")
     parser.add_argument("--proxy-bind", default="127.0.0.1:18791")
     parser.add_argument("--auto-serve", action="store_true")
+    parser.add_argument("--use-exec", action="store_true", help="Use full `chamfer exec` v0.2 worktree & sandboxed UT pipeline")
     parser.add_argument("--out-json", default="eval/results/bigcodebench_hard_qwen35_9b.json")
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parents[1]
+    chamfer_bin = str(repo_root / "target" / "release" / "chamfer")
+    py_bin = str(repo_root / "eval" / ".venv" / "bin" / "python")
     ruff_bin = str(repo_root / "eval" / ".venv" / "bin" / "ruff")
     proxy_url = f"http://{args.proxy_bind}/v1"
 
     serve_proc = None
-    if args.auto_serve:
-        chamfer_bin = str(repo_root / "target" / "release" / "chamfer")
+    if args.auto_serve and not args.use_exec:
         serve_proc = subprocess.Popen(
             [chamfer_bin, "serve", "--bind", args.proxy_bind, "--model", f"ollama/{args.model_tag}"],
             cwd=str(repo_root),
@@ -367,48 +464,59 @@ def main() -> None:
                 )
                 raw_str = f"P@1={raw_ok}, tok={raw_res['total_tokens']}, ms={raw_res['elapsed_ms']}"
 
-            # Chamfer Attempt 1 (Pass@1)
-            base_prompt = (
-                "Implement the complete Python solution satisfying all library, return-type, and edge-case requirements. "
-                "Return ONLY valid Python code including all imports:\n\n"
-                f"{instruct}\n\n```python\n{cprompt}\n```"
-            )
-            ch1 = call_chamfer_proxy(proxy_url, f"ollama/{args.model_tag}", base_prompt)
-            code1 = extract_python_code(ch1["content"], entry, cprompt)
-            q1 = score_python_quality(code1, ruff_bin)
-            p1_ok, fail_diag = (
-                run_bcb_unittest_sandboxed(code1, test_src)
-                if q1["syntax_valid"]
-                else (False, "SyntaxError in generated Python code")
-            )
-
-            p2_ok = p1_ok
-            final_q = q1
-            in_tok = ch1["input_tokens"]
-            out_tok = ch1["code_output_tokens"]
-            elapsed_ms = ch1["elapsed_ms"]
-
-            # Chamfer Attempt 2 (Stateless bounded unittest-distilled repair -> Pass@2)
-            if not p1_ok:
-                repair_prompt = (
-                    f"{base_prompt}\n\nPREVIOUS_IMPLEMENTATION:\n```python\n{code1}\n```\n\n"
-                    f"FAILING_UNITTEST_DIAGNOSTIC:\n{fail_diag}\n\n"
-                    "Return ONLY the corrected complete Python implementation."
+            if args.use_exec:
+                final_code, p1_ok, p2_ok, stats = run_chamfer_exec_bcb(
+                    chamfer_bin, py_bin, args.model_tag, instruct, cprompt, test_src, max_retries=1
                 )
-                ch2 = call_chamfer_proxy(proxy_url, f"ollama/{args.model_tag}", repair_prompt)
-                code2 = extract_python_code(ch2["content"], entry, cprompt)
-                q2 = score_python_quality(code2, ruff_bin)
-                ok2, _ = (
-                    run_bcb_unittest_sandboxed(code2, test_src)
-                    if q2["syntax_valid"]
-                    else (False, "SyntaxError")
+                final_q = score_python_quality(final_code, ruff_bin)
+                in_tok = stats["input_tokens"]
+                reason_tok = stats["reasoning_tokens"]
+                out_tok = stats["code_output_tokens"]
+                elapsed_ms = stats["elapsed_ms"]
+            else:
+                # Chamfer Attempt 1 (Pass@1)
+                base_prompt = (
+                    "Implement the complete Python solution satisfying all library, return-type, and edge-case requirements. "
+                    "Return ONLY valid Python code including all imports:\n\n"
+                    f"{instruct}\n\n```python\n{cprompt}\n```"
                 )
-                in_tok += ch2["input_tokens"]
-                out_tok += ch2["code_output_tokens"]
-                elapsed_ms += ch2["elapsed_ms"]
-                if ok2:
-                    p2_ok = True
-                    final_q = q2
+                ch1 = call_chamfer_proxy(proxy_url, f"ollama/{args.model_tag}", base_prompt)
+                code1 = extract_python_code(ch1["content"], entry, cprompt)
+                q1 = score_python_quality(code1, ruff_bin)
+                p1_ok, fail_diag = (
+                    run_bcb_unittest_sandboxed(code1, test_src)
+                    if q1["syntax_valid"]
+                    else (False, "SyntaxError in generated Python code")
+                )
+
+                p2_ok = p1_ok
+                final_q = q1
+                in_tok = ch1["input_tokens"]
+                reason_tok = 0
+                out_tok = ch1["code_output_tokens"]
+                elapsed_ms = ch1["elapsed_ms"]
+
+                # Chamfer Attempt 2 (Stateless bounded unittest-distilled repair -> Pass@2)
+                if not p1_ok:
+                    repair_prompt = (
+                        f"{base_prompt}\n\nPREVIOUS_IMPLEMENTATION:\n```python\n{code1}\n```\n\n"
+                        f"FAILING_UNITTEST_DIAGNOSTIC:\n{fail_diag}\n\n"
+                        "Return ONLY the corrected complete Python implementation."
+                    )
+                    ch2 = call_chamfer_proxy(proxy_url, f"ollama/{args.model_tag}", repair_prompt)
+                    code2 = extract_python_code(ch2["content"], entry, cprompt)
+                    q2 = score_python_quality(code2, ruff_bin)
+                    ok2, _ = (
+                        run_bcb_unittest_sandboxed(code2, test_src)
+                        if q2["syntax_valid"]
+                        else (False, "SyntaxError")
+                    )
+                    in_tok += ch2["input_tokens"]
+                    out_tok += ch2["code_output_tokens"]
+                    elapsed_ms += ch2["elapsed_ms"]
+                    if ok2:
+                        p2_ok = True
+                        final_q = q2
 
             chamfer_rows.append(
                 {
@@ -417,9 +525,9 @@ def main() -> None:
                     "pass_at_2": p2_ok,
                     "quality": final_q,
                     "input_tokens": in_tok,
-                    "reasoning_tokens": 0,
+                    "reasoning_tokens": reason_tok,
                     "code_output_tokens": out_tok,
-                    "total_tokens": in_tok + out_tok,
+                    "total_tokens": in_tok + reason_tok + out_tok,
                     "elapsed_ms": elapsed_ms,
                 }
             )

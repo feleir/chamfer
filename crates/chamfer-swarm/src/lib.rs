@@ -313,4 +313,75 @@ mod tests {
             "worktree should hold rolled-back best snapshot, got:\n{wt_file}"
         );
     }
+
+    #[tokio::test]
+    async fn early_compiler_stall_stop_aborts_repeated_zero_pass_borrow_checker_error() {
+        let dir = tempdir().unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.name", "Test"],
+            vec!["config", "user.email", "test@local"],
+        ] {
+            Command::new("git")
+                .args(&args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+        }
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/node.rs"), "pub fn run() {}\n").unwrap();
+        Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+
+        let deps = RuntimeDeps {
+            worktrees: WorktreeManager::discover(dir.path(), None).unwrap(),
+            ledger: Arc::new(LedgerStore::open_in_repo(dir.path()).unwrap()),
+            sandbox: Arc::new(NativeOsSandbox::new()),
+            pricing: PricingRegistry::default(),
+            bus: CoordinatorBus::new("sess-stall", None),
+        };
+
+        // Even with `max_retries: 3` (which would otherwise run 5 turns), repeating the exact same 0-pass
+        // `error[E0382]` compiler failure twice in a row must stop after Turn 1 (`retries_used == 1`)!
+        let mock = Arc::new(MockLlmProvider::with_outputs(vec![
+            "FILE: src/node.rs\n```\npub fn run() { let _x = 1; }\n```\n".into(),
+            "FILE: src/node.rs\n```\npub fn run() { let _x = 2; }\n```\n".into(),
+            "FILE: src/node.rs\n```\npub fn run() { let _x = 3; }\n```\n".into(),
+            "FILE: src/node.rs\n```\npub fn run() { let _x = 4; }\n```\n".into(),
+        ]));
+
+        let verify_err = "python3 -c 'print(\"error[E0382]: borrow of moved value: `edge`\"); raise SystemExit(1)'";
+        let res = run_single_agent_pipeline(
+            &deps,
+            mock,
+            AgentRunRequest {
+                session_id: "sess-stall".into(),
+                agent_id: "coder-stall".into(),
+                model_spec: "mock/coder".into(),
+                task_prompt: "Implement node".into(),
+                explicit_files: vec!["src/node.rs".into()],
+                verify_enabled: true,
+                verify_command_override: Some(verify_err.into()),
+                lock_tests: false,
+                max_retries: 3,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.receipt.status, "failed");
+        assert_eq!(
+            res.receipt.retries_used, 1,
+            "must early-stop after 1st repeated compiler stall instead of burning 4 turns"
+        );
+    }
 }

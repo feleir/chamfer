@@ -11,9 +11,9 @@ use reqwest::Client;
 use serde::Deserialize;
 use std::time::Instant;
 
-/// Hard ceiling on streamed `<think>` characters (~512 tokens) before auto-transitioning a local model
-/// to direct `think: false` code emission, preventing 9B models from burning 100% of `num_predict` in `<think>`.
-const MAX_STREAMED_THINKING_CHARS: usize = 2048;
+/// Hard ceiling on `<think>` scratchpad tokens enforced natively via Ollama's `num_predict` sampler
+/// (avoiding mid-stream TCP aborts that leave Ollama's single-slot MLX runner busy in the background).
+const MAX_THINKING_STAGE_TOKENS: u32 = 448;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct OllamaRunningModel {
@@ -146,13 +146,18 @@ impl LlmProvider for OllamaProvider {
             })
             .collect();
 
-        let mut options = serde_json::json!({
+        let requested_max_out = req.max_output_tokens.unwrap_or(2048).min(2304);
+        let stage1_max_out = if req.thinking == ThinkingMode::On {
+            requested_max_out.min(MAX_THINKING_STAGE_TOKENS)
+        } else {
+            requested_max_out
+        };
+
+        let options = serde_json::json!({
             "temperature": req.temperature,
             "num_ctx": req.num_ctx,
+            "num_predict": stage1_max_out,
         });
-        if let Some(max_tok) = req.max_output_tokens {
-            options["num_predict"] = serde_json::json!(max_tok);
-        }
 
         let mut body = serde_json::json!({
             "model": model_tag,
@@ -200,7 +205,7 @@ impl LlmProvider for OllamaProvider {
         let mut eval_count = 0u32;
         let mut prefill_duration_ms = 0u64;
         let mut eval_duration_ms = 0u64;
-        let mut thinking_cap_triggered = false;
+        let mut done_reason = String::new();
 
         while let Some(chunk_res) = byte_stream.next().await {
             let bytes = match chunk_res {
@@ -255,6 +260,7 @@ impl LlmProvider for OllamaProvider {
                 }
 
                 if frame["done"].as_bool().unwrap_or(false) {
+                    done_reason = frame["done_reason"].as_str().unwrap_or("").to_string();
                     prompt_eval_count = frame["prompt_eval_count"].as_u64().unwrap_or(0) as u32;
                     prompt_eval_cached_count =
                         frame["prompt_eval_cached_count"].as_u64().unwrap_or(0) as u32;
@@ -264,32 +270,30 @@ impl LlmProvider for OllamaProvider {
                     eval_duration_ms = frame["eval_duration"].as_u64().unwrap_or(0) / 1_000_000;
                 }
             }
-
-            // Enforce hard <= 512-token thinking budget: if the model is stuck inside `<think>` with 0 code emitted,
-            // drop the runaway stream and transition immediately to `think: false` code emission seeded with the notes!
-            if req.thinking == ThinkingMode::On
-                && content_acc.is_empty()
-                && thinking_acc.len() >= MAX_STREAMED_THINKING_CHARS
-            {
-                thinking_cap_triggered = true;
-                break;
-            }
         }
         drop(byte_stream);
 
-        if thinking_cap_triggered || (req.thinking == ThinkingMode::On && content_acc.trim().is_empty() && !thinking_acc.is_empty()) {
-            let capped_notes: String = thinking_acc.chars().take(MAX_STREAMED_THINKING_CHARS).collect();
-            let capped_think_tok = (capped_notes.len() / 4) as u32;
+        let needs_code_continuation = req.thinking == ThinkingMode::On
+            && (content_acc.trim().is_empty() || done_reason == "length")
+            && !thinking_acc.is_empty();
+
+        if needs_code_continuation {
+            // Stage 1 finished cleanly at `"done": true` (`<= 448` tokens), so Ollama's MLX runner is immediately
+            // idle with the full prompt prefix warm in KV cache! Clear any truncated code fragment and emit clean code with `think: false`.
+            content_acc.clear();
+            let stage1_think_tok = eval_count;
+            let capped_notes: String = thinking_acc.chars().take(2048).collect();
             let mut followup_msgs = messages.clone();
             followup_msgs.push(serde_json::json!({
                 "role": "user",
                 "content": format!(
-                    "REASONING_SCRATCHPAD (budget reached):\n{capped_notes}\n\nNow emit ONLY the final plain-text code edit immediately:"
+                    "REASONING_SCRATCHPAD:\n{capped_notes}\n\nNow emit ONLY the complete plain-text code edit immediately:"
                 )
             }));
             let mut followup_body = body.clone();
             followup_body["messages"] = serde_json::json!(followup_msgs);
             followup_body["think"] = serde_json::json!(false);
+            followup_body["options"]["num_predict"] = serde_json::json!(requested_max_out);
 
             let resp2 = self
                 .client
@@ -324,7 +328,7 @@ impl LlmProvider for OllamaProvider {
                                     fr["prompt_eval_count"].as_u64().unwrap_or(0) as u32;
                                 prompt_eval_cached_count +=
                                     fr["prompt_eval_cached_count"].as_u64().unwrap_or(0) as u32;
-                                eval_count = capped_think_tok
+                                eval_count = stage1_think_tok
                                     + (fr["eval_count"].as_u64().unwrap_or(0) as u32);
                             }
                         }

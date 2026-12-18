@@ -262,12 +262,13 @@ pub async fn run_single_agent_pipeline(
     // while tracking the highest-scoring worktree snapshot `(compiled_ok, tests_passed, -tests_failed)`!
     let mut func_attempt = 0u32;
     let mut compile_repairs_used = 0u32;
-    let max_compile_repairs = if req.max_retries > 0 { 2u32 } else { 0u32 };
+    let max_compile_repairs = if req.max_retries > 0 { 1u32 } else { 0u32 };
     let max_total_turns = req.max_retries + max_compile_repairs + 1;
     let mut turn_idx = 0u32;
     let mut initial_file_states: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut best_snapshot: Option<BestWorktreeSnapshot> = None;
     let mut restored_to_best_on_exit = false;
+    let mut prev_zero_pass_compile_fp: Option<String> = None;
 
     while func_attempt <= req.max_retries && turn_idx < max_total_turns {
         deps.bus.wait_if_paused(&req.agent_id).await;
@@ -300,7 +301,8 @@ pub async fn run_single_agent_pipeline(
             prompt_files_used.extend(bundle.dependency_files.clone());
         }
 
-        // Auto-select WholeFile format when creating a new file or rewriting a single small stub (<75 lines)
+        // Auto-select WholeFile format ONLY on Turn 0 stubs (<=75 lines) or tiny empty stubs (<=22 lines);
+        // on repair turns (`turn_idx >= 1`) with >22 lines on disk, force surgical `SearchReplace` (~10x fewer output tokens!)
         let active_edit_format = if let Some(explicit_fmt) = req.edit_format_override {
             explicit_fmt
         } else if bundle.editable_files.len() == 1 {
@@ -308,7 +310,8 @@ pub async fn run_single_agent_pipeline(
             let line_cnt = std::fs::read_to_string(&single_p)
                 .map(|s| s.lines().count())
                 .unwrap_or(0);
-            if line_cnt <= 75 {
+            let whole_file_ceiling = if turn_idx == 0 { 75 } else { 22 };
+            if line_cnt <= whole_file_ceiling {
                 EditFormatKind::WholeFile
             } else {
                 edit_format
@@ -462,18 +465,32 @@ pub async fn run_single_agent_pipeline(
             },
         });
 
-        // Adaptive Stage-Gated Thinking (now protected by OllamaProvider's hard <= 512-token thinking cap!):
-        // Turn 0 runs fast with 0 thinking overhead; repair turns (`turn_idx >= 1`) get a <= 512-token reasoning scratchpad!
+        // Selective Functional-Only Thinking: Turn 0 and compiler/syntax/signature repairs run at 1-pass `think: false` speed;
+        // ONLY when code already compiled cleanly and failed a functional unit-test assertion do we enable the <=448-token scratchpad!
+        let is_functional_assertion_repair = turn_idx >= 1
+            && profile.supports_thinking
+            && last_verification.syntax_ok
+            && !is_compile_or_import_failure(&last_verification);
         let active_thinking = if let Some(explicit) = req.thinking_override {
             explicit
-        } else if turn_idx >= 1 && profile.supports_thinking {
+        } else if is_functional_assertion_repair {
             ThinkingMode::On
         } else {
             thinking_mode
         };
-        let max_out = match active_thinking {
-            ThinkingMode::On => 3584,
-            _ => 3072,
+        let max_out = if turn_idx >= 1 && active_edit_format == EditFormatKind::SearchReplace {
+            1280
+        } else {
+            2304
+        };
+        let needed_ctx = breakdown
+            .total_estimated_input()
+            .saturating_add(max_out)
+            .saturating_add(512);
+        let safe_num_ctx = if needed_ctx <= profile.default_num_ctx {
+            profile.default_num_ctx
+        } else {
+            needed_ctx.next_power_of_two().clamp(8192, 32768)
         };
         let gen_req = GenerateRequest {
             model: req.model_spec.clone(),
@@ -482,7 +499,7 @@ pub async fn run_single_agent_pipeline(
                 ChatMessage::user(user_content),
             ],
             temperature: profile.temperature,
-            num_ctx: profile.default_num_ctx,
+            num_ctx: safe_num_ctx,
             max_output_tokens: Some(max_out),
             thinking: active_thinking,
         };
@@ -759,6 +776,18 @@ pub async fn run_single_agent_pipeline(
                 let score = (!is_compile_err, ver.tests_passed, -(ver.tests_failed as i64));
                 let mut diag_msg = ver.distilled_failure.clone().unwrap_or_default();
 
+                // Early Compiler-Stall Stop: if two consecutive verified turns fail to compile with 0 tests passing
+                // and produce the exact same compiler error fingerprint, stop immediately instead of burning futile decode minutes!
+                let cur_compile_fp = if is_compile_err && ver.tests_passed == 0 {
+                    Some(compile_error_fingerprint(&diag_msg))
+                } else {
+                    None
+                };
+                let stalled_on_same_compile_err = cur_compile_fp.is_some()
+                    && cur_compile_fp.as_deref() != Some("")
+                    && cur_compile_fp == prev_zero_pass_compile_fp;
+                prev_zero_pass_compile_fp = cur_compile_fp;
+
                 match best_snapshot {
                     None => {
                         let snap = capture_worktree_snapshot(&wt.path, &initial_file_states);
@@ -795,6 +824,9 @@ pub async fn run_single_agent_pipeline(
                 }
 
                 repair_diagnostic = Some(diag_msg);
+                if stalled_on_same_compile_err {
+                    break;
+                }
                 advance_repair_counters(
                     is_compile_err,
                     &mut compile_repairs_used,
@@ -933,6 +965,25 @@ fn advance_repair_counters(
         *func_attempt += 1;
     }
     *turn_idx += 1;
+}
+
+fn compile_error_fingerprint(diag: &str) -> String {
+    let mut keys = Vec::new();
+    for line in diag.lines() {
+        let tr = line.trim();
+        if tr.starts_with("error[E")
+            || tr.starts_with("error:")
+            || tr.contains("SyntaxError")
+            || tr.contains("ImportError")
+            || tr.contains("ModuleNotFoundError")
+        {
+            keys.push(tr.chars().take(72).collect::<String>());
+            if keys.len() >= 2 {
+                break;
+            }
+        }
+    }
+    keys.join("|")
 }
 
 fn is_compile_or_import_failure(ver: &VerificationSummary) -> bool {

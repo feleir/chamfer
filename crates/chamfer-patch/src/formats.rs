@@ -202,7 +202,7 @@ pub fn parse_search_replace(
 
     while i < lines.len() {
         let line = lines[i];
-        if line.trim_start().starts_with("<<<<<<< SEARCH") {
+        if line.trim_start().starts_with("<<<<<<<") {
             let file = current_file
                 .clone()
                 .or_else(|| default_file.map(ToString::to_string))
@@ -210,7 +210,9 @@ pub fn parse_search_replace(
             i += 1;
             let mut search_lines = Vec::new();
             while i < lines.len() && !lines[i].trim_start().starts_with("=======") {
-                search_lines.push(lines[i]);
+                if !lines[i].trim_start().starts_with("```") {
+                    search_lines.push(lines[i]);
+                }
                 i += 1;
             }
             if i >= lines.len() {
@@ -218,8 +220,10 @@ pub fn parse_search_replace(
             }
             i += 1; // skip =======
             let mut replace_lines = Vec::new();
-            while i < lines.len() && !lines[i].trim_start().starts_with(">>>>>>> REPLACE") {
-                replace_lines.push(lines[i]);
+            while i < lines.len() && !lines[i].trim_start().starts_with(">>>>>>>") {
+                if !lines[i].trim_start().starts_with("```") {
+                    replace_lines.push(lines[i]);
+                }
                 i += 1;
             }
             if i >= lines.len() {
@@ -340,14 +344,20 @@ pub fn parse_whole_file(
                     body.push(lines[i]);
                     i += 1;
                 }
-                let mut content = body.join("\n");
-                if !content.is_empty() && !content.ends_with('\n') {
-                    content.push('\n');
-                }
-                ops.push(FileEditOperation::WholeFile {
-                    file_path: file,
-                    content,
+                let has_conflict_markers = body.iter().any(|l| {
+                    let t = l.trim_start();
+                    t.starts_with("<<<<<<<") || t == "=======" || t.starts_with(">>>>>>>")
                 });
+                if !has_conflict_markers {
+                    let mut content = body.join("\n");
+                    if !content.is_empty() && !content.ends_with('\n') {
+                        content.push('\n');
+                    }
+                    ops.push(FileEditOperation::WholeFile {
+                        file_path: file,
+                        content,
+                    });
+                }
             }
         }
         i += 1;
@@ -367,7 +377,10 @@ pub fn parse_whole_file(
             || trimmed_raw.starts_with("fn ")
             || trimmed_raw.starts_with("mod ")
             || trimmed_raw.starts_with("#![");
-        if looks_like_raw_code && !trimmed_raw.contains("<<<<<<<") {
+        let has_conflict_markers = trimmed_raw.contains("<<<<<<<")
+            || trimmed_raw.contains(">>>>>>>")
+            || trimmed_raw.lines().any(|l| l.trim() == "=======");
+        if looks_like_raw_code && !has_conflict_markers {
             let mut content = trimmed_raw.to_string();
             content.push('\n');
             ops.push(FileEditOperation::WholeFile {

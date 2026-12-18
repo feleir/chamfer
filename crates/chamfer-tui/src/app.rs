@@ -392,7 +392,10 @@ impl MultiWindowApp {
                             .add_modifier(Modifier::BOLD),
                     ),
                     Line::raw(
-                        "    <any task>                 Spawn a sandboxed Git-worktree agent window (launch several in parallel!)",
+                        "    <any coding task>          Spawn a sandboxed Git-worktree agent window (launch several in parallel!)",
+                    ),
+                    Line::raw(
+                        "    What does this repo do?    Ask questions about this folder (or /ask <question> — reads local files directly)",
                     ),
                     Line::raw(
                         "    Refactor @src/lib.rs ...   Pin specific target files inline with @path",

@@ -31,13 +31,18 @@ pub struct IndexedFile {
 pub struct RepoIndex {
     pub files: BTreeMap<String, IndexedFile>,
     pub symbol_to_files: HashMap<String, Vec<String>>,
+    pub workspace_files: Vec<(String, usize)>,
+    pub manifest_files: Vec<String>,
 }
 
 impl RepoIndex {
-    /// Scans a repository respecting `.gitignore` and builds a cross-file Tree-sitter AST symbol index.
+    /// Scans a repository/folder respecting `.gitignore` and builds a cross-file Tree-sitter AST
+    /// + polyglot lexical symbol index alongside a complete workspace file & manifest inventory.
     pub fn build(root: &Path) -> Result<Self> {
         let mut files = BTreeMap::new();
         let mut symbol_to_files: HashMap<String, Vec<String>> = HashMap::new();
+        let mut workspace_files = Vec::new();
+        let mut manifest_files = Vec::new();
 
         let walker = WalkBuilder::new(root)
             .hidden(true)
@@ -55,23 +60,10 @@ impl RepoIndex {
                 .unwrap_or(path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            if rel.starts_with(".chamfer") || rel.starts_with("target/") {
+            if is_ignored_build_or_lock_path(&rel) {
                 continue;
             }
 
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let lang = match ext.as_str() {
-                "rs" => Some(Language::from(tree_sitter_rust::LANGUAGE)),
-                "py" => Some(Language::from(tree_sitter_python::LANGUAGE)),
-                _ => None,
-            };
-            let Some(language) = lang else {
-                continue;
-            };
             let Ok(source) = std::fs::read_to_string(path) else {
                 continue;
             };
@@ -79,7 +71,31 @@ impl RepoIndex {
                 continue;
             }
 
-            if let Some(indexed) = index_single_file(&rel, &source, &language) {
+            let line_count = source.lines().count();
+            workspace_files.push((rel.clone(), line_count));
+            if is_project_manifest_or_readme(&rel) {
+                manifest_files.push(rel.clone());
+            }
+
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let indexed_opt = match ext.as_str() {
+                "rs" => {
+                    index_single_file(&rel, &source, &Language::from(tree_sitter_rust::LANGUAGE))
+                }
+                "py" => {
+                    index_single_file(&rel, &source, &Language::from(tree_sitter_python::LANGUAGE))
+                }
+                other if is_polyglot_source_extension(other) => {
+                    Some(index_lexical_source_file(&rel, &source))
+                }
+                _ => None,
+            };
+
+            if let Some(indexed) = indexed_opt {
                 for def in &indexed.definitions {
                     symbol_to_files
                         .entry(def.name.clone())
@@ -90,9 +106,28 @@ impl RepoIndex {
             }
         }
 
+        workspace_files.sort_by(|a, b| a.0.cmp(&b.0));
+        manifest_files.sort_by_key(|p| {
+            let lower = p.to_ascii_lowercase();
+            let depth = p.matches('/').count();
+            let prio = if lower.starts_with("readme") {
+                0usize
+            } else if matches!(
+                lower.as_str(),
+                "cargo.toml" | "package.json" | "pyproject.toml" | "go.mod" | "composer.json"
+            ) {
+                1
+            } else {
+                2
+            };
+            (depth, prio, p.clone())
+        });
+
         Ok(Self {
             files,
             symbol_to_files,
+            workspace_files,
+            manifest_files,
         })
     }
 
@@ -384,6 +419,291 @@ impl RepoIndex {
         }
         picked
     }
+
+    /// Builds a comprehensive, token-bounded local folder overview (`file_tree_and_manifests`, `top_code_excerpts`)
+    /// so repository-level inspection questions ("What does this repository do?", "How does auth work?")
+    /// always operate directly on the user's actual local folder files.
+    pub fn build_folder_overview_blocks(
+        &self,
+        root: &Path,
+        query: &str,
+        priors: &[RepoMapPrior],
+        max_total_tokens: u32,
+    ) -> (String, String) {
+        let folder_name = root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("workspace");
+        let mut overview = format!(
+            "LOCAL_WORKSPACE_ROOT: {} ({} files in folder)\nWORKSPACE_FILES:\n",
+            folder_name,
+            self.workspace_files.len()
+        );
+        for (rel, lines) in self.workspace_files.iter().take(120) {
+            overview.push_str(&format!("  {rel} ({lines} lines)\n"));
+        }
+        if self.workspace_files.len() > 120 {
+            overview.push_str(&format!(
+                "  ... ({} additional files omitted)\n",
+                self.workspace_files.len() - 120
+            ));
+        }
+
+        let mut used_tokens = count_tokens(&overview);
+        let manifest_budget = (max_total_tokens / 2).max(1200);
+
+        for m_rel in self.manifest_files.iter().take(5) {
+            if let Ok(raw) = std::fs::read_to_string(root.join(m_rel)) {
+                let excerpt: String = raw.lines().take(90).collect::<Vec<_>>().join("\n");
+                let block = format!("\nPROJECT_FILE: {m_rel}\n```\n{excerpt}\n```\n");
+                let b_tok = count_tokens(&block);
+                if used_tokens.saturating_add(b_tok) <= manifest_budget {
+                    used_tokens += b_tok;
+                    overview.push_str(&block);
+                }
+            }
+        }
+
+        let (ranked, repomap_outline) = self.rank_and_render_repomap(query, &[], priors, 700);
+        if !repomap_outline.is_empty() {
+            overview.push_str("\nREPO_MAP_SYMBOLS:\n");
+            overview.push_str(&repomap_outline);
+            used_tokens = count_tokens(&overview);
+        }
+
+        let mut excerpts = String::new();
+        let candidate_files: Vec<String> = if !ranked.is_empty() {
+            ranked.into_iter().take(5).collect()
+        } else {
+            self.workspace_files
+                .iter()
+                .map(|(p, _)| p.clone())
+                .filter(|p| !self.manifest_files.contains(p))
+                .take(4)
+                .collect()
+        };
+
+        for rel in candidate_files {
+            if let Ok(raw) = std::fs::read_to_string(root.join(&rel)) {
+                let snippet: String = raw.lines().take(110).collect::<Vec<_>>().join("\n");
+                let block = format!("FILE_EXCERPT: {rel}\n```\n{snippet}\n```\n");
+                let b_tok = count_tokens(&block);
+                if used_tokens.saturating_add(b_tok) <= max_total_tokens || excerpts.is_empty() {
+                    used_tokens += b_tok;
+                    excerpts.push_str(&block);
+                }
+            }
+        }
+
+        (overview, excerpts)
+    }
+}
+
+fn is_ignored_build_or_lock_path(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    if lower.starts_with(".chamfer")
+        || lower.starts_with(".git/")
+        || lower.starts_with("target/")
+        || lower.starts_with("node_modules/")
+        || lower.starts_with("dist/")
+        || lower.starts_with("build/")
+        || lower.starts_with(".next/")
+        || lower.starts_with("vendor/")
+        || lower.contains("/node_modules/")
+        || lower.contains("/__pycache__/")
+        || lower.ends_with(".min.js")
+        || lower.ends_with(".min.css")
+        || lower.ends_with(".map")
+    {
+        return true;
+    }
+    let fname = lower.rsplit('/').next().unwrap_or(&lower);
+    matches!(
+        fname,
+        "cargo.lock"
+            | "package-lock.json"
+            | "yarn.lock"
+            | "pnpm-lock.yaml"
+            | "poetry.lock"
+            | "uv.lock"
+            | "gemfile.lock"
+            | "composer.lock"
+    )
+}
+
+fn is_project_manifest_or_readme(rel: &str) -> bool {
+    let fname = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
+    fname.starts_with("readme")
+        || matches!(
+            fname.as_str(),
+            "cargo.toml"
+                | "package.json"
+                | "pyproject.toml"
+                | "setup.py"
+                | "go.mod"
+                | "makefile"
+                | "dockerfile"
+                | "docker-compose.yml"
+                | "docker-compose.yaml"
+                | "cmakelists.txt"
+                | "composer.json"
+                | "gemfile"
+                | "pom.xml"
+                | "build.gradle"
+                | "build.gradle.kts"
+        )
+}
+
+fn is_polyglot_source_extension(ext: &str) -> bool {
+    matches!(
+        ext,
+        "ts" | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "go"
+            | "c"
+            | "h"
+            | "cc"
+            | "cpp"
+            | "hpp"
+            | "java"
+            | "kt"
+            | "kts"
+            | "swift"
+            | "rb"
+            | "php"
+            | "cs"
+            | "scala"
+            | "zig"
+            | "lua"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "sql"
+            | "html"
+            | "css"
+            | "scss"
+            | "vue"
+            | "svelte"
+            | "dart"
+            | "ex"
+            | "exs"
+    )
+}
+
+fn index_lexical_source_file(rel_path: &str, source: &str) -> IndexedFile {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut definitions = Vec::new();
+    let mut referenced_identifiers: HashMap<String, usize> = HashMap::new();
+
+    for (idx, raw_line) in lines.iter().enumerate() {
+        let trimmed = raw_line.trim();
+        if let Some((kind, name, sig)) = try_extract_lexical_definition(trimmed) {
+            let end_line = (idx + 35).min(lines.len()).max(idx + 1);
+            definitions.push(SymbolDef {
+                name,
+                kind: kind.to_string(),
+                signature: sig,
+                file_path: rel_path.to_string(),
+                start_line: idx + 1,
+                end_line,
+            });
+        }
+        for tok in trimmed.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+            if tok.len() >= 3
+                && tok
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            {
+                *referenced_identifiers.entry(tok.to_string()).or_insert(0) += 1;
+            }
+        }
+    }
+
+    // Refine `end_line` of each lexical definition so it ends right before the next definition
+    for i in 0..definitions.len() {
+        if i + 1 < definitions.len() && definitions[i + 1].start_line > definitions[i].start_line {
+            definitions[i].end_line = definitions[i + 1].start_line - 1;
+        } else {
+            definitions[i].end_line = lines.len().max(definitions[i].start_line);
+        }
+    }
+
+    IndexedFile {
+        rel_path: rel_path.to_string(),
+        definitions,
+        referenced_identifiers,
+        line_count: lines.len(),
+    }
+}
+
+fn try_extract_lexical_definition(trimmed: &str) -> Option<(&'static str, String, String)> {
+    if trimmed.starts_with("//")
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with('*')
+    {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix("export ")
+        .unwrap_or(trimmed)
+        .strip_prefix("default ")
+        .unwrap_or(trimmed.strip_prefix("export ").unwrap_or(trimmed))
+        .strip_prefix("public ")
+        .unwrap_or(trimmed.strip_prefix("export ").unwrap_or(trimmed))
+        .strip_prefix("private ")
+        .unwrap_or(trimmed.strip_prefix("export ").unwrap_or(trimmed))
+        .strip_prefix("protected ")
+        .unwrap_or(trimmed.strip_prefix("export ").unwrap_or(trimmed))
+        .strip_prefix("async ")
+        .unwrap_or(trimmed.strip_prefix("export ").unwrap_or(trimmed))
+        .trim();
+
+    let prefixes: &[(&str, &str)] = &[
+        ("function ", "function"),
+        ("func ", "function"),
+        ("fn ", "function"),
+        ("def ", "function"),
+        ("class ", "class"),
+        ("interface ", "interface"),
+        ("struct ", "struct"),
+        ("enum ", "enum"),
+        ("trait ", "trait"),
+        ("protocol ", "protocol"),
+        ("type ", "type"),
+        ("const ", "const"),
+    ];
+    for (kw, kind) in prefixes {
+        if let Some(rest) = stripped.strip_prefix(kw) {
+            let rest = rest.trim_start();
+            // Handle Go receiver methods `func (s *Server) Start(...)`
+            let after_recv = if *kw == "func " && rest.starts_with('(') {
+                rest.split_once(')')
+                    .map(|(_, r)| r.trim_start())
+                    .unwrap_or(rest)
+            } else {
+                rest
+            };
+            let name: String = after_recv
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if name.len() >= 2 {
+                let sig_raw = trimmed.trim_end_matches('{').trim_end_matches(':').trim();
+                let sig = if sig_raw.len() > 140 {
+                    format!("{}...", &sig_raw[..140])
+                } else {
+                    sig_raw.to_string()
+                };
+                return Some((kind, name, sig));
+            }
+        }
+    }
+    None
 }
 
 fn index_single_file(rel_path: &str, source: &str, language: &Language) -> Option<IndexedFile> {

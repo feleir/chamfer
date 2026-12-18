@@ -128,4 +128,41 @@ mod tests {
             index.parse_localized_targets("TARGET_FILES: `django/sql/query.py`, missing.py", 2);
         assert_eq!(parsed, vec!["django/sql/query.py".to_string()]);
     }
+
+    #[test]
+    fn polyglot_typescript_and_manifest_folder_is_indexed_for_folder_overview() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("README.md"),
+            "# Invoice Portal\nNext.js + TypeScript billing dashboard.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            "{\"name\": \"invoice-portal\", \"version\": \"1.0.0\"}\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/invoice.ts"),
+            "export interface Invoice {\n  id: string;\n  cents: number;\n}\n\nexport function computeTotal(items: Invoice[]): number {\n  return items.reduce((acc, x) => acc + x.cents, 0);\n}\n",
+        )
+        .unwrap();
+
+        let index = RepoIndex::build(dir.path()).unwrap();
+        assert!(index.files.contains_key("src/invoice.ts"));
+        assert!(index.manifest_files.contains(&"README.md".to_string()));
+        assert!(index.manifest_files.contains(&"package.json".to_string()));
+
+        let (overview, excerpts) = index.build_folder_overview_blocks(
+            dir.path(),
+            "Can you check what this repository does",
+            &[],
+            3000,
+        );
+        assert!(overview.contains("README.md"));
+        assert!(overview.contains("Invoice Portal"));
+        assert!(overview.contains("src/invoice.ts"));
+        assert!(excerpts.contains("computeTotal"));
+    }
 }

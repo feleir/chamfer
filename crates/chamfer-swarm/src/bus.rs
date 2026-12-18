@@ -36,17 +36,32 @@ pub struct CoordinatorBus {
 
 impl CoordinatorBus {
     pub fn new(session_id: impl Into<String>, socket_path: Option<PathBuf>) -> Self {
+        let session_id = session_id.into();
+        let safe_socket_path = socket_path.map(|p| {
+            // macOS `sockaddr_un.sun_path` (`SUN_LEN`) caps Unix socket paths at 104 bytes;
+            // fall back to `/tmp/chamfer-<session>.sock` for deeply nested folders.
+            if p.as_os_str().len() > 92 {
+                let base = if Path::new("/tmp").is_dir() {
+                    PathBuf::from("/tmp")
+                } else {
+                    std::env::temp_dir()
+                };
+                base.join(format!("chamfer-{session_id}.sock"))
+            } else {
+                p
+            }
+        });
         let (event_tx, _) = broadcast::channel(2048);
         let (control_tx, _) = broadcast::channel(256);
         Self {
-            session_id: session_id.into(),
+            session_id,
             event_tx,
             control_tx,
             history: Arc::new(Mutex::new(Vec::new())),
             controls: Arc::new(Mutex::new(HashMap::new())),
             aborted: Arc::new(Mutex::new(false)),
             notify: Arc::new(Notify::new()),
-            socket_path,
+            socket_path: safe_socket_path,
         }
     }
 

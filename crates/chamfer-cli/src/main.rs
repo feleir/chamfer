@@ -854,7 +854,7 @@ async fn cmd_interactive_workspace(
         .join("run")
         .join(format!("{session_id}.sock"));
     let bus = CoordinatorBus::new(&session_id, Some(sock.clone()));
-    let _ = bus.start_unix_ipc_server()?;
+    let sock = bus.start_unix_ipc_server()?;
 
     bus.publish(SessionEvent::SessionStarted {
         session_id: session_id.clone(),
@@ -1187,7 +1187,9 @@ async fn cmd_interactive_workspace(
                         };
                         match run_single_agent_pipeline(&deps_t, llm, req).await {
                             Ok(res) => {
-                                let applied_note = if apply_t && res.receipt.status == "passed" {
+                                let applied_note = if res.receipt.status == "answered" {
+                                    " — use [j/k] or arrows to scroll answer, [Enter/n] to ask or edit next".into()
+                                } else if apply_t && res.receipt.status == "passed" {
                                     format!(
                                         " & applied [{}] to folder",
                                         res.receipt.files_changed.join(", ")
@@ -1227,7 +1229,7 @@ async fn cmd_interactive_workspace(
 }
 
 async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
-    let worktrees = WorktreeManager::discover(repo_dir, None)?;
+    let worktrees = ensure_interactive_git_repo(repo_dir)?;
     let ledger = Arc::new(LedgerStore::open_in_repo(worktrees.repo_root())?);
     let pricing = PricingRegistry::load_with_repo_overrides(Some(worktrees.repo_root()))?;
     let router = ProviderRouter::new(pricing.clone(), None);
@@ -1255,7 +1257,7 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
                 .join("run")
                 .join(format!("{session_id}.sock"));
             let bus = CoordinatorBus::new(&session_id, Some(sock.clone()));
-            let _ = bus.start_unix_ipc_server()?;
+            let sock = bus.start_unix_ipc_server()?;
 
             if os_window {
                 let _ = spawn_popout_os_window(&sock, "coder-1");
@@ -1307,6 +1309,9 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
                 print_human_receipt(&res.receipt);
             } else {
                 let res = run_single_agent_pipeline(&deps, llm, req).await?;
+                if let Some(ref answer) = res.response_text {
+                    println!("{answer}\n");
+                }
                 print_human_receipt(&res.receipt);
                 if res.receipt.exit_code != 0 {
                     std::process::exit(res.receipt.exit_code);
@@ -1485,7 +1490,7 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
                     .join("run")
                     .join(format!("{session_id}.sock"));
                 let bus = CoordinatorBus::new(&session_id, Some(sock.clone()));
-                let _ = bus.start_unix_ipc_server()?;
+                let sock = bus.start_unix_ipc_server()?;
 
                 if os_windows {
                     for t in &parsed.tasks {
@@ -1537,7 +1542,7 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
                     .join("run")
                     .join(format!("{session_id}.sock"));
                 let bus = CoordinatorBus::new(&session_id, Some(sock.clone()));
-                let _ = bus.start_unix_ipc_server()?;
+                let sock = bus.start_unix_ipc_server()?;
 
                 if os_windows {
                     for idx in 0..models.len() {

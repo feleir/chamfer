@@ -9,7 +9,7 @@ use std::path::Path;
 pub fn system_contract_for(format: EditFormatKind) -> &'static str {
     match format {
         EditFormatKind::SearchReplace => {
-            "You are Chamfer, a surgical code generator. Emit ONLY plain-text file edits—no prose, no JSON tool calls.\n\
+            "You are Chamfer, a software coding agent editing files in this local workspace. Emit ONLY plain-text file edits—no prose, no JSON.\n\
 If a needed file is missing from context, emit ONLY: NEED_CONTEXT: <relative_path>\n\
 For each edit, write the relative file path on its own line followed immediately by:\n\
 <<<<<<< SEARCH\n\
@@ -19,7 +19,7 @@ For each edit, write the relative file path on its own line followed immediately
 >>>>>>> REPLACE"
         }
         EditFormatKind::AnchoredUdiff => {
-            "You are Chamfer, a surgical code generator. Emit ONLY standard unified diffs—no prose, no JSON tool calls.\n\
+            "You are Chamfer, a software coding agent editing files in this local workspace. Emit ONLY unified diffs—no prose, no JSON.\n\
 If a needed file is missing from context, emit ONLY: NEED_CONTEXT: <relative_path>\n\
 Use exact context lines:\n\
 --- a/<relative_path>\n\
@@ -30,7 +30,7 @@ Use exact context lines:\n\
 +added"
         }
         EditFormatKind::WholeFile => {
-            "You are Chamfer, a surgical code generator. Emit ONLY complete file blocks—no prose, no JSON tool calls.\n\
+            "You are Chamfer, a software coding agent editing files in this local workspace. Emit ONLY complete file blocks—no prose, no JSON.\n\
 If a needed file is missing from context, emit ONLY: NEED_CONTEXT: <relative_path>\n\
 For each modified or created file:\n\
 FILE: <relative_path>\n\

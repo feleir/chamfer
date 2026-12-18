@@ -100,15 +100,21 @@ pub struct AgentPipelineResult {
     pub receipt: ExecutionReceipt,
     pub worktree: WorktreeHandle,
     pub episode_id: String,
+    pub response_text: Option<String>,
 }
 
 /// Executes Chamfer's zero-tool-schema, stateless bounded-context code-generation loop
-/// inside an isolated Git worktree with 0-ms Tree-sitter syntax gating & OS-sandboxed UT verification.
+/// inside an isolated Git worktree with 0-ms Tree-sitter syntax gating & OS-sandboxed UT verification
+/// (or runs grounded local folder inspection/Q&A when the prompt asks a read-only repository question).
 pub async fn run_single_agent_pipeline(
     deps: &RuntimeDeps,
     llm: Arc<dyn LlmProvider>,
     req: AgentRunRequest,
 ) -> Result<AgentPipelineResult> {
+    if is_folder_inquiry_prompt(&req) {
+        return run_folder_inquiry_pipeline(deps, llm, req).await;
+    }
+
     let wt =
         deps.worktrees
             .create_worktree(&req.session_id, &req.agent_id, req.base_ref.as_deref())?;
@@ -486,6 +492,12 @@ pub async fn run_single_agent_pipeline(
             user_content.push_str("REPO_MAP:\n");
             user_content.push_str(&bundle.repomap_block);
             user_content.push('\n');
+        } else if !current_index.workspace_files.is_empty() {
+            user_content.push_str("WORKSPACE_FILES:\n");
+            for (rel, lines) in current_index.workspace_files.iter().take(60) {
+                user_content.push_str(&format!("  {rel} ({lines} lines)\n"));
+            }
+            user_content.push('\n');
         }
         if !combined_dep_sigs.is_empty() {
             user_content.push_str(&combined_dep_sigs);
@@ -494,6 +506,13 @@ pub async fn run_single_agent_pipeline(
         if !bundle.editable_slices_block.is_empty() {
             user_content.push_str(&bundle.editable_slices_block);
             user_content.push('\n');
+        } else if !current_index.manifest_files.is_empty() && turn_idx == 0 {
+            for m_rel in current_index.manifest_files.iter().take(2) {
+                if let Ok(src) = std::fs::read_to_string(wt.path.join(m_rel)) {
+                    let snippet: String = src.lines().take(90).collect::<Vec<_>>().join("\n");
+                    user_content.push_str(&format!("FILE: {m_rel}\n```\n{snippet}\n```\n"));
+                }
+            }
         }
         user_content.push_str(&spec_task_block);
 
@@ -1036,6 +1055,286 @@ pub async fn run_single_agent_pipeline(
         receipt,
         worktree: wt,
         episode_id,
+        response_text: None,
+    })
+}
+
+fn is_folder_inquiry_prompt(req: &AgentRunRequest) -> bool {
+    if req.spec.is_some()
+        || req.edit_format_override.is_some()
+        || std::env::var("CHAMFER_DISABLE_AUTO_DREAM").as_deref() == Ok("1")
+    {
+        return false;
+    }
+    let trimmed = req.task_prompt.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    for prefix in ["/ask ", "/explain ", "/check ", "/summary", "/overview"] {
+        if trimmed.to_ascii_lowercase().starts_with(prefix) {
+            return true;
+        }
+    }
+
+    let lower = format!(" {} ", trimmed.to_ascii_lowercase());
+    let edit_markers = [
+        " fix ",
+        " add ",
+        " implement",
+        " create ",
+        " write ",
+        " refactor",
+        " update ",
+        " modify",
+        " change ",
+        " remove ",
+        " delete ",
+        " replace ",
+        " rename ",
+        " migrate",
+        " port ",
+        " convert ",
+        " bump ",
+        " patch ",
+        " edit ",
+        " build a ",
+        " generate a ",
+    ];
+    if edit_markers.iter().any(|m| lower.contains(m)) {
+        return false;
+    }
+
+    let inquiry_markers = [
+        "what does ",
+        "what is ",
+        "what are ",
+        "check what ",
+        "can you check",
+        "could you check",
+        "explain",
+        "describe",
+        "summarize",
+        "summary of",
+        "overview",
+        "how does ",
+        "how do ",
+        "how is ",
+        "where is ",
+        "where are ",
+        "which file",
+        "list ",
+        "show me ",
+        "tell me ",
+        "analyze",
+        "understand",
+        "inspect",
+        "walk me through",
+        "review ",
+    ];
+    trimmed.ends_with('?') || inquiry_markers.iter().any(|m| lower.contains(m))
+}
+
+async fn run_folder_inquiry_pipeline(
+    deps: &RuntimeDeps,
+    llm: Arc<dyn LlmProvider>,
+    req: AgentRunRequest,
+) -> Result<AgentPipelineResult> {
+    let repo_root = deps.worktrees.repo_root().to_path_buf();
+    let (active_model_spec, active_llm): (String, Arc<dyn LlmProvider>) =
+        if let Some(strongest) = req.cascade_chain.last() {
+            (strongest.model_spec.clone(), strongest.provider.clone())
+        } else {
+            (req.model_spec.clone(), llm)
+        };
+
+    deps.bus.publish(SessionEvent::AgentSpawned {
+        agent_id: req.agent_id.clone(),
+        role: "Repo Inspector".into(),
+        model: active_model_spec.clone(),
+        worktree_path: repo_root.to_string_lossy().into_owned(),
+        branch: "read-only".into(),
+        token_budget: req.max_input_token_budget,
+    });
+
+    deps.bus.publish(SessionEvent::AgentStageChanged {
+        agent_id: req.agent_id.clone(),
+        stage: AgentStage::Localizing,
+    });
+
+    let clean_question = req
+        .task_prompt
+        .trim()
+        .strip_prefix("/ask ")
+        .or_else(|| req.task_prompt.trim().strip_prefix("/explain "))
+        .or_else(|| req.task_prompt.trim().strip_prefix("/check "))
+        .unwrap_or(req.task_prompt.trim())
+        .to_string();
+
+    let priors = deps.ledger.list_repomap_priors().unwrap_or_default();
+    let repo_index = RepoIndex::build(&repo_root)?;
+
+    deps.bus.publish(SessionEvent::AgentStageChanged {
+        agent_id: req.agent_id.clone(),
+        stage: AgentStage::Slicing,
+    });
+
+    let slice_budget = req
+        .max_input_token_budget
+        .saturating_sub(600)
+        .clamp(1800, 6000);
+    let (overview_block, mut excerpts_block) =
+        repo_index.build_folder_overview_blocks(&repo_root, &clean_question, &priors, slice_budget);
+
+    // Prepend any explicitly `@path` pinned files right at the top of excerpts!
+    for pin in &req.explicit_files {
+        let p = repo_root.join(pin);
+        if let Ok(raw) = std::fs::read_to_string(&p) {
+            let snippet: String = raw.lines().take(160).collect::<Vec<_>>().join("\n");
+            excerpts_block = format!("PINNED_FILE: {pin}\n```\n{snippet}\n```\n{excerpts_block}");
+        }
+    }
+
+    let sys_prompt = "You are Chamfer, a local software engineering assistant operating directly inside the user's project folder shown below. \
+Answer the user's question accurately, concretely, and concisely based strictly on the real files, manifests, directories, and source code provided in LOCAL_WORKSPACE_ROOT, WORKSPACE_FILES, PROJECT_FILE, REPO_MAP_SYMBOLS, and FILE_EXCERPT. \
+Cite actual relative file paths and key modules/functions. Never say you cannot access external repositories—the local repository files are already loaded below.";
+
+    let task_block = format!("USER_QUESTION:\n{clean_question}");
+    let breakdown = meter_prompt_breakdown(
+        sys_prompt,
+        "",
+        &overview_block,
+        "",
+        &excerpts_block,
+        &task_block,
+    );
+
+    deps.bus.publish(SessionEvent::PreFlightMetered {
+        agent_id: req.agent_id.clone(),
+        turn_index: 0,
+        breakdown,
+    });
+
+    deps.bus.publish(SessionEvent::AgentStageChanged {
+        agent_id: req.agent_id.clone(),
+        stage: AgentStage::Generating,
+    });
+
+    let profile = deps.pricing.profile_for(&active_model_spec);
+    let needed_ctx = breakdown
+        .total_estimated_input()
+        .saturating_add(1536)
+        .saturating_add(512);
+    let safe_num_ctx = if needed_ctx <= profile.default_num_ctx {
+        profile.default_num_ctx
+    } else {
+        needed_ctx.next_power_of_two().clamp(8192, 32768)
+    };
+
+    let user_msg = if excerpts_block.is_empty() {
+        format!("{overview_block}\n{task_block}")
+    } else {
+        format!("{overview_block}\n{excerpts_block}\n{task_block}")
+    };
+
+    let gen_req = GenerateRequest {
+        model: active_model_spec.clone(),
+        messages: vec![ChatMessage::system(sys_prompt), ChatMessage::user(user_msg)],
+        temperature: 0.1,
+        num_ctx: safe_num_ctx,
+        max_output_tokens: Some(1536),
+        thinking: req.thinking_override.unwrap_or(ThinkingMode::Off),
+    };
+
+    let bus_for_stream = deps.bus.clone();
+    let agent_for_stream = req.agent_id.clone();
+    let gen_resp = active_llm
+        .stream_generate(
+            gen_req,
+            Box::new(move |chunk| match chunk {
+                StreamChunk::ThinkingDelta(d) => {
+                    bus_for_stream.publish(SessionEvent::StreamThinking {
+                        agent_id: agent_for_stream.clone(),
+                        delta: d,
+                    });
+                }
+                StreamChunk::ContentDelta(d) => {
+                    bus_for_stream.publish(SessionEvent::StreamContent {
+                        agent_id: agent_for_stream.clone(),
+                        delta: d,
+                    });
+                }
+                StreamChunk::Finished(_) => {}
+            }),
+        )
+        .await?;
+
+    let turn_rec = deps.ledger.record_turn(
+        &req.session_id,
+        &req.agent_id,
+        0,
+        "inspect",
+        &breakdown,
+        &gen_resp.usage,
+        &gen_resp.wire,
+    )?;
+
+    deps.bus.publish(SessionEvent::WireExchangeRecorded {
+        agent_id: req.agent_id.clone(),
+        turn_id: turn_rec.id,
+        request_preview: gen_resp.wire.request_payload.chars().take(1200).collect(),
+        response_preview: gen_resp.wire.response_payload.chars().take(1200).collect(),
+        usage: gen_resp.usage.clone(),
+    });
+
+    deps.bus.publish(SessionEvent::AgentStageChanged {
+        agent_id: req.agent_id.clone(),
+        stage: AgentStage::Succeeded,
+    });
+    deps.bus.publish(SessionEvent::AgentFinished {
+        agent_id: req.agent_id.clone(),
+        succeeded: true,
+        cumulative_usage: gen_resp.usage.clone(),
+        message: "answered".into(),
+    });
+
+    let (provider_name, model_short) = PricingRegistry::split_model_spec(&active_model_spec);
+    let receipt = ExecutionReceipt {
+        session_id: req.session_id,
+        status: "answered".into(),
+        exit_code: HeadlessExitCode::Green as i32,
+        worktree_path: repo_root.to_string_lossy().into_owned(),
+        branch: "read-only".into(),
+        files_changed: Vec::new(),
+        diff_unified: String::new(),
+        verification: VerificationSummary {
+            syntax_ok: true,
+            command_executed: None,
+            tests_passed: 0,
+            tests_failed: 0,
+            distilled_failure: None,
+            sandboxed: false,
+            sandbox_backend: "read-only-inspect".into(),
+        },
+        preflight_breakdown: breakdown,
+        cost_usd: gen_resp.usage.cost_usd,
+        cloud_equiv_usd: gen_resp.usage.cloud_equiv_usd,
+        tokens: gen_resp.usage,
+        provider: provider_name,
+        model: model_short,
+        retries_used: 0,
+    };
+    let dummy_wt = WorktreeHandle {
+        session_id: receipt.session_id.clone(),
+        agent_id: req.agent_id,
+        branch: "read-only".into(),
+        path: repo_root,
+        base_commit: "HEAD".into(),
+    };
+    Ok(AgentPipelineResult {
+        receipt,
+        worktree: dummy_wt,
+        episode_id: Uuid::new_v4().to_string(),
+        response_text: Some(gen_resp.content),
     })
 }
 

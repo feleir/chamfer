@@ -179,7 +179,7 @@ def call_raw_gemini(model_spec: str, instruct_prompt: str, code_prompt: str) -> 
                 ],
             }
         ],
-        "generationConfig": {"temperature": 0.0, "maxOutputTokens": 4096},
+        "generationConfig": {"temperature": 0.0, "maxOutputTokens": 8192},
     }
     req = urllib.request.Request(
         url,
@@ -357,7 +357,7 @@ def run_chamfer_exec_bcb(
                 env=dict(os.environ, CHAMFER_DISABLE_AUTO_DREAM="1"),
                 capture_output=True,
                 text=True,
-                timeout=300,
+                timeout=420,
             )
             try:
                 receipt = json.loads(proc.stdout)

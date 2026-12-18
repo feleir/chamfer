@@ -423,8 +423,8 @@ pub struct GeminiProvider {
 impl GeminiProvider {
     pub fn new(api_key: String, api_base: Option<String>, pricing: PricingRegistry) -> Self {
         let client = Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(20))
-            .timeout(std::time::Duration::from_secs(180))
+            .connect_timeout(std::time::Duration::from_secs(25))
+            .read_timeout(std::time::Duration::from_secs(180))
             .build()
             .unwrap_or_else(|_| Client::new());
         Self {
@@ -534,13 +534,11 @@ impl LlmProvider for GeminiProvider {
         }
 
         let base_max_out = req.max_output_tokens.unwrap_or(4096);
+        // Note: Gemini's `maxOutputTokens` covers BOTH `thoughtsTokenCount` and `candidatesTokenCount`
+        // in a single pass, so reserve generous headroom to prevent mid-patch `MAX_TOKENS` truncation.
         let mut gen_cfg = serde_json::json!({
             "temperature": req.temperature,
-            "maxOutputTokens": if matches!(req.thinking, chamfer_core::ThinkingMode::On) {
-                base_max_out.saturating_add(1536)
-            } else {
-                base_max_out.max(2048)
-            },
+            "maxOutputTokens": base_max_out.saturating_add(4096).max(6144),
         });
         if matches!(req.thinking, chamfer_core::ThinkingMode::Off)
             && model_name.contains("2.5-flash")
@@ -596,11 +594,12 @@ impl LlmProvider for GeminiProvider {
             let status_u16 = candidate.status().as_u16();
             if (status_u16 == 429 || status_u16 == 503) && attempt < 4 {
                 let err_text = candidate.text().await.unwrap_or_default();
-                // Fail fast if quota limit for this model is literally 0 on the current plan tier
-                if status_u16 == 429 && err_text.contains("limit: 0") {
-                    bail!(
-                        "Gemini HTTP 429 Quota Zero (model requires paid billing tier): {err_text}"
-                    );
+                // Fail fast if quota limit for this model is 0 or daily free-tier RPD cap is exhausted
+                if status_u16 == 429
+                    && (err_text.contains("limit: 0")
+                        || err_text.contains("per day limit exceeded"))
+                {
+                    bail!("Gemini HTTP 429 Quota Exhausted: {err_text}");
                 }
                 attempt += 1;
                 let wait_secs = if status_u16 == 503 {

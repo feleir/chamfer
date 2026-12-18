@@ -6,7 +6,10 @@ use chamfer_core::{
     VerificationSummary,
 };
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -18,6 +21,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
+use std::cell::RefCell;
 use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -57,6 +61,22 @@ pub enum ActiveModal {
     },
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct HitRegions {
+    pub pane_rects: Vec<(usize, Rect)>,
+    pub prompt_rect: Option<Rect>,
+    pub new_task_btn: Option<Rect>,
+    pub model_btn: Option<Rect>,
+    pub modal_rect: Option<Rect>,
+}
+
+fn rect_contains(r: Rect, col: u16, row: u16) -> bool {
+    col >= r.x
+        && col < r.x.saturating_add(r.width)
+        && row >= r.y
+        && row < r.y.saturating_add(r.height)
+}
+
 pub struct MultiWindowApp {
     pub session_id: String,
     pub topology: String,
@@ -75,6 +95,8 @@ pub struct MultiWindowApp {
     pub repo_label: String,
     pub active_model_label: String,
     pub auto_apply: bool,
+    pub focus_next_spawned: bool,
+    pub hit_regions: RefCell<HitRegions>,
 }
 
 impl MultiWindowApp {
@@ -97,6 +119,8 @@ impl MultiWindowApp {
             repo_label: String::new(),
             active_model_label: String::new(),
             auto_apply: false,
+            focus_next_spawned: false,
+            hit_regions: RefCell::new(HitRegions::default()),
         }
     }
 
@@ -114,7 +138,7 @@ impl MultiWindowApp {
             layout_mode: WindowLayoutMode::BspGrid,
             modal: ActiveModal::None,
             dream_logs: Vec::new(),
-            status_toast: "Ready — type a coding task below and press [Enter] (or [Esc] for window keys, [q] / [/quit] to exit)".into(),
+            status_toast: "Click any window (or Tab) to target it | [+ New Task] or Ctrl+N opens a new window | /model picks model".into(),
             filter_agent: None,
             socket_path,
             should_quit: false,
@@ -124,7 +148,13 @@ impl MultiWindowApp {
             repo_label,
             active_model_label,
             auto_apply,
+            focus_next_spawned: false,
+            hit_regions: RefCell::new(HitRegions::default()),
         }
+    }
+
+    pub fn focused_target_agent_id(&self) -> Option<String> {
+        self.panes.get(self.focused_idx).map(|p| p.agent_id.clone())
     }
 
     pub fn ingest_event(&mut self, ev: SessionEvent) {
@@ -153,7 +183,19 @@ impl MultiWindowApp {
                 {
                     return;
                 }
-                if !self.panes.iter().any(|p| p.agent_id == agent_id) {
+                if let Some(existing) = self.pane_mut(&agent_id) {
+                    existing.model = model;
+                    existing.worktree_path = worktree_path;
+                    existing.branch = branch;
+                    existing.unified_diff.clear();
+                    if !existing.content_stream.is_empty() {
+                        existing
+                            .content_stream
+                            .push_str("\n\n─── Follow-up Turn ───\n");
+                    }
+                    existing.scroll_offset = 0;
+                } else {
+                    let is_manual = role.contains("Manual");
                     self.panes.push(AgentPaneState {
                         agent_id,
                         role,
@@ -173,8 +215,13 @@ impl MultiWindowApp {
                         verification: None,
                         scroll_offset: 0,
                     });
-                    if self.interactive_mode {
+                    // Keep `coordinator` focused when it dispatches background workers so the user can push
+                    // multiple tasks cleanly; auto-focus when opening the initial pane or a manual `+ New Task` window!
+                    if self.interactive_mode
+                        && (self.panes.len() == 1 || self.focus_next_spawned || is_manual)
+                    {
                         self.focused_idx = self.panes.len() - 1;
+                        self.focus_next_spawned = false;
                     }
                 }
             }
@@ -265,8 +312,11 @@ impl MultiWindowApp {
                 self.status_toast = message;
             }
             SessionEvent::WorkspaceConfigUpdated { model, auto_apply } => {
-                self.active_model_label = model;
+                self.active_model_label = model.clone();
                 self.auto_apply = auto_apply;
+                if let Some(coord) = self.pane_mut("coordinator") {
+                    coord.model = model;
+                }
             }
             SessionEvent::ModelsCatalogLoaded {
                 items,
@@ -345,17 +395,7 @@ impl MultiWindowApp {
 
     fn render_top_bar(&self, frame: &mut Frame<'_>, area: Rect) {
         let tot = self.cumulative_session_usage();
-        let extra_cfg = if self.interactive_mode {
-            format!(
-                " | Repo: {} | Model: {} | Auto-Apply: {}",
-                self.repo_label,
-                self.active_model_label,
-                if self.auto_apply { "ON" } else { "OFF" }
-            )
-        } else {
-            String::new()
-        };
-        let line1 = Line::from(vec![
+        let mut spans = vec![
             Span::styled(
                 " CHAMFER ",
                 Style::default()
@@ -364,14 +404,56 @@ impl MultiWindowApp {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(format!(
-                " Session: {} ({}) | Layout: {} | Windows: {}{} ",
+                " {} | Layout: {} | Win: {} ",
                 self.session_id,
-                self.topology,
                 self.layout_mode.label(),
-                self.panes.len(),
-                extra_cfg
+                self.panes.len()
             )),
-        ]);
+        ];
+
+        let mut new_btn_rect = None;
+        let mut model_btn_rect = None;
+        if self.interactive_mode {
+            let cur_x: u16 = area.x
+                + spans
+                    .iter()
+                    .map(|s| s.content.chars().count() as u16)
+                    .sum::<u16>();
+            let new_label = " [ + New Task ] ";
+            let new_w = new_label.chars().count() as u16;
+            new_btn_rect = Some(Rect::new(cur_x, area.y, new_w, 1));
+            spans.push(Span::styled(
+                new_label,
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::raw(" "));
+
+            let model_x = cur_x + new_w + 1;
+            let model_label = format!(" [ Model: {} ] ", self.active_model_label);
+            let model_w = model_label.chars().count() as u16;
+            model_btn_rect = Some(Rect::new(model_x, area.y, model_w, 1));
+            spans.push(Span::styled(
+                model_label,
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::raw(format!(
+                " | Auto-Apply: {} | Repo: {}",
+                if self.auto_apply { "ON" } else { "OFF" },
+                self.repo_label
+            )));
+        }
+        {
+            let mut hr = self.hit_regions.borrow_mut();
+            hr.new_task_btn = new_btn_rect;
+            hr.model_btn = model_btn_rect;
+        }
+        let line1 = Line::from(spans);
         let line2 = Line::from(vec![
             Span::styled(
                 " TOKENS ",
@@ -479,28 +561,36 @@ impl MultiWindowApp {
 
         let allocations =
             compute_window_rects(area, self.panes.len(), self.focused_idx, self.layout_mode);
+        self.hit_regions.borrow_mut().pane_rects = allocations.clone();
 
         for (idx, rect) in allocations {
             let pane = &self.panes[idx];
             let is_focused = idx == self.focused_idx;
-            let border_color = match &pane.stage {
-                AgentStage::Succeeded => Color::Green,
-                AgentStage::Failed { .. } => Color::Red,
-                AgentStage::Paused | AgentStage::AwaitingBudgetApproval => Color::Yellow,
-                _ if is_focused => Color::Cyan,
-                _ => Color::DarkGray,
+            let border_color = if is_focused {
+                Color::Cyan
+            } else {
+                match &pane.stage {
+                    AgentStage::Succeeded => Color::Green,
+                    AgentStage::Failed { .. } => Color::Red,
+                    AgentStage::Paused | AgentStage::AwaitingBudgetApproval => Color::Yellow,
+                    _ => Color::DarkGray,
+                }
             };
 
+            let target_tag = if is_focused && self.interactive_mode {
+                "▶ TARGET "
+            } else {
+                ""
+            };
             let title = format!(
-                " [{}] {} ({}) [{}] | {} in / {} out ({:.1} tok/s) | ${:.4} ",
+                " {target_tag}[{}] {} ({} · {}) [{}] | {} in / {} out ",
                 idx + 1,
                 pane.agent_id,
+                pane.role,
                 pane.model,
                 pane.stage,
                 pane.usage.input_tokens,
                 pane.usage.total_output_tokens(),
-                pane.usage.generation_tok_per_sec(),
-                pane.usage.cost_usd
             );
 
             let ver_badge = match &pane.verification {
@@ -568,6 +658,17 @@ impl MultiWindowApp {
                             Style::default().fg(Color::DarkGray),
                         ),
                     ],
+                    AgentStage::Idle => vec![
+                        Line::raw(""),
+                        Line::styled(
+                            if pane.agent_id == "coordinator" {
+                                "  Main Coordinator Window — coding tasks typed while this window is selected are automatically pushed into a new worker task window (`task-1`, `task-2`, ...).\n  • Click any task window with your mouse (or press Tab / 1-9) to send prompts directly into that window.\n  • Click `[ + New Task ]` in the top bar (or press Ctrl+N / type `/new`) to manually open a new task window.\n  • Type `/swarm <goal>` to decompose & dispatch multiple parallel worker windows.\n  • Type `/model` (or click `[ Model: ... ]`) to pick from live Ollama & Cloud models."
+                            } else {
+                                "  Idle Task Window — click this window to select it, then type instructions in the Prompt Bar below."
+                            },
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                    ],
                     _ => Vec::new(),
                 }
             } else {
@@ -599,18 +700,35 @@ impl MultiWindowApp {
     }
 
     fn render_prompt_bar(&self, frame: &mut Frame<'_>, area: Rect) {
+        self.hit_regions.borrow_mut().prompt_rect = Some(area);
+        let target_desc = match self.panes.get(self.focused_idx) {
+            Some(p) if p.agent_id == "coordinator" => {
+                "coordinator (Main: pushes coding tasks -> new worker window)".to_string()
+            }
+            Some(p) => format!("{} (Direct input to this window)", p.agent_id),
+            None => "new window".to_string(),
+        };
+
         let (border_color, title, content) = if self.input_focused {
             (
                 Color::Cyan,
-                " Task Prompt ([Enter] spawn window | [/race <task>] race | [/model <m>] switch | [Esc] window keys) ",
+                format!(
+                    " Prompt → [{target_desc}] ([Enter] send | [Click window/Tab] switch target | [Ctrl+N] +New Task | [/model] model | [Esc] keys) "
+                ),
                 format!(" > {}█", self.prompt_buffer),
             )
         } else {
             (
                 Color::DarkGray,
-                " Task Prompt (press [Enter], [n], or [/] to type a new task — window keys active: [Tab/l/z/w/a/i/d/q]) ",
+                format!(
+                    " Prompt → [{target_desc}] (Click here or press [Enter] to type — window keys active: [n] +New | [m] Model | [w] Pop-Out | [a] Apply | [i] Wire | [q] Quit) "
+                ),
                 if self.prompt_buffer.is_empty() {
-                    " > (press [Enter] or [n] to launch another task window)".to_string()
+                    format!(
+                        " > (click any window to select target, or press [Enter] to send to {})",
+                        self.focused_target_agent_id()
+                            .unwrap_or_else(|| "workspace".into())
+                    )
                 } else {
                     format!(" > {}", self.prompt_buffer)
                 },
@@ -702,6 +820,7 @@ impl MultiWindowApp {
         selected_idx: usize,
     ) {
         let popup = centered_rect(78, 68, frame.area());
+        self.hit_regions.borrow_mut().modal_rect = Some(popup);
         frame.render_widget(Clear, popup);
 
         let mut lines = vec![
@@ -782,7 +901,7 @@ pub async fn run_interactive_tui(
 ) -> Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -794,11 +913,16 @@ pub async fn run_interactive_tui(
 
             terminal.draw(|f| app.render(f))?;
 
-            if event::poll(Duration::from_millis(33))?
-                && let Event::Key(key) = event::read()?
-                && key.kind == KeyEventKind::Press
-            {
-                handle_keypress(&mut app, key, &control_tx).await;
+            if event::poll(Duration::from_millis(33))? {
+                match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        handle_keypress(&mut app, key, &control_tx).await;
+                    }
+                    Event::Mouse(mouse) => {
+                        handle_mouse(&mut app, mouse, &control_tx).await;
+                    }
+                    _ => {}
+                }
             }
         }
         Ok(())
@@ -806,7 +930,11 @@ pub async fn run_interactive_tui(
     .await;
 
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture
+    )?;
     terminal.show_cursor()?;
     loop_res
 }
@@ -819,6 +947,17 @@ async fn handle_keypress(
     let code = key.code;
     if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char('c')) {
         app.should_quit = true;
+        return;
+    }
+    if app.interactive_mode
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(code, KeyCode::Char('n'))
+    {
+        app.input_focused = true;
+        app.focus_next_spawned = true;
+        let _ = control_tx
+            .send(ControlCommand::CreateTaskWindow { label: None })
+            .await;
         return;
     }
 
@@ -854,6 +993,7 @@ async fn handle_keypress(
                     let _ = control_tx
                         .send(ControlCommand::SubmitTask {
                             prompt: format!("/model {}", chosen.spec),
+                            target_agent_id: None,
                         })
                         .await;
                 } else {
@@ -911,15 +1051,31 @@ async fn handle_keypress(
                     let _ = control_tx.send(ControlCommand::RequestModelsList).await;
                     return;
                 }
+                if submitted == "/new" {
+                    app.focus_next_spawned = true;
+                    let _ = control_tx
+                        .send(ControlCommand::CreateTaskWindow { label: None })
+                        .await;
+                    app.input_focused = true;
+                    return;
+                }
+                if submitted.starts_with("/new ") {
+                    app.focus_next_spawned = true;
+                }
                 let keep_input_focus = submitted.starts_with("/model")
                     || submitted.starts_with("/autoapply")
                     || submitted.starts_with("/apply")
-                    || submitted.starts_with("/dream");
+                    || submitted.starts_with("/dream")
+                    || submitted.starts_with("/new ");
+                let target_agent_id = app.focused_target_agent_id();
                 let _ = control_tx
-                    .send(ControlCommand::SubmitTask { prompt: submitted })
+                    .send(ControlCommand::SubmitTask {
+                        prompt: submitted,
+                        target_agent_id,
+                    })
                     .await;
                 if !keep_input_focus {
-                    app.input_focused = false;
+                    app.input_focused = true;
                 }
             }
             KeyCode::Backspace => {
@@ -939,13 +1095,22 @@ async fn handle_keypress(
     }
 
     match code {
-        KeyCode::Enter | KeyCode::Char('n')
-            if app.interactive_mode && app.modal == ActiveModal::None =>
-        {
+        KeyCode::Enter if app.interactive_mode && app.modal == ActiveModal::None => {
             app.input_focused = true;
-            app.status_toast =
-                "Type your coding task (or /race, /model, /apply, /dream, /quit) and press [Enter]"
-                    .into();
+        }
+        KeyCode::Char('n') if app.interactive_mode && app.modal == ActiveModal::None => {
+            app.input_focused = true;
+            app.focus_next_spawned = true;
+            let _ = control_tx
+                .send(ControlCommand::CreateTaskWindow { label: None })
+                .await;
+        }
+        KeyCode::Char('c') if app.interactive_mode && app.modal == ActiveModal::None => {
+            if let Some(pos) = app.panes.iter().position(|p| p.agent_id == "coordinator") {
+                app.focused_idx = pos;
+                app.input_focused = true;
+                app.status_toast = "Selected 'coordinator' (Main) — coding tasks will dispatch to a new worker window".into();
+            }
         }
         KeyCode::Char('/') if app.interactive_mode && app.modal == ActiveModal::None => {
             app.input_focused = true;
@@ -1059,6 +1224,152 @@ async fn handle_keypress(
         }
         KeyCode::Up | KeyCode::Char('k') => {
             if let Some(pane) = app.panes.get_mut(app.focused_idx) {
+                pane.scroll_offset = pane.scroll_offset.saturating_sub(3);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub async fn handle_mouse(
+    app: &mut MultiWindowApp,
+    mouse: MouseEvent,
+    control_tx: &mpsc::Sender<ControlCommand>,
+) {
+    let col = mouse.column;
+    let row = mouse.row;
+    let hr = app.hit_regions.borrow().clone();
+
+    if let ActiveModal::ModelPicker {
+        ref items,
+        ref mut selected_idx,
+    } = app.modal
+    {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                if !items.is_empty() {
+                    *selected_idx = selected_idx.saturating_sub(1);
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if !items.is_empty() {
+                    *selected_idx = (*selected_idx + 1).min(items.len() - 1);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(popup) = hr.modal_rect
+                    && rect_contains(popup, col, row)
+                {
+                    if row > popup.y && row < popup.y.saturating_add(popup.height).saturating_sub(1)
+                    {
+                        let scroll_top = selected_idx.saturating_sub(10) as u16;
+                        let line_idx = (row - (popup.y + 1) + scroll_top) as usize;
+                        if line_idx >= 2 {
+                            let item_idx = line_idx - 2;
+                            if let Some(chosen) = items.get(item_idx).cloned() {
+                                app.modal = ActiveModal::None;
+                                if app.interactive_mode {
+                                    app.input_focused = true;
+                                }
+                                let _ = control_tx
+                                    .send(ControlCommand::SubmitTask {
+                                        prompt: format!("/model {}", chosen.spec),
+                                        target_agent_id: None,
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                } else {
+                    app.modal = ActiveModal::None;
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    if matches!(
+        app.modal,
+        ActiveModal::WireInspector | ActiveModal::DreamJournal
+    ) {
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+            app.modal = ActiveModal::None;
+        }
+        return;
+    }
+
+    if matches!(app.modal, ActiveModal::SteerPrompt(_)) {
+        return;
+    }
+
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            if app.interactive_mode
+                && hr
+                    .new_task_btn
+                    .is_some_and(|btn| rect_contains(btn, col, row))
+            {
+                app.input_focused = true;
+                app.focus_next_spawned = true;
+                let _ = control_tx
+                    .send(ControlCommand::CreateTaskWindow { label: None })
+                    .await;
+                return;
+            }
+            if app.interactive_mode && hr.model_btn.is_some_and(|btn| rect_contains(btn, col, row))
+            {
+                app.status_toast = "Querying live Ollama API & configured cloud models...".into();
+                let _ = control_tx.send(ControlCommand::RequestModelsList).await;
+                return;
+            }
+            if app.interactive_mode && hr.prompt_rect.is_some_and(|pr| rect_contains(pr, col, row))
+            {
+                app.input_focused = true;
+                return;
+            }
+            if let Some((idx, _)) = hr
+                .pane_rects
+                .iter()
+                .find(|(_, r)| rect_contains(*r, col, row))
+            {
+                app.focused_idx = *idx;
+                if app.interactive_mode {
+                    app.input_focused = true;
+                    if let Some(pane) = app.panes.get(*idx) {
+                        app.status_toast = if pane.agent_id == "coordinator" {
+                            "Selected [1] coordinator (Main) — coding tasks push to a new worker window; repo questions answer here".into()
+                        } else {
+                            format!(
+                                "Selected [{}] {} — prompt below now sends directly into '{}'",
+                                idx + 1,
+                                pane.agent_id,
+                                pane.agent_id
+                            )
+                        };
+                    }
+                }
+            }
+        }
+        MouseEventKind::ScrollDown => {
+            let target_idx = hr
+                .pane_rects
+                .iter()
+                .find(|(_, r)| rect_contains(*r, col, row))
+                .map(|(i, _)| *i)
+                .unwrap_or(app.focused_idx);
+            if let Some(pane) = app.panes.get_mut(target_idx) {
+                pane.scroll_offset = pane.scroll_offset.saturating_add(3);
+            }
+        }
+        MouseEventKind::ScrollUp => {
+            let target_idx = hr
+                .pane_rects
+                .iter()
+                .find(|(_, r)| rect_contains(*r, col, row))
+                .map(|(i, _)| *i)
+                .unwrap_or(app.focused_idx);
+            if let Some(pane) = app.panes.get_mut(target_idx) {
                 pane.scroll_offset = pane.scroll_offset.saturating_sub(3);
             }
         }

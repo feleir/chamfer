@@ -467,6 +467,7 @@ Do NOT modify test files.\n\nEXERCISE SPECIFICATION:\n{}",
             edit_format_override: None,
             thinking_override: None,
             auto_apply_to_main: true,
+            reuse_existing_worktree: false,
             auto_dream_threshold: None,
         },
     )

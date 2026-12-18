@@ -58,6 +58,8 @@ pub struct AgentRunRequest {
     pub edit_format_override: Option<EditFormatKind>,
     pub thinking_override: Option<ThinkingMode>,
     pub auto_apply_to_main: bool,
+    /// When true, reuses the agent window's existing worktree so follow-up prompts build on prior edits.
+    pub reuse_existing_worktree: bool,
     /// Automatically spawns detached `chamfer-dreamd --once` after accumulating N unconsolidated episodes.
     pub auto_dream_threshold: Option<usize>,
 }
@@ -83,6 +85,7 @@ impl Default for AgentRunRequest {
             edit_format_override: None,
             thinking_override: None,
             auto_apply_to_main: false,
+            reuse_existing_worktree: false,
             auto_dream_threshold: Some(5),
         }
     }
@@ -115,9 +118,12 @@ pub async fn run_single_agent_pipeline(
         return run_folder_inquiry_pipeline(deps, llm, req).await;
     }
 
-    let wt =
-        deps.worktrees
-            .create_worktree(&req.session_id, &req.agent_id, req.base_ref.as_deref())?;
+    let wt = deps.worktrees.open_or_create_worktree(
+        &req.session_id,
+        &req.agent_id,
+        req.base_ref.as_deref(),
+        req.reuse_existing_worktree,
+    )?;
 
     deps.bus.publish(SessionEvent::AgentSpawned {
         agent_id: req.agent_id.clone(),
@@ -1059,7 +1065,7 @@ pub async fn run_single_agent_pipeline(
     })
 }
 
-fn is_folder_inquiry_prompt(req: &AgentRunRequest) -> bool {
+pub fn is_folder_inquiry_prompt(req: &AgentRunRequest) -> bool {
     if req.spec.is_some()
         || req.edit_format_override.is_some()
         || std::env::var("CHAMFER_DISABLE_AUTO_DREAM").as_deref() == Ok("1")
@@ -1139,7 +1145,16 @@ async fn run_folder_inquiry_pipeline(
     llm: Arc<dyn LlmProvider>,
     req: AgentRunRequest,
 ) -> Result<AgentPipelineResult> {
-    let repo_root = deps.worktrees.repo_root().to_path_buf();
+    let candidate_wt = deps
+        .worktrees
+        .worktrees_base()
+        .join(&req.session_id)
+        .join(&req.agent_id);
+    let repo_root = if req.reuse_existing_worktree && candidate_wt.join(".git").exists() {
+        candidate_wt
+    } else {
+        deps.worktrees.repo_root().to_path_buf()
+    };
     let (active_model_spec, active_llm): (String, Arc<dyn LlmProvider>) =
         (req.model_spec.clone(), llm);
 

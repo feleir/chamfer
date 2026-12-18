@@ -107,6 +107,18 @@ impl WorktreeManager {
         agent_id: &str,
         base_ref: Option<&str>,
     ) -> Result<WorktreeHandle> {
+        self.open_or_create_worktree(session_id, agent_id, base_ref, false)
+    }
+
+    /// Opens an existing agent worktree if `reuse_existing` is true (so interactive follow-up prompts
+    /// sent to a selected task window build on top of its prior edits), or creates a fresh worktree.
+    pub fn open_or_create_worktree(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        base_ref: Option<&str>,
+        reuse_existing: bool,
+    ) -> Result<WorktreeHandle> {
         let base_commit = match base_ref {
             Some(r) => run_git(&self.repo_root, &["rev-parse", r])?
                 .trim()
@@ -117,6 +129,16 @@ impl WorktreeManager {
         let safe_session = sanitize_segment(session_id);
         let branch = format!("chamfer/{safe_session}/{safe_agent}");
         let wt_path = self.worktrees_base.join(&safe_session).join(&safe_agent);
+
+        if reuse_existing && wt_path.join(".git").exists() {
+            return Ok(WorktreeHandle {
+                session_id: safe_session,
+                agent_id: safe_agent,
+                branch,
+                path: std::fs::canonicalize(&wt_path).unwrap_or(wt_path),
+                base_commit,
+            });
+        }
 
         if wt_path.exists() {
             let _ = run_git(

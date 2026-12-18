@@ -115,4 +115,28 @@ mod tests {
             .expect("human diff captured");
         assert!(human_diff.contains("beta_v2"));
     }
+
+    #[test]
+    fn open_or_create_worktree_with_reuse_preserves_prior_window_edits() {
+        let repo_dir = init_temp_git_repo();
+        let mgr = WorktreeManager::discover(repo_dir.path(), None).unwrap();
+
+        let wt1 = mgr
+            .open_or_create_worktree("sess-reuse", "task-1", None, false)
+            .unwrap();
+        std::fs::write(
+            wt1.path.join("src/lib.rs"),
+            "pub fn base_fn() -> i32 {\n    42\n}\n",
+        )
+        .unwrap();
+
+        // Reopening with `reuse_existing: true` (when the user clicks `task-1` and sends a follow-up prompt)
+        // must preserve the existing modified file in `task-1`'s worktree!
+        let wt2 = mgr
+            .open_or_create_worktree("sess-reuse", "task-1", None, true)
+            .unwrap();
+        assert_eq!(wt1.path, wt2.path);
+        let preserved = std::fs::read_to_string(wt2.path.join("src/lib.rs")).unwrap();
+        assert!(preserved.contains("42"));
+    }
 }

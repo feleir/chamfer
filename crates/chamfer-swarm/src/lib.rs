@@ -10,7 +10,7 @@ pub use migration::{
 };
 pub use pipeline::{
     AgentPipelineResult, AgentRunRequest, CascadeTier, RuntimeDeps,
-    extract_locked_test_contract_summary, run_single_agent_pipeline,
+    extract_locked_test_contract_summary, is_folder_inquiry_prompt, run_single_agent_pipeline,
 };
 pub use swarms::{
     RaceContenderSummary, RaceSwarmOutcome, run_dag_swarm, run_race_swarm, run_spec_tdd_pipeline,

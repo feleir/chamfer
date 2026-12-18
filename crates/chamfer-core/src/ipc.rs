@@ -95,13 +95,35 @@ pub enum SessionEvent {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum ControlCommand {
     SubscribeSnapshot,
-    PauseAgent { agent_id: String },
-    ResumeAgent { agent_id: String },
-    ApproveAgent { agent_id: String },
-    RejectAndSteer { agent_id: String, note: String },
-    SetBudget { agent_id: String, max_tokens: u32 },
-    SubmitTask { prompt: String },
-    ApplyAgentWorktree { agent_id: String },
+    PauseAgent {
+        agent_id: String,
+    },
+    ResumeAgent {
+        agent_id: String,
+    },
+    ApproveAgent {
+        agent_id: String,
+    },
+    RejectAndSteer {
+        agent_id: String,
+        note: String,
+    },
+    SetBudget {
+        agent_id: String,
+        max_tokens: u32,
+    },
+    SubmitTask {
+        prompt: String,
+        #[serde(default)]
+        target_agent_id: Option<String>,
+    },
+    CreateTaskWindow {
+        #[serde(default)]
+        label: Option<String>,
+    },
+    ApplyAgentWorktree {
+        agent_id: String,
+    },
     RequestModelsList,
     AbortSession,
 }

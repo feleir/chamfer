@@ -2,7 +2,7 @@ pub mod app;
 pub mod launcher;
 pub mod layout;
 
-pub use app::{ActiveModal, AgentPaneState, MultiWindowApp, run_interactive_tui};
+pub use app::{ActiveModal, AgentPaneState, MultiWindowApp, handle_mouse, run_interactive_tui};
 pub use launcher::{
     DetectedTerminal, build_popout_window_command, detect_host_terminal, spawn_popout_os_window,
 };
@@ -133,8 +133,113 @@ mod tests {
             .collect();
         assert!(rendered.contains("Chamfer Multi-Window Interactive Workspace"));
         assert!(rendered.contains("/Users/dev/my-app"));
-        assert!(rendered.contains("Task Prompt"));
+        assert!(rendered.contains("Prompt →"));
+        assert!(rendered.contains("+ New Task"));
         assert!(rendered.contains("Add retry backoff to @src/client.rs"));
+    }
+
+    #[tokio::test]
+    async fn mouse_clicks_select_target_task_window_and_trigger_new_task_button() {
+        use chamfer_core::ControlCommand;
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use tokio::sync::mpsc;
+
+        let backend = TestBackend::new(140, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = MultiWindowApp::new_interactive(
+            "/Users/dev/repo".into(),
+            "ollama/qwen3.5:4b".into(),
+            true,
+            None,
+        );
+
+        for (id, role) in [
+            ("coordinator", "Main Coordinator"),
+            ("task-1", "Interactive Coder"),
+            ("task-2", "Interactive Coder"),
+        ] {
+            app.ingest_event(SessionEvent::AgentSpawned {
+                agent_id: id.into(),
+                role: role.into(),
+                model: "ollama/qwen3.5:4b".into(),
+                worktree_path: format!("/Users/dev/repo/.chamfer/worktrees/s1/{id}"),
+                branch: format!("chamfer/s1/{id}"),
+                token_budget: 8192,
+            });
+        }
+        // `coordinator` remains focused while background worker windows spawn
+        assert_eq!(
+            app.focused_target_agent_id().as_deref(),
+            Some("coordinator")
+        );
+
+        terminal.draw(|f| app.render(f)).unwrap();
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let hr = app.hit_regions.borrow().clone();
+        assert_eq!(hr.pane_rects.len(), 3);
+
+        // 1) Click inside `task-1` (pane index 1) -> targets `task-1` directly and focuses prompt input
+        app.input_focused = false;
+        let task1_rect = hr.pane_rects.iter().find(|(i, _)| *i == 1).unwrap().1;
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: task1_rect.x + 2,
+                row: task1_rect.y + 2,
+                modifiers: KeyModifiers::NONE,
+            },
+            &tx,
+        )
+        .await;
+        assert_eq!(app.focused_target_agent_id().as_deref(), Some("task-1"));
+        assert!(app.input_focused);
+
+        // 2) Click inside `coordinator` (pane index 0) -> targets `coordinator`
+        let coord_rect = hr.pane_rects.iter().find(|(i, _)| *i == 0).unwrap().1;
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: coord_rect.x + 2,
+                row: coord_rect.y + 2,
+                modifiers: KeyModifiers::NONE,
+            },
+            &tx,
+        )
+        .await;
+        assert_eq!(
+            app.focused_target_agent_id().as_deref(),
+            Some("coordinator")
+        );
+
+        // 3) Click `[ + New Task ]` button in top bar -> emits `CreateTaskWindow` and auto-focuses the new manual pane
+        let new_btn = hr.new_task_btn.expect("new task button rect");
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: new_btn.x + 1,
+                row: new_btn.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &tx,
+        )
+        .await;
+        let cmd = rx.try_recv().expect("CreateTaskWindow command");
+        assert!(matches!(cmd, ControlCommand::CreateTaskWindow { .. }));
+        assert!(app.focus_next_spawned);
+
+        app.ingest_event(SessionEvent::AgentSpawned {
+            agent_id: "task-3".into(),
+            role: "Manual Task".into(),
+            model: "ollama/qwen3.5:4b".into(),
+            worktree_path: "/Users/dev/repo/.chamfer/worktrees/s1/task-3".into(),
+            branch: "chamfer/s1/task-3".into(),
+            token_budget: 8192,
+        });
+        assert_eq!(app.focused_target_agent_id().as_deref(), Some("task-3"));
     }
 
     #[test]

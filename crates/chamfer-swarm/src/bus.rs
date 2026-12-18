@@ -99,6 +99,7 @@ impl CoordinatorBus {
         match cmd {
             ControlCommand::SubscribeSnapshot
             | ControlCommand::SubmitTask { .. }
+            | ControlCommand::CreateTaskWindow { .. }
             | ControlCommand::ApplyAgentWorktree { .. }
             | ControlCommand::RequestModelsList => {}
             ControlCommand::PauseAgent { agent_id } => {

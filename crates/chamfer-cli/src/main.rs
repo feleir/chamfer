@@ -6,18 +6,19 @@ use chamfer_bench::{
     CrustBenchConfig, PolyglotBenchConfig, run_crust_benchmark, run_longitudinal_dream_benchmark,
     run_polyglot_benchmark, run_repomap_slicing_benchmark,
 };
+use chamfer_context::RepoIndex;
 use chamfer_core::{
-    ChangeRequestPayload, ControlCommand, DEFAULT_MAX_DREAM_RULE_TOKENS, EditFormatKind,
-    LedgerStore, LlmProvider, ModelPickerItem, SandboxBackend, SessionEvent, SpecContract,
-    SwarmManifest, ThinkingMode, encode_ndjson,
+    ChangeRequestPayload, ChatMessage, ControlCommand, DEFAULT_MAX_DREAM_RULE_TOKENS,
+    EditFormatKind, GenerateRequest, LedgerStore, LlmProvider, ModelPickerItem, SandboxBackend,
+    SessionEvent, SpecContract, SwarmManifest, ThinkingMode, encode_ndjson,
 };
 use chamfer_dream::{DreamConfig, run_dream_cycle};
 use chamfer_llm::{OllamaProvider, PricingRegistry, ProviderRouter};
 use chamfer_sandbox::{ContainerSandbox, NativeOsSandbox};
 use chamfer_swarm::{
     AgentRunRequest, CoordinatorBus, MigrationPlan, RuntimeDeps, auto_discover_migration_steps,
-    connect_ipc_client, run_checkpointed_migration, run_dag_swarm, run_race_swarm,
-    run_single_agent_pipeline, run_spec_tdd_pipeline,
+    connect_ipc_client, is_folder_inquiry_prompt, run_checkpointed_migration, run_dag_swarm,
+    run_race_swarm, run_single_agent_pipeline, run_spec_tdd_pipeline,
 };
 use chamfer_tui::{MultiWindowApp, run_interactive_tui, spawn_popout_os_window};
 use chamfer_vcs::{
@@ -25,6 +26,7 @@ use chamfer_vcs::{
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use eval_proxy::{EvalProxyState, run_eval_proxy_server};
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -861,6 +863,14 @@ async fn cmd_interactive_workspace(
         topology: "interactive".into(),
         repo_root: repo_root.display().to_string(),
     });
+    bus.publish(SessionEvent::AgentSpawned {
+        agent_id: "coordinator".into(),
+        role: "Main Coordinator".into(),
+        model: initial_model.to_string(),
+        worktree_path: repo_root.display().to_string(),
+        branch: "main".into(),
+        token_budget: 8192,
+    });
 
     let deps = Arc::new(RuntimeDeps {
         worktrees: worktrees.clone(),
@@ -886,7 +896,9 @@ async fn cmd_interactive_workspace(
     let mut active_model = initial_model.to_string();
     let mut auto_apply = initial_auto_apply;
     let mut task_counter = 0u32;
+    let mut swarm_worker_counter = 0u32;
     let mut last_agent_id: Option<String> = None;
+    let busy_agents: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
 
     let supervisor = tokio::spawn(async move {
         while let Ok(cmd) = ctrl_rx.recv().await {
@@ -904,15 +916,64 @@ async fn cmd_interactive_workspace(
                         });
                     });
                 }
+                ControlCommand::CreateTaskWindow { label } => {
+                    task_counter += 1;
+                    let agent_id = label.unwrap_or_else(|| format!("task-{task_counter}"));
+                    last_agent_id = Some(agent_id.clone());
+                    match deps_sup
+                        .worktrees
+                        .open_or_create_worktree(&sid_sup, &agent_id, None, true)
+                    {
+                        Ok(wt) => {
+                            deps_sup.bus.publish(SessionEvent::AgentSpawned {
+                                agent_id: agent_id.clone(),
+                                role: "Manual Task".into(),
+                                model: active_model.clone(),
+                                worktree_path: wt.path.display().to_string(),
+                                branch: wt.branch,
+                                token_budget: 8192,
+                            });
+                            deps_sup.bus.publish(SessionEvent::StreamContent {
+                                agent_id: "coordinator".into(),
+                                delta: format!(
+                                    "• [Coordinator] Opened manual task window '{agent_id}' ({active_model})\n"
+                                ),
+                            });
+                            deps_sup.bus.publish(SessionEvent::StatusMessage {
+                                message: format!(
+                                    "Opened & targeted '{agent_id}' — type your prompt below to work directly in '{agent_id}'"
+                                ),
+                            });
+                        }
+                        Err(e) => {
+                            deps_sup.bus.publish(SessionEvent::StatusMessage {
+                                message: format!("Failed creating worktree for '{agent_id}': {e}"),
+                            });
+                        }
+                    }
+                }
                 ControlCommand::ApplyAgentWorktree { agent_id } => {
+                    let effective_id = if agent_id == "coordinator" {
+                        match last_agent_id.clone() {
+                            Some(last) => last,
+                            None => {
+                                deps_sup.bus.publish(SessionEvent::StatusMessage {
+                                    message: "Click a task window (e.g. task-1) or run a coding task first to apply its patch".into(),
+                                });
+                                continue;
+                            }
+                        }
+                    } else {
+                        agent_id
+                    };
                     let wt_path = deps_sup
                         .worktrees
                         .worktrees_base()
                         .join(&sid_sup)
-                        .join(&agent_id);
+                        .join(&effective_id);
                     if !wt_path.exists() {
                         deps_sup.bus.publish(SessionEvent::StatusMessage {
-                            message: format!("Worktree for '{agent_id}' not found on disk"),
+                            message: format!("Worktree for '{effective_id}' not found on disk"),
                         });
                         continue;
                     }
@@ -922,8 +983,8 @@ async fn cmd_interactive_workspace(
                         .unwrap_or_else(|_| "HEAD".into());
                     let handle = WorktreeHandle {
                         session_id: sid_sup.clone(),
-                        agent_id: agent_id.clone(),
-                        branch: format!("chamfer/{sid_sup}/{agent_id}"),
+                        agent_id: effective_id.clone(),
+                        branch: format!("chamfer/{sid_sup}/{effective_id}"),
                         path: wt_path,
                         base_commit: base,
                     };
@@ -931,14 +992,14 @@ async fn cmd_interactive_workspace(
                         Ok(files) if files.is_empty() => {
                             deps_sup.bus.publish(SessionEvent::StatusMessage {
                                 message: format!(
-                                    "No modified files to apply from '{agent_id}' (already applied or empty diff)"
+                                    "No modified files to apply from '{effective_id}' (already applied or empty diff)"
                                 ),
                             });
                         }
                         Ok(files) => {
                             deps_sup.bus.publish(SessionEvent::StatusMessage {
                                 message: format!(
-                                    "Applied {} file(s) from '{agent_id}' onto folder: {}",
+                                    "Applied {} file(s) from '{effective_id}' onto folder: {}",
                                     files.len(),
                                     files.join(", ")
                                 ),
@@ -946,12 +1007,15 @@ async fn cmd_interactive_workspace(
                         }
                         Err(e) => {
                             deps_sup.bus.publish(SessionEvent::StatusMessage {
-                                message: format!("Apply failed for '{agent_id}': {e}"),
+                                message: format!("Apply failed for '{effective_id}': {e}"),
                             });
                         }
                     }
                 }
-                ControlCommand::SubmitTask { prompt } => {
+                ControlCommand::SubmitTask {
+                    prompt,
+                    target_agent_id,
+                } => {
                     let trimmed = prompt.trim();
                     if trimmed.is_empty() {
                         continue;
@@ -1016,10 +1080,14 @@ async fn cmd_interactive_workspace(
                     }
 
                     if let Some(arg) = trimmed.strip_prefix("/apply") {
-                        let target_agent = if arg.trim().is_empty() {
-                            last_agent_id.clone()
-                        } else {
+                        let target_agent = if !arg.trim().is_empty() {
                             Some(arg.trim().to_string())
+                        } else if let Some(ref sel) = target_agent_id
+                            && sel != "coordinator"
+                        {
+                            Some(sel.clone())
+                        } else {
+                            last_agent_id.clone()
                         };
                         if let Some(aid) = target_agent {
                             deps_sup
@@ -1117,6 +1185,13 @@ async fn cmd_interactive_workspace(
                         } else {
                             vec!["ollama/qwen3.5:4b".into(), "ollama/qwen3.5:9b".into()]
                         };
+                        deps_sup.bus.publish(SessionEvent::StreamContent {
+                            agent_id: "coordinator".into(),
+                            delta: format!(
+                                "• [Coordinator → Race ({})] {race_prompt}\n",
+                                contenders.join(" vs ")
+                            ),
+                        });
                         let deps_r = deps_sup.clone();
                         let router_r = router_sup.clone();
                         let sid_r = sid_sup.clone();
@@ -1163,15 +1238,168 @@ async fn cmd_interactive_workspace(
                         continue;
                     }
 
-                    // Standard single/cascade agent task -> spawns a new window concurrently!
-                    task_counter += 1;
-                    let agent_id = format!("task-{task_counter}");
-                    last_agent_id = Some(agent_id.clone());
-                    let (clean_prompt, pins) = parse_inline_file_pins(trimmed);
+                    if let Some(swarm_rest) = trimmed.strip_prefix("/swarm") {
+                        let swarm_goal = swarm_rest.trim().to_string();
+                        if swarm_goal.is_empty() {
+                            deps_sup.bus.publish(SessionEvent::StatusMessage {
+                                message: "Usage: /swarm <goal>  (or separate explicit parallel tasks with ';')".into(),
+                            });
+                            continue;
+                        }
+                        let (primary_model, llm, cascade_chain) =
+                            match resolve_model_or_cascade(&router_sup, &active_model, &[]) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    deps_sup.bus.publish(SessionEvent::StatusMessage {
+                                        message: format!("Model error: {e}"),
+                                    });
+                                    continue;
+                                }
+                            };
+                        let explicit_parts: Vec<String> = swarm_goal
+                            .split(';')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .collect();
+                        let base_worker_idx = swarm_worker_counter;
+                        swarm_worker_counter += 4;
+                        let deps_sw = deps_sup.clone();
+                        let sid_sw = sid_sup.clone();
+                        let apply_sw = auto_apply;
+                        let model_label = active_model.clone();
+                        deps_sup.bus.publish(SessionEvent::StatusMessage {
+                            message: format!(
+                                "Coordinator decomposing '/swarm' across parallel worker windows ({model_label})..."
+                            ),
+                        });
+                        tokio::spawn(async move {
+                            let subtasks = if explicit_parts.len() >= 2 {
+                                explicit_parts
+                            } else {
+                                decompose_swarm_subtasks(
+                                    deps_sw.worktrees.repo_root(),
+                                    &primary_model,
+                                    llm.clone(),
+                                    &swarm_goal,
+                                )
+                                .await
+                            };
+                            let mut plan_log = format!(
+                                "• [Coordinator Swarm] Dispatching {} parallel worker window(s):\n",
+                                subtasks.len()
+                            );
+                            let mut worker_specs = Vec::new();
+                            for (offset, sub) in subtasks.into_iter().take(4).enumerate() {
+                                let wid =
+                                    format!("worker-{}", base_worker_idx + (offset as u32) + 1);
+                                plan_log.push_str(&format!("  - {wid}: {sub}\n"));
+                                worker_specs.push((wid, sub));
+                            }
+                            deps_sw.bus.publish(SessionEvent::StreamContent {
+                                agent_id: "coordinator".into(),
+                                delta: plan_log,
+                            });
+                            for (wid, sub) in worker_specs {
+                                let (clean_sub, pins) = parse_inline_file_pins(&sub);
+                                let deps_w = deps_sw.clone();
+                                let llm_w = llm.clone();
+                                let sid_w = sid_sw.clone();
+                                let p_model = primary_model.clone();
+                                let casc = cascade_chain.clone();
+                                tokio::spawn(async move {
+                                    let req = AgentRunRequest {
+                                        session_id: sid_w,
+                                        agent_id: wid.clone(),
+                                        role: "Swarm Worker".into(),
+                                        model_spec: p_model,
+                                        cascade_chain: casc,
+                                        task_prompt: clean_sub,
+                                        explicit_files: pins,
+                                        max_input_token_budget: 8192,
+                                        max_retries: 1,
+                                        verify_enabled: true,
+                                        lock_tests: true,
+                                        auto_apply_to_main: apply_sw,
+                                        ..Default::default()
+                                    };
+                                    if let Err(e) =
+                                        run_single_agent_pipeline(&deps_w, llm_w, req).await
+                                    {
+                                        deps_w.bus.publish(SessionEvent::StatusMessage {
+                                            message: format!("Swarm window '{wid}' error: {e}"),
+                                        });
+                                    }
+                                });
+                            }
+                        });
+                        continue;
+                    }
+
+                    // Determine whether user explicitly asked for `/new <task>` or targeted `coordinator` vs a specific task window
+                    let (force_new_window, raw_body) = match trimmed.strip_prefix("/new ") {
+                        Some(rest) if !rest.trim().is_empty() => (true, rest.trim()),
+                        _ => (false, trimmed),
+                    };
+
+                    let (clean_prompt, pins) = parse_inline_file_pins(raw_body);
+                    let probe_req = AgentRunRequest {
+                        task_prompt: clean_prompt.clone(),
+                        explicit_files: pins.clone(),
+                        ..Default::default()
+                    };
+                    let is_inquiry = is_folder_inquiry_prompt(&probe_req);
+
+                    let selected_target = target_agent_id.unwrap_or_else(|| "coordinator".into());
+                    let (exec_agent_id, role_label, reuse_existing_worktree) = if force_new_window {
+                        task_counter += 1;
+                        let id = format!("task-{task_counter}");
+                        last_agent_id = Some(id.clone());
+                        deps_sup.bus.publish(SessionEvent::StreamContent {
+                            agent_id: "coordinator".into(),
+                            delta: format!("• [Coordinator → {id}] Opened & started: {raw_body}\n"),
+                        });
+                        (id, "Manual Task", false)
+                    } else if selected_target == "coordinator" {
+                        if is_inquiry {
+                            // Read-only folder questions on `coordinator` stream directly inside `coordinator`
+                            ("coordinator".to_string(), "Main Coordinator", false)
+                        } else {
+                            // Coding tasks typed on `coordinator` push to a new child worker window!
+                            task_counter += 1;
+                            let id = format!("task-{task_counter}");
+                            last_agent_id = Some(id.clone());
+                            deps_sup.bus.publish(SessionEvent::StreamContent {
+                                agent_id: "coordinator".into(),
+                                delta: format!(
+                                    "• [Coordinator → {id}] Dispatched task: {raw_body}\n"
+                                ),
+                            });
+                            (id, "Worker Task", false)
+                        }
+                    } else {
+                        // Direct input into a clicked / focused task window (`task-1`, `worker-1`, ...)!
+                        last_agent_id = Some(selected_target.clone());
+                        (selected_target, "Interactive Coder", true)
+                    };
+
+                    {
+                        let mut guard = busy_agents.lock().unwrap();
+                        if !guard.insert(exec_agent_id.clone()) {
+                            deps_sup.bus.publish(SessionEvent::StatusMessage {
+                                message: format!(
+                                    "Window '{exec_agent_id}' is busy running a turn — wait for completion, or click 'coordinator' / '[+ New Task]' to run in parallel"
+                                ),
+                            });
+                            continue;
+                        }
+                    }
+
                     let (primary_model, llm, cascade_chain) =
                         match resolve_model_or_cascade(&router_sup, &active_model, &[]) {
                             Ok(r) => r,
                             Err(e) => {
+                                busy_agents.lock().unwrap().remove(&exec_agent_id);
                                 deps_sup.bus.publish(SessionEvent::StatusMessage {
                                     message: format!("Model error: {e}"),
                                 });
@@ -1182,16 +1410,25 @@ async fn cmd_interactive_workspace(
                     let deps_t = deps_sup.clone();
                     let sid_t = sid_sup.clone();
                     let apply_t = auto_apply;
+                    let busy_t = busy_agents.clone();
                     deps_sup.bus.publish(SessionEvent::StatusMessage {
-                        message: format!(
-                            "Spawned window '{agent_id}' ({active_model}) — press [w] to pop out OS window, [Enter/n] to add parallel task"
-                        ),
+                        message: if exec_agent_id == "coordinator" {
+                            format!("Coordinator inspecting workspace ({active_model})...")
+                        } else if reuse_existing_worktree {
+                            format!(
+                                "Sent prompt directly to '{exec_agent_id}' ({active_model}) — reusing '{exec_agent_id}' worktree"
+                            )
+                        } else {
+                            format!(
+                                "Coordinator dispatched '{exec_agent_id}' ({active_model}) — click any window to target it directly, or type next task to spawn another"
+                            )
+                        },
                     });
                     tokio::spawn(async move {
                         let req = AgentRunRequest {
                             session_id: sid_t,
-                            agent_id: agent_id.clone(),
-                            role: "Interactive Coder".into(),
+                            agent_id: exec_agent_id.clone(),
+                            role: role_label.into(),
                             model_spec: primary_model,
                             cascade_chain,
                             task_prompt: clean_prompt,
@@ -1204,26 +1441,29 @@ async fn cmd_interactive_workspace(
                             verify_command_override: None,
                             lock_tests: true,
                             auto_apply_to_main: apply_t,
+                            reuse_existing_worktree,
                             thinking_override: None,
                             ..Default::default()
                         };
-                        match run_single_agent_pipeline(&deps_t, llm, req).await {
+                        let run_res = run_single_agent_pipeline(&deps_t, llm, req).await;
+                        busy_t.lock().unwrap().remove(&exec_agent_id);
+                        match run_res {
                             Ok(res) => {
                                 let applied_note = if res.receipt.status == "answered" {
-                                    " — use [j/k] or arrows to scroll answer, [Enter/n] to ask or edit next".into()
+                                    " — scroll with mouse wheel or [j/k]; click any window to target next prompt".into()
                                 } else if apply_t && res.receipt.status == "passed" {
                                     format!(
                                         " & applied [{}] to folder",
                                         res.receipt.files_changed.join(", ")
                                     )
                                 } else if !res.receipt.files_changed.is_empty() {
-                                    " (press [a] to apply patch to folder)".into()
+                                    " (click window & press [a] or /apply to apply patch)".into()
                                 } else {
                                     String::new()
                                 };
                                 deps_t.bus.publish(SessionEvent::StatusMessage {
                                     message: format!(
-                                        "Window '{agent_id}' {} ({} in / {} out tok){applied_note}",
+                                        "Window '{exec_agent_id}' {} ({} in / {} out tok){applied_note}",
                                         res.receipt.status,
                                         res.receipt.tokens.input_tokens,
                                         res.receipt.tokens.total_output_tokens()
@@ -1232,7 +1472,7 @@ async fn cmd_interactive_workspace(
                             }
                             Err(e) => {
                                 deps_t.bus.publish(SessionEvent::StatusMessage {
-                                    message: format!("Window '{agent_id}' error: {e}"),
+                                    message: format!("Window '{exec_agent_id}' error: {e}"),
                                 });
                             }
                         }
@@ -1248,6 +1488,57 @@ async fn cmd_interactive_workspace(
     supervisor.abort();
     let _ = std::fs::remove_file(&sock);
     tui_res
+}
+
+async fn decompose_swarm_subtasks(
+    repo_root: &Path,
+    model_spec: &str,
+    llm: Arc<dyn LlmProvider>,
+    goal: &str,
+) -> Vec<String> {
+    let files_summary = RepoIndex::build(repo_root)
+        .map(|idx| {
+            idx.files
+                .keys()
+                .take(45)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+
+    let req = GenerateRequest {
+        model: model_spec.to_string(),
+        messages: vec![
+            ChatMessage::system(
+                "You are Chamfer's Main Coordinator. Split the user's coding goal into 2 or 3 independent, file-scoped parallel subtasks. Output ONLY lines starting with `SUBTASK: <concise coding task mentioning @file if obvious>`.",
+            ),
+            ChatMessage::user(format!("WORKSPACE_FILES: [{files_summary}]\nGOAL: {goal}")),
+        ],
+        temperature: 0.1,
+        num_ctx: 8192,
+        max_output_tokens: Some(256),
+        thinking: ThinkingMode::Off,
+    };
+
+    if let Ok(resp) = llm.generate(req).await {
+        let parsed: Vec<String> = resp
+            .content
+            .lines()
+            .filter_map(|l| {
+                let tr = l.trim().trim_start_matches(['-', '*', '•']).trim();
+                tr.strip_prefix("SUBTASK:")
+                    .or_else(|| tr.strip_prefix("Subtask:"))
+                    .map(|s| s.trim().to_string())
+            })
+            .filter(|s| !s.is_empty())
+            .take(3)
+            .collect();
+        if parsed.len() >= 2 {
+            return parsed;
+        }
+    }
+    vec![goal.to_string()]
 }
 
 async fn discover_interactive_model_catalog(

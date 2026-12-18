@@ -3,7 +3,7 @@ name: chamfer-codegen
 description: Delegate bounded single-file or multi-file code generation, bug fixes, and refactors to the Chamfer Rust engine for minimal token consumption, kernel-sandboxed unit-test verification, and isolated Git worktree safety.
 license: MIT OR Apache-2.0
 metadata:
-  version: "0.1.0"
+  version: "0.3.0"
   binary: chamfer
 ---
 
@@ -14,10 +14,20 @@ Use `chamfer exec` whenever you need to write, modify, or refactor source files 
 ## Headless Invocation for Agents & Scripts
 
 ```bash
+# Single model (local Ollama or cloud Gemini / DeepSeek / Anthropic / OpenRouter)
 chamfer exec \
   --prompt "Implement exponential backoff in RetryPolicy::next_delay" \
   --files src/retry.rs \
   --model ollama/qwen3.5:9b \
+  --verify \
+  --apply \
+  --output json
+
+# Speculative Model Cascade: fast Turn-0 tier -> stronger local or cloud escalation only on test failure
+chamfer exec \
+  --prompt "Implement exponential backoff in RetryPolicy::next_delay" \
+  --files src/retry.rs \
+  --cascade ollama/qwen3.5:4b,ollama/qwen3.5:9b \
   --verify \
   --apply \
   --output json

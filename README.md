@@ -83,6 +83,46 @@ cargo build --release --bin chamfer --bin chamfer-dreamd
 ./target/release/chamfer ledger turns
 ```
 
+## Cloud, Free-Tier & Hybrid Local→Cloud `--cascade` Setup
+
+Chamfer supports **100% offline Ollama** (`ollama/...`), **Google Gemini** (`gemini/...`, including new `AQ.` Auth Keys), **OpenRouter** (`openrouter/...`, including `:free` models), **DeepSeek** (`deepseek/...`), **Anthropic** (`anthropic/...`), and **OpenAI-compatible** endpoints (`openai/...`, `vllm/...`, `llamacpp/...`, GitHub Models, Groq).
+
+Keys can be passed via standard environment variables (`GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`) **or** stored once outside Git in `~/.config/chamfer/<provider>_api_key` (`chmod 600`) with zero shell `export` needed:
+
+```bash
+# Save a Gemini or OpenRouter key once outside Git (owner-only 0600 permissions)
+mkdir -p ~/.config/chamfer
+(umask 077 && printf '%s' 'YOUR_KEY' > ~/.config/chamfer/gemini_api_key)
+
+# List both local Ollama MLX/GGUF models and live authenticated Gemini models
+./target/release/chamfer models
+
+# Direct online generation (e.g. Google Gemini 3.8 Flash via `gemini-flash-latest`)
+./target/release/chamfer run "Implement feature" --model gemini/gemini-flash-latest
+
+# Hybrid Local -> Cloud Cascade: local 9B tries Turn 0 ($0.00); escalates to Gemini/DeepSeek ONLY on failure!
+./target/release/chamfer exec \
+  --prompt "Fix edge case" \
+  --cascade ollama/qwen3.5:9b,gemini/gemini-flash-latest \
+  --verify-cmd "pytest -q" \
+  --output json
+```
+
+Because Chamfer averages **~4.8k–12k tokens** and **~1.15 API requests per task**, an entire 25-task `BigCodeBench-Hard` or 12-repo `SWE-bench Verified` evaluation costs **`$0.00` on Free Tiers** or **`~$0.04–$0.07` total** on paid DeepSeek / Qwen3-Coder / Gemini Flash / GPT-4.1-mini APIs.
+
+## How Chamfer Compares Against Other Agentic Harnesses
+
+| Dimension | `Claude Code` | `OpenHands` (`CodeAct`) | `Aider` | `SWE-agent` | **`Chamfer v0.3` (Rust)** |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **System Prompt + Tool Schema Tax** | `15,000 – 31,000+` tok | `6,000 – 14,000` tok | `2,500 – 5,000` tok | `1,500 – 7,000` tok | **`63 – 96` tok (`160×–490×` smaller, `0` JSON tools)** |
+| **Avg Total Tokens / `SWE-bench` Issue** | `1,000,000 – 3,000,000+` | `1,000,000 – 2,500,000` | `800,000+` | `500,000 – 1,200,000` | **`11,992` tok (`83×–250×` fewer tokens)** |
+| **LLM API Requests / Task** | `20 – 60+` tool turns | `25 – 80+` bash turns | `2 – 8` chat turns | `15 – 45` bash turns | **`1.0 – 2.1` stateless micro-turns (`~1.15` on Polyglot; fits `20 RPD` Free Tiers)** |
+| **Turn Scaling Across Long Horizons** | Quadratic $O(N^2)$ | Quadratic $O(N^2)$ | Growing chat | Growing trajectory | **Stateless $O(1)$ per turn (`< 6.6k` peak migration wave)** |
+| **Blind Fault Localization (`2,500+` files)** | Multi-turn `grep`/`bash` | Multi-turn `bash` | RepoMap + chat | Multi-turn `find` | **Zero-tool Tree-sitter PageRank (`58.3%–75.0%` exact gold file)** |
+| **Verification Sandbox** | Optional OS sandbox | Docker daemon | Host shell | Docker container | **Zero-daemon OS kernel sandbox (Seatbelt / Landlock) + Read-Only `.git` & tests** |
+| **Multi-Agent Visibility** | Terminal / `tmux` | Web UI | Single CLI stream | Single CLI log | **Built-in 60fps Ratatui BSP TUI + Native OS Pop-Out Windows + Raw Wire Inspector** |
+| **Self-Improvement ("Dreaming")** | Manual `CLAUDE.md` | None built-in | Manual rules | None built-in | **Auto-triggered `chamfer-dreamd` (`0% → 100%` held-out A/B, `<= 200`-tok cap + `revert`)** |
+
 ## Empirical Benchmarks & Competitive Comparisons
 
 See **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for full methodology, static code-quality scoring (`cargo clippy`, `ruff`, McCabe Cyclomatic Complexity), zero-overfitting fast development validation, multi-model local evaluations (`ollama/qwen3.5:4b → qwen3.5:9b` Speculative Cascade, `ollama/qwen3.5:9b`, Xiaomi `ollama/mimo-v2.6:9b`, Google `ollama/gemma4:e4b`, and Raw Ollama), comparisons against **published leaderboards & SWE-bench harness token studies**, and Chamfer's **`v0.1 → v0.2 → v0.3` benchmark-driven upgrades**:
@@ -96,12 +136,13 @@ See **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for full methodology, static co
 - **4-Model Local MLX Tournament Race (`eval/run_swarm_race_bench.py` / `chamfer swarm race`):** Pitting `qwen3.5:4b`, `qwen3.5:9b`, Xiaomi `mimo-v2.6:9b`, and Google `gemma4:e4b` solved **`75.0%` (`3/4`)** of tasks with `0` unified-memory swap thrashing, crowning `qwen3.5:4b` (`3.97 GB`) winner on `2/3` solved tasks in **`932–992` tokens** (`4.6×` fewer tokens than `9B`).
 
 ```bash
-# Run built-in RepoMap, BigCodeBench-Hard, Aider Polyglot, SWE-bench Verified, & CRUST-Bench suites
+# Run Zero-Overfitting Fast Dev Cycle, RepoMap, BigCodeBench-Hard, Aider Polyglot, SWE-bench Verified, & CRUST-Bench
+eval/.venv/bin/python eval/run_fast_dev_cycle.py
 ./target/release/chamfer bench repomap
-eval/.venv/bin/python eval/run_bigcodebench_hard.py --model qwen3.5:9b --limit 25
-./target/release/chamfer bench polyglot --model ollama/qwen3.5:9b --languages rust,python --limit-per-lang 12
-eval/.venv/bin/python eval/run_swebench_verified.py --model ollama/qwen3.5:9b --limit 8
-./target/release/chamfer bench crust --model ollama/qwen3.5:9b --projects libbeaufort,CircularBuffer,bitset,chtrie
+eval/.venv/bin/python eval/run_bigcodebench_hard.py --model-tag ollama/qwen3.5:4b,ollama/qwen3.5:9b --limit 25 --ab-limit 0 --use-exec
+./target/release/chamfer bench polyglot --model gemini/gemini-flash-latest --languages rust,python --limit-per-lang 3
+eval/.venv/bin/python eval/run_swebench_verified.py --model ollama/qwen3.5:9b --limit 12
+./target/release/chamfer bench crust --model ollama/qwen3.5:9b --projects leftpad,libbeaufort,CircularBuffer,bitset,chtrie
 ```
 
 ## Evaluating with `EleutherAI/lm-evaluation-harness`

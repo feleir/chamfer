@@ -5,7 +5,7 @@ use chamfer_core::{
     AgentStage, ControlCommand, SessionEvent, TokenBreakdown, TokenUsage, VerificationSummary,
 };
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind},
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -64,6 +64,12 @@ pub struct MultiWindowApp {
     pub filter_agent: Option<String>,
     pub socket_path: Option<PathBuf>,
     pub should_quit: bool,
+    pub interactive_mode: bool,
+    pub input_focused: bool,
+    pub prompt_buffer: String,
+    pub repo_label: String,
+    pub active_model_label: String,
+    pub auto_apply: bool,
 }
 
 impl MultiWindowApp {
@@ -76,10 +82,43 @@ impl MultiWindowApp {
             layout_mode: WindowLayoutMode::BspGrid,
             modal: ActiveModal::None,
             dream_logs: Vec::new(),
-            status_toast: "Press [l] layout, [z] zoom, [i] raw wire I/O, [d] dream log, [w] pop-out OS window, [a] approve, [q] quit".into(),
+            status_toast: "Press [l] layout, [z] zoom, [i] raw wire I/O, [d] dream log, [w] pop-out OS window, [a] apply/approve, [q] quit".into(),
             filter_agent,
             socket_path,
             should_quit: false,
+            interactive_mode: false,
+            input_focused: false,
+            prompt_buffer: String::new(),
+            repo_label: String::new(),
+            active_model_label: String::new(),
+            auto_apply: false,
+        }
+    }
+
+    pub fn new_interactive(
+        repo_label: String,
+        active_model_label: String,
+        auto_apply: bool,
+        socket_path: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            session_id: "interactive".into(),
+            topology: "workspace".into(),
+            panes: Vec::new(),
+            focused_idx: 0,
+            layout_mode: WindowLayoutMode::BspGrid,
+            modal: ActiveModal::None,
+            dream_logs: Vec::new(),
+            status_toast: "Ready — type a coding task below and press [Enter] (or [Esc] for window keys, [q] / [/quit] to exit)".into(),
+            filter_agent: None,
+            socket_path,
+            should_quit: false,
+            interactive_mode: true,
+            input_focused: true,
+            prompt_buffer: String::new(),
+            repo_label,
+            active_model_label,
+            auto_apply,
         }
     }
 
@@ -88,10 +127,13 @@ impl MultiWindowApp {
             SessionEvent::SessionStarted {
                 session_id,
                 topology,
-                ..
+                repo_root,
             } => {
                 self.session_id = session_id;
                 self.topology = topology;
+                if self.repo_label.is_empty() {
+                    self.repo_label = repo_root;
+                }
             }
             SessionEvent::AgentSpawned {
                 agent_id,
@@ -126,6 +168,9 @@ impl MultiWindowApp {
                         verification: None,
                         scroll_offset: 0,
                     });
+                    if self.interactive_mode {
+                        self.focused_idx = self.panes.len() - 1;
+                    }
                 }
             }
             SessionEvent::AgentStageChanged { agent_id, stage } => {
@@ -211,6 +256,13 @@ impl MultiWindowApp {
                     "[{journal_id}] ({pass_name}) delta={token_delta_est} tok: {summary}"
                 ));
             }
+            SessionEvent::StatusMessage { message } => {
+                self.status_toast = message;
+            }
+            SessionEvent::WorkspaceConfigUpdated { model, auto_apply } => {
+                self.active_model_label = model;
+                self.auto_apply = auto_apply;
+            }
         }
     }
 
@@ -227,18 +279,35 @@ impl MultiWindowApp {
     }
 
     pub fn render(&self, frame: &mut Frame<'_>) {
-        let outer = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(2),
-                Constraint::Min(8),
-                Constraint::Length(1),
-            ])
-            .split(frame.area());
+        if self.interactive_mode {
+            let outer = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(2),
+                    Constraint::Min(8),
+                    Constraint::Length(3),
+                    Constraint::Length(1),
+                ])
+                .split(frame.area());
 
-        self.render_top_bar(frame, outer[0]);
-        self.render_agent_windows(frame, outer[1]);
-        self.render_bottom_bar(frame, outer[2]);
+            self.render_top_bar(frame, outer[0]);
+            self.render_agent_windows(frame, outer[1]);
+            self.render_prompt_bar(frame, outer[2]);
+            self.render_bottom_bar(frame, outer[3]);
+        } else {
+            let outer = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(2),
+                    Constraint::Min(8),
+                    Constraint::Length(1),
+                ])
+                .split(frame.area());
+
+            self.render_top_bar(frame, outer[0]);
+            self.render_agent_windows(frame, outer[1]);
+            self.render_bottom_bar(frame, outer[2]);
+        }
 
         match &self.modal {
             ActiveModal::None => {}
@@ -250,6 +319,16 @@ impl MultiWindowApp {
 
     fn render_top_bar(&self, frame: &mut Frame<'_>, area: Rect) {
         let tot = self.cumulative_session_usage();
+        let extra_cfg = if self.interactive_mode {
+            format!(
+                " | Repo: {} | Model: {} | Auto-Apply: {}",
+                self.repo_label,
+                self.active_model_label,
+                if self.auto_apply { "ON" } else { "OFF" }
+            )
+        } else {
+            String::new()
+        };
         let line1 = Line::from(vec![
             Span::styled(
                 " CHAMFER ",
@@ -259,11 +338,12 @@ impl MultiWindowApp {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(format!(
-                " Session: {} ({}) | Layout: {} | Windows: {} ",
+                " Session: {} ({}) | Layout: {} | Windows: {}{} ",
                 self.session_id,
                 self.topology,
                 self.layout_mode.label(),
-                self.panes.len()
+                self.panes.len(),
+                extra_cfg
             )),
         ]);
         let line2 = Line::from(vec![
@@ -289,10 +369,79 @@ impl MultiWindowApp {
 
     fn render_agent_windows(&self, frame: &mut Frame<'_>, area: Rect) {
         if self.panes.is_empty() {
-            let block = Block::default()
-                .title(" Waiting for Chamfer Agents... ")
-                .borders(Borders::ALL);
-            frame.render_widget(block, area);
+            if self.interactive_mode {
+                let welcome = vec![
+                    Line::raw(""),
+                    Line::styled(
+                        "  Chamfer Multi-Window Interactive Workspace (No tmux Required)",
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Line::raw(format!("  Working Folder : {}", self.repo_label)),
+                    Line::raw(format!("  Active Model   : {}", self.active_model_label)),
+                    Line::raw(format!(
+                        "  Auto-Apply     : {} (verified patches write to your folder automatically; or press [a] on any window)",
+                        if self.auto_apply { "ON" } else { "OFF" }
+                    )),
+                    Line::raw(""),
+                    Line::styled(
+                        "  Interactive Prompt Commands (type in the box below and press [Enter]):",
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Line::raw(
+                        "    <any task>                 Spawn a sandboxed Git-worktree agent window (launch several in parallel!)",
+                    ),
+                    Line::raw(
+                        "    Refactor @src/lib.rs ...   Pin specific target files inline with @path",
+                    ),
+                    Line::raw(
+                        "    /race <task>               Race multiple models side-by-side in parallel tiled windows",
+                    ),
+                    Line::raw(
+                        "    /model <spec>              Switch model or cascade (e.g. ollama/qwen3.5:9b or gemini/gemini-flash-lite-latest)",
+                    ),
+                    Line::raw(
+                        "    /apply                     Apply focused window's worktree diff onto your working folder",
+                    ),
+                    Line::raw(
+                        "    /autoapply                 Toggle automatic apply on verified pass",
+                    ),
+                    Line::raw(
+                        "    /dream                     Run offline NREM Dream rule consolidation in background",
+                    ),
+                    Line::raw("    /quit                      Exit Chamfer"),
+                    Line::raw(""),
+                    Line::styled(
+                        "  Window Manager Keys (press [Esc] when typing to use single-key shortcuts, [Enter] or [n] to type again):",
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Line::raw(
+                        "    [Tab / 1-9] Focus Window  | [l] BSP / Columns / Stack  | [z] Zoom Focused Window | [j / k] Scroll Diff",
+                    ),
+                    Line::raw(
+                        "    [w] Pop Out Native OS Terminal Window  | [a] Apply Window Patch  | [i] Raw HTTP Wire I/O  | [d] Dream Log  | [q] Quit",
+                    ),
+                ];
+                let block = Paragraph::new(welcome)
+                    .block(
+                        Block::default()
+                            .title(" Chamfer Interactive Workspace ")
+                            .borders(Borders::ALL)
+                            .border_style(Style::default().fg(Color::DarkGray)),
+                    )
+                    .wrap(Wrap { trim: false });
+                frame.render_widget(block, area);
+            } else {
+                let block = Block::default()
+                    .title(" Waiting for Chamfer Agents... ")
+                    .borders(Borders::ALL);
+                frame.render_widget(block, area);
+            }
             return;
         }
 
@@ -387,6 +536,33 @@ impl MultiWindowApp {
                 .wrap(Wrap { trim: false });
             frame.render_widget(body, chunks[1]);
         }
+    }
+
+    fn render_prompt_bar(&self, frame: &mut Frame<'_>, area: Rect) {
+        let (border_color, title, content) = if self.input_focused {
+            (
+                Color::Cyan,
+                " Task Prompt ([Enter] spawn window | [/race <task>] race | [/model <m>] switch | [Esc] window keys) ",
+                format!(" > {}█", self.prompt_buffer),
+            )
+        } else {
+            (
+                Color::DarkGray,
+                " Task Prompt (press [Enter], [n], or [/] to type a new task — window keys active: [Tab/l/z/w/a/i/d/q]) ",
+                if self.prompt_buffer.is_empty() {
+                    " > (press [Enter] or [n] to launch another task window)".to_string()
+                } else {
+                    format!(" > {}", self.prompt_buffer)
+                },
+            )
+        };
+        let widget = Paragraph::new(content).block(
+            Block::default()
+                .title(title)
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(border_color)),
+        );
+        frame.render_widget(widget, area);
     }
 
     fn render_bottom_bar(&self, frame: &mut Frame<'_>, area: Rect) {
@@ -503,7 +679,7 @@ pub async fn run_interactive_tui(
                 && let Event::Key(key) = event::read()?
                 && key.kind == KeyEventKind::Press
             {
-                handle_keypress(&mut app, key.code, &control_tx).await;
+                handle_keypress(&mut app, key, &control_tx).await;
             }
         }
         Ok(())
@@ -518,9 +694,15 @@ pub async fn run_interactive_tui(
 
 async fn handle_keypress(
     app: &mut MultiWindowApp,
-    code: KeyCode,
+    key: KeyEvent,
     control_tx: &mpsc::Sender<ControlCommand>,
 ) {
+    let code = key.code;
+    if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char('c')) {
+        app.should_quit = true;
+        return;
+    }
+
     if let ActiveModal::SteerPrompt(ref mut buf) = app.modal {
         match code {
             KeyCode::Esc => app.modal = ActiveModal::None,
@@ -545,11 +727,70 @@ async fn handle_keypress(
         return;
     }
 
+    if app.interactive_mode && app.input_focused && app.modal == ActiveModal::None {
+        match code {
+            KeyCode::Esc => {
+                app.input_focused = false;
+                app.status_toast = "Window keys active: [Enter/n] new task, [Tab/1-9] focus, [l] layout, [z] zoom, [w] pop-out OS window, [a] apply, [i] wire, [d] dream, [q] quit".into();
+            }
+            KeyCode::Enter => {
+                let submitted = app.prompt_buffer.trim().to_string();
+                app.prompt_buffer.clear();
+                if submitted.is_empty() {
+                    return;
+                }
+                if matches!(submitted.as_str(), "/quit" | "/exit" | "/q") {
+                    app.should_quit = true;
+                    return;
+                }
+                let keep_input_focus = submitted.starts_with("/model")
+                    || submitted.starts_with("/autoapply")
+                    || submitted.starts_with("/apply")
+                    || submitted.starts_with("/dream");
+                let _ = control_tx
+                    .send(ControlCommand::SubmitTask { prompt: submitted })
+                    .await;
+                if !keep_input_focus {
+                    app.input_focused = false;
+                }
+            }
+            KeyCode::Backspace => {
+                app.prompt_buffer.pop();
+            }
+            KeyCode::Tab => {
+                if !app.panes.is_empty() {
+                    app.focused_idx = (app.focused_idx + 1) % app.panes.len();
+                }
+            }
+            KeyCode::Char(c) => {
+                app.prompt_buffer.push(c);
+            }
+            _ => {}
+        }
+        return;
+    }
+
     match code {
+        KeyCode::Enter | KeyCode::Char('n')
+            if app.interactive_mode && app.modal == ActiveModal::None =>
+        {
+            app.input_focused = true;
+            app.status_toast =
+                "Type your coding task (or /race, /model, /apply, /dream, /quit) and press [Enter]"
+                    .into();
+        }
+        KeyCode::Char('/') if app.interactive_mode && app.modal == ActiveModal::None => {
+            app.input_focused = true;
+            if app.prompt_buffer.is_empty() {
+                app.prompt_buffer.push('/');
+            }
+        }
         KeyCode::Char('q') => app.should_quit = true,
         KeyCode::Esc => {
             if app.modal != ActiveModal::None {
                 app.modal = ActiveModal::None;
+            } else if app.interactive_mode {
+                app.input_focused = true;
             } else {
                 app.should_quit = true;
             }
@@ -618,7 +859,15 @@ async fn handle_keypress(
                         agent_id: pane.agent_id.clone(),
                     })
                     .await;
-                app.status_toast = format!("Sent Approve signal to '{}'", pane.agent_id);
+                if app.interactive_mode {
+                    let _ = control_tx
+                        .send(ControlCommand::ApplyAgentWorktree {
+                            agent_id: pane.agent_id.clone(),
+                        })
+                        .await;
+                } else {
+                    app.status_toast = format!("Sent Approve signal to '{}'", pane.agent_id);
+                }
             }
         }
         KeyCode::Char('w') => {

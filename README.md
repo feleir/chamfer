@@ -53,8 +53,12 @@ cargo install --path crates/chamfer-dream
 # Option B: Build workspace release binaries in `./target/release/`
 cargo build --release --bin chamfer --bin chamfer-dreamd
 
-# Inspect local Ollama models (VRAM, MLX/GGUF runner, thinking support) & profiles
-./target/release/chamfer models
+# Interactive Multi-Window Workspace: just `cd` into ANY folder and run `chamfer`!
+cd /path/to/your/project
+chamfer
+
+# Inspect local Ollama models (VRAM, MLX/GGUF runner, thinking support) & live cloud profiles
+chamfer models
 
 # Run a surgical code-generation task in a sandboxed Git worktree
 ./target/release/chamfer run "Add saturating_mul helper and unit test" --model ollama/qwen3.5:9b

@@ -110,4 +110,30 @@ mod tests {
         assert!(args[1].contains("watch --socket"));
         assert!(args[1].contains("coder-2"));
     }
+
+    #[test]
+    fn interactive_workspace_renders_welcome_dashboard_and_prompt_bar() {
+        let backend = TestBackend::new(130, 38);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = MultiWindowApp::new_interactive(
+            "/Users/dev/my-app".into(),
+            "ollama/qwen3.5:4b,ollama/qwen3.5:9b".into(),
+            true,
+            None,
+        );
+        app.prompt_buffer = "Add retry backoff to @src/client.rs".into();
+
+        terminal.draw(|f| app.render(f)).unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains("Chamfer Multi-Window Interactive Workspace"));
+        assert!(rendered.contains("/Users/dev/my-app"));
+        assert!(rendered.contains("Task Prompt"));
+        assert!(rendered.contains("Add retry backoff to @src/client.rs"));
+    }
 }

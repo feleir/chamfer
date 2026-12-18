@@ -26,6 +26,7 @@ struct AgentControlSlot {
 pub struct CoordinatorBus {
     session_id: String,
     event_tx: broadcast::Sender<SessionEvent>,
+    control_tx: broadcast::Sender<ControlCommand>,
     history: Arc<Mutex<Vec<SessionEvent>>>,
     controls: Arc<Mutex<HashMap<String, AgentControlSlot>>>,
     aborted: Arc<Mutex<bool>>,
@@ -36,9 +37,11 @@ pub struct CoordinatorBus {
 impl CoordinatorBus {
     pub fn new(session_id: impl Into<String>, socket_path: Option<PathBuf>) -> Self {
         let (event_tx, _) = broadcast::channel(2048);
+        let (control_tx, _) = broadcast::channel(256);
         Self {
             session_id: session_id.into(),
             event_tx,
+            control_tx,
             history: Arc::new(Mutex::new(Vec::new())),
             controls: Arc::new(Mutex::new(HashMap::new())),
             aborted: Arc::new(Mutex::new(false)),
@@ -72,9 +75,16 @@ impl CoordinatorBus {
         (hist, rx)
     }
 
+    pub fn subscribe_controls(&self) -> broadcast::Receiver<ControlCommand> {
+        self.control_tx.subscribe()
+    }
+
     pub fn apply_control(&self, cmd: ControlCommand) {
+        let _ = self.control_tx.send(cmd.clone());
         match cmd {
-            ControlCommand::SubscribeSnapshot => {}
+            ControlCommand::SubscribeSnapshot
+            | ControlCommand::SubmitTask { .. }
+            | ControlCommand::ApplyAgentWorktree { .. } => {}
             ControlCommand::PauseAgent { agent_id } => {
                 let mut map = self.controls.lock().unwrap();
                 map.entry(agent_id).or_default().paused = true;

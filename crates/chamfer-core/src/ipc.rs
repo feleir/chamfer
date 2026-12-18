@@ -71,6 +71,13 @@ pub enum SessionEvent {
         summary: String,
         token_delta_est: i32,
     },
+    StatusMessage {
+        message: String,
+    },
+    WorkspaceConfigUpdated {
+        model: String,
+        auto_apply: bool,
+    },
 }
 
 /// Bidirectional user control commands sent from any TUI pane or pop-out OS window to the Coordinator.
@@ -83,6 +90,8 @@ pub enum ControlCommand {
     ApproveAgent { agent_id: String },
     RejectAndSteer { agent_id: String, note: String },
     SetBudget { agent_id: String, max_tokens: u32 },
+    SubmitTask { prompt: String },
+    ApplyAgentWorktree { agent_id: String },
     AbortSession,
 }
 

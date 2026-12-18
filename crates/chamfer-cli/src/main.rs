@@ -7,8 +7,9 @@ use chamfer_bench::{
     run_polyglot_benchmark, run_repomap_slicing_benchmark,
 };
 use chamfer_core::{
-    ChangeRequestPayload, DEFAULT_MAX_DREAM_RULE_TOKENS, EditFormatKind, LedgerStore, LlmProvider,
-    SandboxBackend, SpecContract, SwarmManifest, ThinkingMode, encode_ndjson,
+    ChangeRequestPayload, ControlCommand, DEFAULT_MAX_DREAM_RULE_TOKENS, EditFormatKind,
+    LedgerStore, LlmProvider, SandboxBackend, SessionEvent, SpecContract, SwarmManifest,
+    ThinkingMode, encode_ndjson,
 };
 use chamfer_dream::{DreamConfig, run_dream_cycle};
 use chamfer_llm::{OllamaProvider, PricingRegistry, ProviderRouter};
@@ -46,19 +47,38 @@ enum SandboxChoice {
 #[command(
     name = "chamfer",
     version,
-    about = "Chamfer: Ultra-low-token, kernel-sandboxed, pure code-generation agentic harness"
+    about = "Chamfer: Ultra-low-token, kernel-sandboxed, pure code-generation agentic harness (run `chamfer` with no subcommand for interactive multi-window TUI)"
 )]
 struct Cli {
-    /// Target Git repository directory
+    /// Target project/Git directory (defaults to current folder `.`)
     #[arg(long, global = true, default_value = ".")]
     repo: PathBuf,
 
+    /// Default model or speculative cascade for interactive workspace mode
+    #[arg(short, long, default_value = "ollama/qwen3.5:4b,ollama/qwen3.5:9b")]
+    model: String,
+
+    /// Disable automatic apply of verified patches in interactive workspace mode
+    #[arg(long)]
+    no_auto_apply: bool,
+
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Launch interactive multi-window TUI workspace on the target folder (default when no subcommand is given)
+    #[command(visible_alias = "tui")]
+    Ui {
+        /// Model or speculative cascade (`ollama/qwen3.5:4b,ollama/qwen3.5:9b`, `gemini/gemini-flash-lite-latest`, etc.)
+        #[arg(short, long, default_value = "ollama/qwen3.5:4b,ollama/qwen3.5:9b")]
+        model: String,
+        /// Disable automatic apply of verified patches onto working folder
+        #[arg(long)]
+        no_auto_apply: bool,
+    },
+
     /// Discover installed local Ollama models (VRAM/MLX/thinking caps) and configured model profiles
     Models,
 
@@ -510,7 +530,15 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
-    match cli.command {
+    let Some(command) = cli.command else {
+        return cmd_interactive_workspace(&cli.repo, &cli.model, !cli.no_auto_apply).await;
+    };
+
+    match command {
+        Commands::Ui {
+            model,
+            no_auto_apply,
+        } => cmd_interactive_workspace(&cli.repo, &model, !no_auto_apply).await?,
         Commands::Models => cmd_models(&cli.repo).await?,
         Commands::Watch { socket, agent } => {
             let (rx, tx) = connect_ipc_client(&socket).await?;
@@ -717,6 +745,485 @@ async fn cmd_models(repo_dir: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn ensure_interactive_git_repo(repo_dir: &Path) -> Result<WorktreeManager> {
+    std::fs::create_dir_all(repo_dir)?;
+    if let Ok(wt) = WorktreeManager::discover(repo_dir, None)
+        && wt.head_commit_sha().is_ok()
+    {
+        ensure_chamfer_git_exclude(wt.repo_root());
+        return Ok(wt);
+    }
+
+    if !repo_dir.join(".git").exists() {
+        let _ = std::process::Command::new("git")
+            .args(["init", "--quiet", "-b", "main"])
+            .current_dir(repo_dir)
+            .status();
+    }
+    ensure_chamfer_git_exclude(repo_dir);
+
+    // Ensure git user.name / user.email fallback exists locally if user has no global git config
+    let has_name = std::process::Command::new("git")
+        .args(["config", "user.name"])
+        .current_dir(repo_dir)
+        .output()
+        .map(|o| o.status.success() && !o.stdout.is_empty())
+        .unwrap_or(false);
+    if !has_name {
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.name", "Chamfer Developer"])
+            .current_dir(repo_dir)
+            .status();
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.email", "dev@chamfer.local"])
+            .current_dir(repo_dir)
+            .status();
+    }
+
+    let _ = std::process::Command::new("git")
+        .args(["add", "-A"])
+        .current_dir(repo_dir)
+        .status();
+    let _ = std::process::Command::new("git")
+        .args([
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "Initialize Chamfer workspace",
+        ])
+        .current_dir(repo_dir)
+        .status();
+
+    WorktreeManager::discover(repo_dir, None)
+}
+
+fn ensure_chamfer_git_exclude(repo_root: &Path) {
+    let exclude_path = repo_root.join(".git").join("info").join("exclude");
+    if let Some(parent) = exclude_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let existing = std::fs::read_to_string(&exclude_path).unwrap_or_default();
+    if !existing.lines().any(|l| l.trim() == ".chamfer/") {
+        let mut updated = existing;
+        if !updated.is_empty() && !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str(".chamfer/\n");
+        let _ = std::fs::write(&exclude_path, updated);
+    }
+}
+
+fn parse_inline_file_pins(raw_prompt: &str) -> (String, Vec<String>) {
+    let mut pins = Vec::new();
+    let mut cleaned_words = Vec::new();
+    for token in raw_prompt.split_whitespace() {
+        if let Some(rest) = token.strip_prefix('@') {
+            let candidate =
+                rest.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | ')' | '(' | '"' | '\''));
+            if !candidate.is_empty() && (candidate.contains('.') || candidate.contains('/')) {
+                let rel = candidate.trim_start_matches("./").to_string();
+                if !pins.contains(&rel) {
+                    pins.push(rel.clone());
+                }
+                cleaned_words.push(rel);
+                continue;
+            }
+        }
+        cleaned_words.push(token.to_string());
+    }
+    (cleaned_words.join(" "), pins)
+}
+
+async fn cmd_interactive_workspace(
+    repo_dir: &Path,
+    initial_model: &str,
+    initial_auto_apply: bool,
+) -> Result<()> {
+    let worktrees = ensure_interactive_git_repo(repo_dir)?;
+    let repo_root = worktrees.repo_root().to_path_buf();
+    let ledger = Arc::new(LedgerStore::open_in_repo(&repo_root)?);
+    let pricing = PricingRegistry::load_with_repo_overrides(Some(&repo_root))?;
+    let router = ProviderRouter::new(pricing.clone(), None);
+
+    let session_id = format!("ws-{}", &Uuid::new_v4().to_string()[..6]);
+    let sock = repo_root
+        .join(".chamfer")
+        .join("run")
+        .join(format!("{session_id}.sock"));
+    let bus = CoordinatorBus::new(&session_id, Some(sock.clone()));
+    let _ = bus.start_unix_ipc_server()?;
+
+    bus.publish(SessionEvent::SessionStarted {
+        session_id: session_id.clone(),
+        topology: "interactive".into(),
+        repo_root: repo_root.display().to_string(),
+    });
+
+    let deps = Arc::new(RuntimeDeps {
+        worktrees: worktrees.clone(),
+        ledger: ledger.clone(),
+        sandbox: Arc::new(NativeOsSandbox::new()),
+        pricing: pricing.clone(),
+        bus: bus.clone(),
+    });
+
+    let (rx, tx) = connect_ipc_client(&sock).await?;
+    let app = MultiWindowApp::new_interactive(
+        repo_root.display().to_string(),
+        initial_model.to_string(),
+        initial_auto_apply,
+        Some(sock.clone()),
+    );
+
+    // Background interactive supervisor processing prompts, races, applies, and Dream consolidation
+    let mut ctrl_rx = bus.subscribe_controls();
+    let deps_sup = deps.clone();
+    let router_sup = router.clone();
+    let sid_sup = session_id.clone();
+    let mut active_model = initial_model.to_string();
+    let mut auto_apply = initial_auto_apply;
+    let mut task_counter = 0u32;
+    let mut last_agent_id: Option<String> = None;
+
+    let supervisor = tokio::spawn(async move {
+        while let Ok(cmd) = ctrl_rx.recv().await {
+            match cmd {
+                ControlCommand::ApplyAgentWorktree { agent_id } => {
+                    let wt_path = deps_sup
+                        .worktrees
+                        .worktrees_base()
+                        .join(&sid_sup)
+                        .join(&agent_id);
+                    if !wt_path.exists() {
+                        deps_sup.bus.publish(SessionEvent::StatusMessage {
+                            message: format!("Worktree for '{agent_id}' not found on disk"),
+                        });
+                        continue;
+                    }
+                    let base = deps_sup
+                        .worktrees
+                        .head_commit_sha()
+                        .unwrap_or_else(|_| "HEAD".into());
+                    let handle = WorktreeHandle {
+                        session_id: sid_sup.clone(),
+                        agent_id: agent_id.clone(),
+                        branch: format!("chamfer/{sid_sup}/{agent_id}"),
+                        path: wt_path,
+                        base_commit: base,
+                    };
+                    match deps_sup.worktrees.apply_worktree_to_repo(&handle) {
+                        Ok(files) if files.is_empty() => {
+                            deps_sup.bus.publish(SessionEvent::StatusMessage {
+                                message: format!(
+                                    "No modified files to apply from '{agent_id}' (already applied or empty diff)"
+                                ),
+                            });
+                        }
+                        Ok(files) => {
+                            deps_sup.bus.publish(SessionEvent::StatusMessage {
+                                message: format!(
+                                    "Applied {} file(s) from '{agent_id}' onto folder: {}",
+                                    files.len(),
+                                    files.join(", ")
+                                ),
+                            });
+                        }
+                        Err(e) => {
+                            deps_sup.bus.publish(SessionEvent::StatusMessage {
+                                message: format!("Apply failed for '{agent_id}': {e}"),
+                            });
+                        }
+                    }
+                }
+                ControlCommand::SubmitTask { prompt } => {
+                    let trimmed = prompt.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Some(new_m) = trimmed.strip_prefix("/model") {
+                        let candidate = new_m.trim();
+                        if candidate.is_empty() {
+                            deps_sup.bus.publish(SessionEvent::StatusMessage {
+                                message: format!("Current model/cascade: {active_model} (usage: /model <provider/model>)"),
+                            });
+                            continue;
+                        }
+                        match resolve_model_or_cascade(&router_sup, candidate, &[]) {
+                            Ok(_) => {
+                                active_model = candidate.to_string();
+                                deps_sup.bus.publish(SessionEvent::WorkspaceConfigUpdated {
+                                    model: active_model.clone(),
+                                    auto_apply,
+                                });
+                                deps_sup.bus.publish(SessionEvent::StatusMessage {
+                                    message: format!(
+                                        "Active model/cascade switched to '{active_model}'"
+                                    ),
+                                });
+                            }
+                            Err(e) => {
+                                deps_sup.bus.publish(SessionEvent::StatusMessage {
+                                    message: format!("Invalid model '{candidate}': {e}"),
+                                });
+                            }
+                        }
+                        continue;
+                    }
+
+                    if let Some(arg) = trimmed.strip_prefix("/autoapply") {
+                        let arg = arg.trim();
+                        auto_apply = match arg {
+                            "on" | "true" | "1" => true,
+                            "off" | "false" | "0" => false,
+                            _ => !auto_apply,
+                        };
+                        deps_sup.bus.publish(SessionEvent::WorkspaceConfigUpdated {
+                            model: active_model.clone(),
+                            auto_apply,
+                        });
+                        deps_sup.bus.publish(SessionEvent::StatusMessage {
+                            message: format!(
+                                "Auto-Apply is now {}",
+                                if auto_apply { "ON" } else { "OFF" }
+                            ),
+                        });
+                        continue;
+                    }
+
+                    if let Some(arg) = trimmed.strip_prefix("/apply") {
+                        let target_agent = if arg.trim().is_empty() {
+                            last_agent_id.clone()
+                        } else {
+                            Some(arg.trim().to_string())
+                        };
+                        if let Some(aid) = target_agent {
+                            deps_sup
+                                .bus
+                                .apply_control(ControlCommand::ApplyAgentWorktree {
+                                    agent_id: aid,
+                                });
+                        } else {
+                            deps_sup.bus.publish(SessionEvent::StatusMessage {
+                                message: "No agent window available to apply yet".into(),
+                            });
+                        }
+                        continue;
+                    }
+
+                    if trimmed == "/dream" || trimmed.starts_with("/dream ") {
+                        let dream_model = active_model
+                            .split(',')
+                            .next()
+                            .unwrap_or("ollama/qwen3.5:4b")
+                            .trim()
+                            .to_string();
+                        let deps_d = deps_sup.clone();
+                        let router_d = router_sup.clone();
+                        deps_sup.bus.publish(SessionEvent::StatusMessage {
+                            message: format!(
+                                "Starting background Dream consolidation on {dream_model}..."
+                            ),
+                        });
+                        tokio::spawn(async move {
+                            match router_d.resolve(&dream_model) {
+                                Ok(llm) => match run_dream_cycle(
+                                    &deps_d.worktrees,
+                                    deps_d.ledger.clone(),
+                                    deps_d.sandbox.clone(),
+                                    &deps_d.pricing,
+                                    llm,
+                                    &DreamConfig {
+                                        dreamer_model: dream_model,
+                                        max_rule_tokens_per_scope: DEFAULT_MAX_DREAM_RULE_TOKENS,
+                                        enable_rem_sandbox_replay: false,
+                                        max_rem_replays_per_cycle: 0,
+                                    },
+                                )
+                                .await
+                                {
+                                    Ok(rep) => {
+                                        let msg = format!(
+                                            "Dream consolidated {} episode(s): {} active rule(s) upserted, {} RepoMap prior(s) tuned",
+                                            rep.episodes_processed,
+                                            rep.rules_upserted,
+                                            rep.repomap_priors_updated
+                                        );
+                                        deps_d.bus.publish(SessionEvent::DreamEntryCreated {
+                                            journal_id: "dream-live".into(),
+                                            pass_name: "NREM+Diet".into(),
+                                            summary: msg.clone(),
+                                            token_delta_est: rep.estimated_future_token_delta,
+                                        });
+                                        deps_d
+                                            .bus
+                                            .publish(SessionEvent::StatusMessage { message: msg });
+                                    }
+                                    Err(e) => {
+                                        deps_d.bus.publish(SessionEvent::StatusMessage {
+                                            message: format!("Dream consolidation error: {e}"),
+                                        });
+                                    }
+                                },
+                                Err(e) => {
+                                    deps_d.bus.publish(SessionEvent::StatusMessage {
+                                        message: format!("Dream model error: {e}"),
+                                    });
+                                }
+                            }
+                        });
+                        continue;
+                    }
+
+                    if let Some(race_rest) = trimmed.strip_prefix("/race") {
+                        let race_prompt = race_rest.trim();
+                        if race_prompt.is_empty() {
+                            deps_sup.bus.publish(SessionEvent::StatusMessage {
+                                message: "Usage: /race <coding task>".into(),
+                            });
+                            continue;
+                        }
+                        let (clean_prompt, pins) = parse_inline_file_pins(race_prompt);
+                        let contenders: Vec<String> = if active_model.contains(',') {
+                            active_model
+                                .split(',')
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .collect()
+                        } else {
+                            vec!["ollama/qwen3.5:4b".into(), "ollama/qwen3.5:9b".into()]
+                        };
+                        let deps_r = deps_sup.clone();
+                        let router_r = router_sup.clone();
+                        let sid_r = sid_sup.clone();
+                        let apply_r = auto_apply;
+                        deps_sup.bus.publish(SessionEvent::StatusMessage {
+                            message: format!(
+                                "Launching Multi-Model Race ({}) ...",
+                                contenders.join(" vs ")
+                            ),
+                        });
+                        tokio::spawn(async move {
+                            match run_race_swarm(
+                                &deps_r,
+                                &router_r,
+                                &sid_r,
+                                &contenders,
+                                &clean_prompt,
+                                None,
+                                pins,
+                                1,
+                                apply_r,
+                            )
+                            .await
+                            {
+                                Ok(out) => {
+                                    let msg = match out.contenders.get(out.winner_index) {
+                                        Some(w) if w.passed => format!(
+                                            "Race finished — winner: {} ({})",
+                                            w.agent_id, w.model
+                                        ),
+                                        _ => "Race finished — no contender passed all checks (press [a] on best window to apply)".into(),
+                                    };
+                                    deps_r
+                                        .bus
+                                        .publish(SessionEvent::StatusMessage { message: msg });
+                                }
+                                Err(e) => {
+                                    deps_r.bus.publish(SessionEvent::StatusMessage {
+                                        message: format!("Race error: {e}"),
+                                    });
+                                }
+                            }
+                        });
+                        continue;
+                    }
+
+                    // Standard single/cascade agent task -> spawns a new window concurrently!
+                    task_counter += 1;
+                    let agent_id = format!("task-{task_counter}");
+                    last_agent_id = Some(agent_id.clone());
+                    let (clean_prompt, pins) = parse_inline_file_pins(trimmed);
+                    let (primary_model, llm, cascade_chain) =
+                        match resolve_model_or_cascade(&router_sup, &active_model, &[]) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                deps_sup.bus.publish(SessionEvent::StatusMessage {
+                                    message: format!("Model error: {e}"),
+                                });
+                                continue;
+                            }
+                        };
+
+                    let deps_t = deps_sup.clone();
+                    let sid_t = sid_sup.clone();
+                    let apply_t = auto_apply;
+                    deps_sup.bus.publish(SessionEvent::StatusMessage {
+                        message: format!(
+                            "Spawned window '{agent_id}' ({active_model}) — press [w] to pop out OS window, [Enter/n] to add parallel task"
+                        ),
+                    });
+                    tokio::spawn(async move {
+                        let req = AgentRunRequest {
+                            session_id: sid_t,
+                            agent_id: agent_id.clone(),
+                            role: "Interactive Coder".into(),
+                            model_spec: primary_model,
+                            cascade_chain,
+                            task_prompt: clean_prompt,
+                            explicit_files: pins,
+                            spec: None,
+                            edit_format_override: None,
+                            max_input_token_budget: 8192,
+                            max_retries: 1,
+                            verify_enabled: true,
+                            verify_command_override: None,
+                            lock_tests: true,
+                            auto_apply_to_main: apply_t,
+                            thinking_override: None,
+                            ..Default::default()
+                        };
+                        match run_single_agent_pipeline(&deps_t, llm, req).await {
+                            Ok(res) => {
+                                let applied_note = if apply_t && res.receipt.status == "passed" {
+                                    format!(
+                                        " & applied [{}] to folder",
+                                        res.receipt.files_changed.join(", ")
+                                    )
+                                } else if !res.receipt.files_changed.is_empty() {
+                                    " (press [a] to apply patch to folder)".into()
+                                } else {
+                                    String::new()
+                                };
+                                deps_t.bus.publish(SessionEvent::StatusMessage {
+                                    message: format!(
+                                        "Window '{agent_id}' {} ({} in / {} out tok){applied_note}",
+                                        res.receipt.status,
+                                        res.receipt.tokens.input_tokens,
+                                        res.receipt.tokens.total_output_tokens()
+                                    ),
+                                });
+                            }
+                            Err(e) => {
+                                deps_t.bus.publish(SessionEvent::StatusMessage {
+                                    message: format!("Window '{agent_id}' error: {e}"),
+                                });
+                            }
+                        }
+                    });
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let tui_res = run_interactive_tui(app, rx, tx).await;
+    bus.apply_control(ControlCommand::AbortSession);
+    supervisor.abort();
+    let _ = std::fs::remove_file(&sock);
+    tui_res
 }
 
 async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {

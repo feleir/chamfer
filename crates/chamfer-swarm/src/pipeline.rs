@@ -340,6 +340,8 @@ pub async fn run_single_agent_pipeline(
         // on repair turns (`turn_idx >= 1`) with >22 lines on disk, force surgical `SearchReplace` (~10x fewer output tokens!)
         let active_edit_format = if let Some(explicit_fmt) = req.edit_format_override {
             explicit_fmt
+        } else if bundle.editable_files.is_empty() && turn_idx == 0 {
+            EditFormatKind::WholeFile
         } else if bundle.editable_files.len() == 1 {
             let single_p = wt.path.join(&bundle.editable_files[0]);
             let line_cnt = std::fs::read_to_string(&single_p)
@@ -397,8 +399,10 @@ pub async fn run_single_agent_pipeline(
             repair_diagnostic.as_deref(),
         );
 
-        let allow_need_context =
-            req.explicit_files.is_empty() && expansions_used == 0 && turn_idx == 0;
+        let allow_need_context = !current_index.files.is_empty()
+            && req.explicit_files.is_empty()
+            && expansions_used == 0
+            && turn_idx == 0;
         let sys_contract_owned = system_contract_for_turn(active_edit_format, allow_need_context);
         let sys_contract = sys_contract_owned.as_str();
         let expanded_context_block = read_expanded_files(&wt.path, &dynamically_expanded_files);

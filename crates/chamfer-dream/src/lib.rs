@@ -117,7 +117,12 @@ async fn run_nrem_rule_consolidation_pass(
 
     let mut digest = String::new();
     for ep in signal_episodes.iter().take(6) {
-        let scope_hint = derive_scope_glob(&ep.modified_files);
+        let scope_files = if ep.modified_files.is_empty() {
+            &ep.prompt_files
+        } else {
+            &ep.modified_files
+        };
+        let scope_hint = derive_scope_glob(scope_files);
         digest.push_str(&format!(
             "EPISODE [{}] scope_hint={} retries={} syntax_errs={} ut_passed={}\nTASK: {}\n",
             &ep.id[..8.min(ep.id.len())],
@@ -129,7 +134,11 @@ async fn run_nrem_rule_consolidation_pass(
         ));
         if let Some(ref human_diff) = ep.user_correction_diff {
             digest.push_str("HUMAN_CORRECTION_DIFF:\n");
-            digest.push_str(&human_diff.chars().take(500).collect::<String>());
+            digest.push_str(&human_diff.chars().take(600).collect::<String>());
+            digest.push('\n');
+        } else if ep.retry_count > 0 && ep.ut_passed && !ep.agent_diff.is_empty() {
+            digest.push_str("WINNING_AFTER_RETRY_DIFF (pattern that resolved Turn-0 test failure):\n");
+            digest.push_str(&ep.agent_diff.chars().take(650).collect::<String>());
             digest.push('\n');
         }
     }

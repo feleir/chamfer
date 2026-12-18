@@ -73,10 +73,24 @@ pub async fn run_race_swarm(
         futs.push(run_single_agent_pipeline(deps, llm, req));
     }
 
-    let results: Vec<Result<AgentPipelineResult>> = join_all(futs).await;
+    // If racing multiple distinct local `ollama/` models on one GPU host, run sequentially so each 8-10 GB model
+    // executes 100% in Metal VRAM without unified-memory swap thrashing; cloud or single-model runs execute in parallel!
+    let distinct_local_ollama = models
+        .iter()
+        .filter(|m| m.starts_with("ollama/") || !m.contains('/'))
+        .collect::<std::collections::HashSet<_>>()
+        .len();
+
     let mut completed: Vec<AgentPipelineResult> = Vec::new();
-    for r in results {
-        completed.push(r?);
+    if distinct_local_ollama > 1 {
+        for fut in futs {
+            completed.push(fut.await?);
+        }
+    } else {
+        let results: Vec<Result<AgentPipelineResult>> = join_all(futs).await;
+        for r in results {
+            completed.push(r?);
+        }
     }
 
     // Rank contenders: (1) status == "passed", (2) fewer retries, (3) fewer total tokens

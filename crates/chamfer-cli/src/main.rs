@@ -841,11 +841,11 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
                     max_retries,
                     max_input_token_budget: budget,
                     edit_format_override: fmt_override,
-                    thinking_override: Some(if think {
-                        ThinkingMode::On
+                    thinking_override: if think {
+                        Some(ThinkingMode::On)
                     } else {
-                        ThinkingMode::Off
-                    }),
+                        None
+                    },
                     auto_apply_to_main: apply,
                     ..Default::default()
                 },

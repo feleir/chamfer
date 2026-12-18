@@ -154,9 +154,9 @@ mod tests {
         );
 
         for (id, role) in [
-            ("coordinator", "Main Coordinator"),
-            ("task-1", "Interactive Coder"),
-            ("task-2", "Interactive Coder"),
+            ("main", "Main Agent"),
+            ("subagent-1", "Subagent"),
+            ("subagent-2", "Subagent"),
         ] {
             app.ingest_event(SessionEvent::AgentSpawned {
                 agent_id: id.into(),
@@ -167,11 +167,8 @@ mod tests {
                 token_budget: 8192,
             });
         }
-        // `coordinator` remains focused while background worker windows spawn
-        assert_eq!(
-            app.focused_target_agent_id().as_deref(),
-            Some("coordinator")
-        );
+        // `main` remains focused while background subagent windows spawn
+        assert_eq!(app.focused_target_agent_id().as_deref(), Some("main"));
 
         terminal.draw(|f| app.render(f)).unwrap();
 
@@ -179,40 +176,37 @@ mod tests {
         let hr = app.hit_regions.borrow().clone();
         assert_eq!(hr.pane_rects.len(), 3);
 
-        // 1) Click inside `task-1` (pane index 1) -> targets `task-1` directly and focuses prompt input
+        // 1) Click inside `subagent-1` (pane index 1) -> targets `subagent-1` directly and focuses prompt input
         app.input_focused = false;
-        let task1_rect = hr.pane_rects.iter().find(|(i, _)| *i == 1).unwrap().1;
+        let sub1_rect = hr.pane_rects.iter().find(|(i, _)| *i == 1).unwrap().1;
         handle_mouse(
             &mut app,
             MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
-                column: task1_rect.x + 2,
-                row: task1_rect.y + 2,
+                column: sub1_rect.x + 2,
+                row: sub1_rect.y + 2,
                 modifiers: KeyModifiers::NONE,
             },
             &tx,
         )
         .await;
-        assert_eq!(app.focused_target_agent_id().as_deref(), Some("task-1"));
+        assert_eq!(app.focused_target_agent_id().as_deref(), Some("subagent-1"));
         assert!(app.input_focused);
 
-        // 2) Click inside `coordinator` (pane index 0) -> targets `coordinator`
-        let coord_rect = hr.pane_rects.iter().find(|(i, _)| *i == 0).unwrap().1;
+        // 2) Click inside `main` (pane index 0) -> targets `main`
+        let main_rect = hr.pane_rects.iter().find(|(i, _)| *i == 0).unwrap().1;
         handle_mouse(
             &mut app,
             MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
-                column: coord_rect.x + 2,
-                row: coord_rect.y + 2,
+                column: main_rect.x + 2,
+                row: main_rect.y + 2,
                 modifiers: KeyModifiers::NONE,
             },
             &tx,
         )
         .await;
-        assert_eq!(
-            app.focused_target_agent_id().as_deref(),
-            Some("coordinator")
-        );
+        assert_eq!(app.focused_target_agent_id().as_deref(), Some("main"));
 
         // 3) Click `[ + New Task ]` button in top bar -> emits `CreateTaskWindow` and auto-focuses the new manual pane
         let new_btn = hr.new_task_btn.expect("new task button rect");

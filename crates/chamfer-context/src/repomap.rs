@@ -434,27 +434,29 @@ impl RepoIndex {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("workspace");
+        let file_list_cap = if max_total_tokens <= 1500 { 45 } else { 90 };
         let mut overview = format!(
             "LOCAL_WORKSPACE_ROOT: {} ({} files in folder)\nWORKSPACE_FILES:\n",
             folder_name,
             self.workspace_files.len()
         );
-        for (rel, lines) in self.workspace_files.iter().take(120) {
+        for (rel, lines) in self.workspace_files.iter().take(file_list_cap) {
             overview.push_str(&format!("  {rel} ({lines} lines)\n"));
         }
-        if self.workspace_files.len() > 120 {
+        if self.workspace_files.len() > file_list_cap {
             overview.push_str(&format!(
                 "  ... ({} additional files omitted)\n",
-                self.workspace_files.len() - 120
+                self.workspace_files.len() - file_list_cap
             ));
         }
 
         let mut used_tokens = count_tokens(&overview);
-        let manifest_budget = (max_total_tokens / 2).max(1200);
+        let manifest_budget = (max_total_tokens * 2 / 5).clamp(350, 1100);
 
-        for m_rel in self.manifest_files.iter().take(5) {
+        for m_rel in self.manifest_files.iter().take(4) {
             if let Ok(raw) = std::fs::read_to_string(root.join(m_rel)) {
-                let excerpt: String = raw.lines().take(90).collect::<Vec<_>>().join("\n");
+                let max_lines = if max_total_tokens <= 1500 { 45 } else { 80 };
+                let excerpt: String = raw.lines().take(max_lines).collect::<Vec<_>>().join("\n");
                 let block = format!("\nPROJECT_FILE: {m_rel}\n```\n{excerpt}\n```\n");
                 let b_tok = count_tokens(&block);
                 if used_tokens.saturating_add(b_tok) <= manifest_budget {
@@ -464,7 +466,9 @@ impl RepoIndex {
             }
         }
 
-        let (ranked, repomap_outline) = self.rank_and_render_repomap(query, &[], priors, 700);
+        let repomap_budget = (max_total_tokens / 4).clamp(220, 550);
+        let (ranked, repomap_outline) =
+            self.rank_and_render_repomap(query, &[], priors, repomap_budget);
         if !repomap_outline.is_empty() {
             overview.push_str("\nREPO_MAP_SYMBOLS:\n");
             overview.push_str(&repomap_outline);
@@ -473,19 +477,24 @@ impl RepoIndex {
 
         let mut excerpts = String::new();
         let candidate_files: Vec<String> = if !ranked.is_empty() {
-            ranked.into_iter().take(5).collect()
+            ranked.into_iter().take(4).collect()
         } else {
             self.workspace_files
                 .iter()
                 .map(|(p, _)| p.clone())
                 .filter(|p| !self.manifest_files.contains(p))
-                .take(4)
+                .take(3)
                 .collect()
         };
 
+        let excerpt_line_cap = if max_total_tokens <= 1500 { 75 } else { 105 };
         for rel in candidate_files {
             if let Ok(raw) = std::fs::read_to_string(root.join(&rel)) {
-                let snippet: String = raw.lines().take(110).collect::<Vec<_>>().join("\n");
+                let snippet: String = raw
+                    .lines()
+                    .take(excerpt_line_cap)
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 let block = format!("FILE_EXCERPT: {rel}\n```\n{snippet}\n```\n");
                 let b_tok = count_tokens(&block);
                 if used_tokens.saturating_add(b_tok) <= max_total_tokens || excerpts.is_empty() {

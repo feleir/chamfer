@@ -8,21 +8,23 @@ use chamfer_bench::{
 };
 use chamfer_context::RepoIndex;
 use chamfer_core::{
-    ChangeRequestPayload, ChatMessage, ControlCommand, DEFAULT_MAX_DREAM_RULE_TOKENS,
+    AgentStage, ChangeRequestPayload, ChatMessage, ControlCommand, DEFAULT_MAX_DREAM_RULE_TOKENS,
     EditFormatKind, GenerateRequest, LedgerStore, LlmProvider, ModelPickerItem, SandboxBackend,
-    SessionEvent, SpecContract, SwarmManifest, ThinkingMode, encode_ndjson,
+    SessionEvent, SpecContract, SwarmManifest, ThinkingMode, VerificationSummary, encode_ndjson,
 };
 use chamfer_dream::{DreamConfig, run_dream_cycle};
 use chamfer_llm::{OllamaProvider, PricingRegistry, ProviderRouter};
 use chamfer_sandbox::{ContainerSandbox, NativeOsSandbox};
 use chamfer_swarm::{
-    AgentRunRequest, CoordinatorBus, MigrationPlan, RuntimeDeps, auto_discover_migration_steps,
-    connect_ipc_client, is_folder_inquiry_prompt, run_checkpointed_migration, run_dag_swarm,
-    run_race_swarm, run_single_agent_pipeline, run_spec_tdd_pipeline,
+    AgentRunRequest, CascadeTier, CoordinatorBus, MigrationPlan, RuntimeDeps,
+    auto_discover_migration_steps, connect_ipc_client, is_folder_inquiry_prompt,
+    run_checkpointed_migration, run_dag_swarm, run_race_swarm, run_single_agent_pipeline,
+    run_spec_tdd_pipeline,
 };
 use chamfer_tui::{MultiWindowApp, run_interactive_tui, spawn_popout_os_window};
 use chamfer_vcs::{
-    WorktreeHandle, WorktreeManager, detect_remote_forge, format_token_receipt_markdown,
+    WorktreeHandle, WorktreeManager, combine_agent_worktrees, detect_remote_forge,
+    format_token_receipt_markdown,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use eval_proxy::{EvalProxyState, run_eval_proxy_server};
@@ -864,8 +866,8 @@ async fn cmd_interactive_workspace(
         repo_root: repo_root.display().to_string(),
     });
     bus.publish(SessionEvent::AgentSpawned {
-        agent_id: "coordinator".into(),
-        role: "Main Coordinator".into(),
+        agent_id: "main".into(),
+        role: "Main Agent".into(),
         model: initial_model.to_string(),
         worktree_path: repo_root.display().to_string(),
         branch: "main".into(),
@@ -896,8 +898,8 @@ async fn cmd_interactive_workspace(
     let mut active_model = initial_model.to_string();
     let mut auto_apply = initial_auto_apply;
     let mut task_counter = 0u32;
-    let mut swarm_worker_counter = 0u32;
-    let mut last_agent_id: Option<String> = None;
+    let subagent_counter = Arc::new(Mutex::new(0u32));
+    let mut last_agent_id: Option<String> = Some("main".into());
     let busy_agents: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
 
     let supervisor = tokio::spawn(async move {
@@ -933,15 +935,9 @@ async fn cmd_interactive_workspace(
                                 branch: wt.branch,
                                 token_budget: 8192,
                             });
-                            deps_sup.bus.publish(SessionEvent::StreamContent {
-                                agent_id: "coordinator".into(),
-                                delta: format!(
-                                    "• [Coordinator] Opened manual task window '{agent_id}' ({active_model})\n"
-                                ),
-                            });
                             deps_sup.bus.publish(SessionEvent::StatusMessage {
                                 message: format!(
-                                    "Opened & targeted '{agent_id}' — type your prompt below to work directly in '{agent_id}'"
+                                    "Opened & targeted '{agent_id}' — type below to work in '{agent_id}', or click 'main' anytime"
                                 ),
                             });
                         }
@@ -953,16 +949,15 @@ async fn cmd_interactive_workspace(
                     }
                 }
                 ControlCommand::ApplyAgentWorktree { agent_id } => {
-                    let effective_id = if agent_id == "coordinator" {
-                        match last_agent_id.clone() {
-                            Some(last) => last,
-                            None => {
-                                deps_sup.bus.publish(SessionEvent::StatusMessage {
-                                    message: "Click a task window (e.g. task-1) or run a coding task first to apply its patch".into(),
-                                });
-                                continue;
-                            }
-                        }
+                    let candidate_path = deps_sup
+                        .worktrees
+                        .worktrees_base()
+                        .join(&sid_sup)
+                        .join(&agent_id);
+                    let effective_id = if candidate_path.exists() {
+                        agent_id
+                    } else if let Some(ref last) = last_agent_id {
+                        last.clone()
                     } else {
                         agent_id
                     };
@@ -973,7 +968,7 @@ async fn cmd_interactive_workspace(
                         .join(&effective_id);
                     if !wt_path.exists() {
                         deps_sup.bus.publish(SessionEvent::StatusMessage {
-                            message: format!("Worktree for '{effective_id}' not found on disk"),
+                            message: format!("No pending worktree edits on '{effective_id}' yet"),
                         });
                         continue;
                     }
@@ -1082,9 +1077,7 @@ async fn cmd_interactive_workspace(
                     if let Some(arg) = trimmed.strip_prefix("/apply") {
                         let target_agent = if !arg.trim().is_empty() {
                             Some(arg.trim().to_string())
-                        } else if let Some(ref sel) = target_agent_id
-                            && sel != "coordinator"
-                        {
+                        } else if let Some(ref sel) = target_agent_id {
                             Some(sel.clone())
                         } else {
                             last_agent_id.clone()
@@ -1185,13 +1178,6 @@ async fn cmd_interactive_workspace(
                         } else {
                             vec!["ollama/qwen3.5:4b".into(), "ollama/qwen3.5:9b".into()]
                         };
-                        deps_sup.bus.publish(SessionEvent::StreamContent {
-                            agent_id: "coordinator".into(),
-                            delta: format!(
-                                "• [Coordinator → Race ({})] {race_prompt}\n",
-                                contenders.join(" vs ")
-                            ),
-                        });
                         let deps_r = deps_sup.clone();
                         let router_r = router_sup.clone();
                         let sid_r = sid_sup.clone();
@@ -1238,157 +1224,62 @@ async fn cmd_interactive_workspace(
                         continue;
                     }
 
-                    if let Some(swarm_rest) = trimmed.strip_prefix("/swarm") {
-                        let swarm_goal = swarm_rest.trim().to_string();
-                        if swarm_goal.is_empty() {
+                    // Support explicit `/swarm <goal>` (force subagents), `/new <task>` (manual independent window),
+                    // `/direct <task>` (force direct execution on `main`), or standard prompts!
+                    let (force_swarm, force_new_window, force_direct, raw_body) = if let Some(
+                        rest,
+                    ) =
+                        trimmed.strip_prefix("/swarm")
+                    {
+                        let g = rest.trim();
+                        if g.is_empty() {
                             deps_sup.bus.publish(SessionEvent::StatusMessage {
-                                message: "Usage: /swarm <goal>  (or separate explicit parallel tasks with ';')".into(),
-                            });
+                                    message: "Usage: /swarm <goal>  (or separate explicit parallel subtasks with ';')".into(),
+                                });
                             continue;
                         }
-                        let (primary_model, llm, cascade_chain) =
-                            match resolve_model_or_cascade(&router_sup, &active_model, &[]) {
-                                Ok(r) => r,
-                                Err(e) => {
-                                    deps_sup.bus.publish(SessionEvent::StatusMessage {
-                                        message: format!("Model error: {e}"),
-                                    });
-                                    continue;
-                                }
-                            };
-                        let explicit_parts: Vec<String> = swarm_goal
-                            .split(';')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string)
-                            .collect();
-                        let base_worker_idx = swarm_worker_counter;
-                        swarm_worker_counter += 4;
-                        let deps_sw = deps_sup.clone();
-                        let sid_sw = sid_sup.clone();
-                        let apply_sw = auto_apply;
-                        let model_label = active_model.clone();
-                        deps_sup.bus.publish(SessionEvent::StatusMessage {
-                            message: format!(
-                                "Coordinator decomposing '/swarm' across parallel worker windows ({model_label})..."
-                            ),
-                        });
-                        tokio::spawn(async move {
-                            let subtasks = if explicit_parts.len() >= 2 {
-                                explicit_parts
-                            } else {
-                                decompose_swarm_subtasks(
-                                    deps_sw.worktrees.repo_root(),
-                                    &primary_model,
-                                    llm.clone(),
-                                    &swarm_goal,
-                                )
-                                .await
-                            };
-                            let mut plan_log = format!(
-                                "• [Coordinator Swarm] Dispatching {} parallel worker window(s):\n",
-                                subtasks.len()
-                            );
-                            let mut worker_specs = Vec::new();
-                            for (offset, sub) in subtasks.into_iter().take(4).enumerate() {
-                                let wid =
-                                    format!("worker-{}", base_worker_idx + (offset as u32) + 1);
-                                plan_log.push_str(&format!("  - {wid}: {sub}\n"));
-                                worker_specs.push((wid, sub));
-                            }
-                            deps_sw.bus.publish(SessionEvent::StreamContent {
-                                agent_id: "coordinator".into(),
-                                delta: plan_log,
-                            });
-                            for (wid, sub) in worker_specs {
-                                let (clean_sub, pins) = parse_inline_file_pins(&sub);
-                                let deps_w = deps_sw.clone();
-                                let llm_w = llm.clone();
-                                let sid_w = sid_sw.clone();
-                                let p_model = primary_model.clone();
-                                let casc = cascade_chain.clone();
-                                tokio::spawn(async move {
-                                    let req = AgentRunRequest {
-                                        session_id: sid_w,
-                                        agent_id: wid.clone(),
-                                        role: "Swarm Worker".into(),
-                                        model_spec: p_model,
-                                        cascade_chain: casc,
-                                        task_prompt: clean_sub,
-                                        explicit_files: pins,
-                                        max_input_token_budget: 8192,
-                                        max_retries: 1,
-                                        verify_enabled: true,
-                                        lock_tests: true,
-                                        auto_apply_to_main: apply_sw,
-                                        ..Default::default()
-                                    };
-                                    if let Err(e) =
-                                        run_single_agent_pipeline(&deps_w, llm_w, req).await
-                                    {
-                                        deps_w.bus.publish(SessionEvent::StatusMessage {
-                                            message: format!("Swarm window '{wid}' error: {e}"),
-                                        });
-                                    }
-                                });
-                            }
-                        });
-                        continue;
-                    }
-
-                    // Determine whether user explicitly asked for `/new <task>` or targeted `coordinator` vs a specific task window
-                    let (force_new_window, raw_body) = match trimmed.strip_prefix("/new ") {
-                        Some(rest) if !rest.trim().is_empty() => (true, rest.trim()),
-                        _ => (false, trimmed),
+                        (true, false, false, g)
+                    } else if let Some(rest) = trimmed.strip_prefix("/new ") {
+                        if rest.trim().is_empty() {
+                            continue;
+                        }
+                        (false, true, false, rest.trim())
+                    } else if let Some(rest) = trimmed.strip_prefix("/direct ") {
+                        if rest.trim().is_empty() {
+                            continue;
+                        }
+                        (false, false, true, rest.trim())
+                    } else {
+                        (false, false, false, trimmed)
                     };
 
                     let (clean_prompt, pins) = parse_inline_file_pins(raw_body);
                     let probe_req = AgentRunRequest {
                         task_prompt: clean_prompt.clone(),
                         explicit_files: pins.clone(),
+                        interactive_chat_enabled: true,
                         ..Default::default()
                     };
-                    let is_inquiry = is_folder_inquiry_prompt(&probe_req);
+                    let is_inquiry = !force_swarm && is_folder_inquiry_prompt(&probe_req);
 
-                    let selected_target = target_agent_id.unwrap_or_else(|| "coordinator".into());
+                    let selected_target = target_agent_id.unwrap_or_else(|| "main".into());
                     let (exec_agent_id, role_label, reuse_existing_worktree) = if force_new_window {
                         task_counter += 1;
                         let id = format!("task-{task_counter}");
-                        last_agent_id = Some(id.clone());
-                        deps_sup.bus.publish(SessionEvent::StreamContent {
-                            agent_id: "coordinator".into(),
-                            delta: format!("• [Coordinator → {id}] Opened & started: {raw_body}\n"),
-                        });
                         (id, "Manual Task", false)
-                    } else if selected_target == "coordinator" {
-                        if is_inquiry {
-                            // Read-only folder questions on `coordinator` stream directly inside `coordinator`
-                            ("coordinator".to_string(), "Main Coordinator", false)
-                        } else {
-                            // Coding tasks typed on `coordinator` push to a new child worker window!
-                            task_counter += 1;
-                            let id = format!("task-{task_counter}");
-                            last_agent_id = Some(id.clone());
-                            deps_sup.bus.publish(SessionEvent::StreamContent {
-                                agent_id: "coordinator".into(),
-                                delta: format!(
-                                    "• [Coordinator → {id}] Dispatched task: {raw_body}\n"
-                                ),
-                            });
-                            (id, "Worker Task", false)
-                        }
+                    } else if force_swarm || selected_target == "main" {
+                        ("main".to_string(), "Main Agent", true)
                     } else {
-                        // Direct input into a clicked / focused task window (`task-1`, `worker-1`, ...)!
-                        last_agent_id = Some(selected_target.clone());
                         (selected_target, "Interactive Coder", true)
                     };
+                    last_agent_id = Some(exec_agent_id.clone());
 
                     {
                         let mut guard = busy_agents.lock().unwrap();
                         if !guard.insert(exec_agent_id.clone()) {
                             deps_sup.bus.publish(SessionEvent::StatusMessage {
                                 message: format!(
-                                    "Window '{exec_agent_id}' is busy running a turn — wait for completion, or click 'coordinator' / '[+ New Task]' to run in parallel"
+                                    "Window '{exec_agent_id}' is busy running a turn — wait for it to finish, or click '[+ New Task]' to open an independent window"
                                 ),
                             });
                             continue;
@@ -1407,24 +1298,77 @@ async fn cmd_interactive_workspace(
                             }
                         };
 
+                    let check_subagents = exec_agent_id == "main"
+                        && !is_inquiry
+                        && !force_direct
+                        && (force_swarm || might_warrant_subagents(raw_body, &pins));
+
                     let deps_t = deps_sup.clone();
                     let sid_t = sid_sup.clone();
                     let apply_t = auto_apply;
                     let busy_t = busy_agents.clone();
+                    let sub_ctr_t = subagent_counter.clone();
+                    let raw_goal = raw_body.to_string();
+                    let model_badge = active_model.clone();
+
                     deps_sup.bus.publish(SessionEvent::StatusMessage {
-                        message: if exec_agent_id == "coordinator" {
-                            format!("Coordinator inspecting workspace ({active_model})...")
-                        } else if reuse_existing_worktree {
-                            format!(
-                                "Sent prompt directly to '{exec_agent_id}' ({active_model}) — reusing '{exec_agent_id}' worktree"
-                            )
+                        message: if exec_agent_id == "main" {
+                            format!("Main Agent working ({model_badge})...")
                         } else {
-                            format!(
-                                "Coordinator dispatched '{exec_agent_id}' ({active_model}) — click any window to target it directly, or type next task to spawn another"
-                            )
+                            format!("Running in '{exec_agent_id}' ({model_badge})...")
                         },
                     });
+
                     tokio::spawn(async move {
+                        if check_subagents {
+                            let inspect_root = {
+                                let main_wt =
+                                    deps_t.worktrees.worktrees_base().join(&sid_t).join("main");
+                                if main_wt.join(".git").exists() {
+                                    main_wt
+                                } else {
+                                    deps_t.worktrees.repo_root().to_path_buf()
+                                }
+                            };
+                            if let Some(subtasks) = plan_main_subagents(
+                                &inspect_root,
+                                &primary_model,
+                                llm.clone(),
+                                &raw_goal,
+                                force_swarm,
+                            )
+                            .await
+                            {
+                                let res = run_coordinated_subagents_from_main(
+                                    &deps_t,
+                                    &sid_t,
+                                    &primary_model,
+                                    llm,
+                                    cascade_chain,
+                                    subtasks,
+                                    sub_ctr_t,
+                                    apply_t,
+                                )
+                                .await;
+                                busy_t.lock().unwrap().remove(&exec_agent_id);
+                                if let Err(e) = res {
+                                    deps_t.bus.publish(SessionEvent::AgentStageChanged {
+                                        agent_id: "main".into(),
+                                        stage: AgentStage::Failed {
+                                            reason: e.to_string(),
+                                        },
+                                    });
+                                    deps_t.bus.publish(SessionEvent::StatusMessage {
+                                        message: format!(
+                                            "Main Agent subagent coordination error: {e}"
+                                        ),
+                                    });
+                                }
+                                return;
+                            }
+                        }
+
+                        // Default path: `main` (or the selected subagent/task window) executes the task directly!
                         let req = AgentRunRequest {
                             session_id: sid_t,
                             agent_id: exec_agent_id.clone(),
@@ -1442,6 +1386,7 @@ async fn cmd_interactive_workspace(
                             lock_tests: true,
                             auto_apply_to_main: apply_t,
                             reuse_existing_worktree,
+                            interactive_chat_enabled: true,
                             thinking_override: None,
                             ..Default::default()
                         };
@@ -1450,14 +1395,14 @@ async fn cmd_interactive_workspace(
                         match run_res {
                             Ok(res) => {
                                 let applied_note = if res.receipt.status == "answered" {
-                                    " — scroll with mouse wheel or [j/k]; click any window to target next prompt".into()
+                                    " — scroll with mouse wheel or [j/k]".into()
                                 } else if apply_t && res.receipt.status == "passed" {
                                     format!(
                                         " & applied [{}] to folder",
                                         res.receipt.files_changed.join(", ")
                                     )
                                 } else if !res.receipt.files_changed.is_empty() {
-                                    " (click window & press [a] or /apply to apply patch)".into()
+                                    " (press [a] or /apply to apply patch)".into()
                                 } else {
                                     String::new()
                                 };
@@ -1490,44 +1435,103 @@ async fn cmd_interactive_workspace(
     tui_res
 }
 
-async fn decompose_swarm_subtasks(
+/// Fast 0-ms deterministic filter: keeps ordinary single-scope tasks on `main` with zero extra LLM calls,
+/// and only invokes the subagent planner when the prompt actually exhibits multi-scope / parallel signals.
+fn might_warrant_subagents(raw_prompt: &str, pins: &[String]) -> bool {
+    if pins.len() == 1 {
+        return false;
+    }
+    if pins.len() >= 2 {
+        return true;
+    }
+    let semi_clauses = raw_prompt
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .count();
+    if semi_clauses >= 2 {
+        return true;
+    }
+
+    let lower = raw_prompt.to_ascii_lowercase();
+    if lower.contains("subagent")
+        || lower.contains("sub-agent")
+        || lower.contains("in parallel")
+        || lower.contains("parallel")
+        || lower.contains("split into")
+    {
+        return true;
+    }
+
+    let word_count = raw_prompt.split_whitespace().count();
+    if word_count < 14 {
+        return false;
+    }
+
+    lower.contains(" and also ")
+        || lower.contains(" as well as ")
+        || lower.contains(" both ")
+        || lower.contains(" across ")
+        || (lower.contains("1.") && lower.contains("2."))
+        || (lower.contains("1)") && lower.contains("2)"))
+}
+
+/// Decides whether `main` should execute `goal` directly (`None`) or spin up 2-4 parallel subagents (`Some`).
+async fn plan_main_subagents(
     repo_root: &Path,
     model_spec: &str,
     llm: Arc<dyn LlmProvider>,
     goal: &str,
-) -> Vec<String> {
-    let files_summary = RepoIndex::build(repo_root)
-        .map(|idx| {
-            idx.files
-                .keys()
-                .take(45)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
+    force_subagents: bool,
+) -> Option<Vec<String>> {
+    let explicit_parts: Vec<String> = goal
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if explicit_parts.len() >= 2 {
+        return Some(explicit_parts.into_iter().take(4).collect());
+    }
+
+    let file_keys: Vec<String> = RepoIndex::build(repo_root)
+        .map(|idx| idx.files.keys().take(45).cloned().collect())
         .unwrap_or_default();
+    if file_keys.len() < 2 && !force_subagents {
+        return None;
+    }
+    let files_summary = file_keys.join(", ");
+
+    let sys = if force_subagents {
+        "You are Chamfer's Main Agent. Split GOAL into 2 or 3 independent, file-scoped parallel subagent tasks. Output `MODE: SUBAGENTS` followed by 2-3 lines starting with `SUBAGENT: <concise coding task citing @file if obvious>`."
+    } else {
+        "You are Chamfer's Main Agent. Decide whether to handle GOAL directly yourself (`MODE: DIRECT`) or spin up 2-3 parallel subagents ONLY when GOAL clearly splits into independent edits on disjoint files (`MODE: SUBAGENTS`). Prefer `MODE: DIRECT` for single-file or tightly coupled changes. If `MODE: SUBAGENTS`, output `MODE: SUBAGENTS` followed by 2-3 lines starting with `SUBAGENT: <concise coding task citing @file>`."
+    };
 
     let req = GenerateRequest {
         model: model_spec.to_string(),
         messages: vec![
-            ChatMessage::system(
-                "You are Chamfer's Main Coordinator. Split the user's coding goal into 2 or 3 independent, file-scoped parallel subtasks. Output ONLY lines starting with `SUBTASK: <concise coding task mentioning @file if obvious>`.",
-            ),
+            ChatMessage::system(sys),
             ChatMessage::user(format!("WORKSPACE_FILES: [{files_summary}]\nGOAL: {goal}")),
         ],
-        temperature: 0.1,
+        temperature: 0.0,
         num_ctx: 8192,
         max_output_tokens: Some(256),
         thinking: ThinkingMode::Off,
     };
 
     if let Ok(resp) = llm.generate(req).await {
+        if !force_subagents && resp.content.to_ascii_uppercase().contains("MODE: DIRECT") {
+            return None;
+        }
         let parsed: Vec<String> = resp
             .content
             .lines()
             .filter_map(|l| {
                 let tr = l.trim().trim_start_matches(['-', '*', '•']).trim();
-                tr.strip_prefix("SUBTASK:")
+                tr.strip_prefix("SUBAGENT:")
+                    .or_else(|| tr.strip_prefix("Subagent:"))
+                    .or_else(|| tr.strip_prefix("SUBTASK:"))
                     .or_else(|| tr.strip_prefix("Subtask:"))
                     .map(|s| s.trim().to_string())
             })
@@ -1535,10 +1539,263 @@ async fn decompose_swarm_subtasks(
             .take(3)
             .collect();
         if parsed.len() >= 2 {
-            return parsed;
+            return Some(parsed);
         }
     }
-    vec![goal.to_string()]
+
+    if force_subagents {
+        Some(vec![goal.to_string()])
+    } else {
+        None
+    }
+}
+
+/// Spins up isolated sandboxed subagent windows from `main`, runs them concurrently, and coordinates
+/// merging their Git worktree branches back into `main` via Chamfer's 3-Tier Tree-sitter AST Combiner.
+#[allow(clippy::too_many_arguments)]
+async fn run_coordinated_subagents_from_main(
+    deps: &Arc<RuntimeDeps>,
+    session_id: &str,
+    primary_model: &str,
+    llm: Arc<dyn LlmProvider>,
+    cascade_chain: Vec<CascadeTier>,
+    subtasks: Vec<String>,
+    subagent_counter: Arc<Mutex<u32>>,
+    auto_apply: bool,
+) -> Result<()> {
+    // Ensure `main` has a persistent worktree and snapshot any prior uncommitted edits so subagents branch from `main`'s latest state!
+    let main_wt = deps
+        .worktrees
+        .open_or_create_worktree(session_id, "main", None, true)?;
+    let _ = deps
+        .worktrees
+        .commit_worktree_snapshot(&main_wt, "chamfer main pre-subagent checkpoint");
+    let subagent_base_sha = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&main_wt.path)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            deps.worktrees
+                .head_commit_sha()
+                .unwrap_or_else(|_| main_wt.base_commit.clone())
+        });
+
+    let mut assignments = Vec::new();
+    {
+        let mut ctr = subagent_counter.lock().unwrap();
+        for sub in subtasks.into_iter().take(4) {
+            *ctr += 1;
+            assignments.push((format!("subagent-{}", *ctr), sub));
+        }
+    }
+
+    deps.bus.publish(SessionEvent::PatchUpdated {
+        agent_id: "main".into(),
+        files_changed: Vec::new(),
+        unified_diff: String::new(),
+    });
+    deps.bus.publish(SessionEvent::AgentStageChanged {
+        agent_id: "main".into(),
+        stage: AgentStage::Generating,
+    });
+
+    let mut header = format!(
+        "\n─── Main Agent Spun Up & Coordinating {} Subagent(s) ───\n",
+        assignments.len()
+    );
+    for (sub_id, task_desc) in &assignments {
+        header.push_str(&format!("  • {sub_id} → {task_desc}\n"));
+    }
+    deps.bus.publish(SessionEvent::StreamContent {
+        agent_id: "main".into(),
+        delta: header.clone(),
+    });
+    deps.bus.publish(SessionEvent::StatusMessage {
+        message: format!(
+            "Main Agent spun up {} parallel subagent window(s) — click any subagent to steer directly, or watch main merge results",
+            assignments.len()
+        ),
+    });
+
+    let futs = assignments.iter().map(|(sub_id, task_desc)| {
+        let (clean_sub, pins) = parse_inline_file_pins(task_desc);
+        let deps_sub = deps.clone();
+        let llm_sub = llm.clone();
+        let sid_sub = session_id.to_string();
+        let aid_sub = sub_id.clone();
+        let p_model = primary_model.to_string();
+        let casc = cascade_chain.clone();
+        let base_sha = subagent_base_sha.clone();
+        async move {
+            let req = AgentRunRequest {
+                session_id: sid_sub,
+                agent_id: aid_sub.clone(),
+                role: "Subagent (Main)".into(),
+                model_spec: p_model,
+                cascade_chain: casc,
+                task_prompt: clean_sub,
+                explicit_files: pins,
+                base_ref: Some(base_sha),
+                max_input_token_budget: 8192,
+                max_retries: 1,
+                verify_enabled: true,
+                lock_tests: true,
+                auto_apply_to_main: false,
+                ..Default::default()
+            };
+            (
+                aid_sub,
+                run_single_agent_pipeline(&deps_sub, llm_sub, req).await,
+            )
+        }
+    });
+
+    let outcomes = futures::future::join_all(futs).await;
+
+    deps.bus.publish(SessionEvent::AgentStageChanged {
+        agent_id: "main".into(),
+        stage: AgentStage::ApplyingPatch,
+    });
+
+    let mut handles_to_merge = Vec::new();
+    let mut all_passed = true;
+    let mut summary_lines = Vec::new();
+
+    for (sub_id, res) in outcomes {
+        match res {
+            Ok(out) => {
+                let status = out.receipt.status.clone();
+                if status != "passed" && out.receipt.verification.tests_failed > 0 {
+                    all_passed = false;
+                }
+                let changed_str = if out.receipt.files_changed.is_empty() {
+                    "no file edits".to_string()
+                } else {
+                    handles_to_merge.push(out.worktree);
+                    out.receipt.files_changed.join(", ")
+                };
+                summary_lines.push(format!("//   • {sub_id} [{status}]: {changed_str}"));
+            }
+            Err(e) => {
+                all_passed = false;
+                summary_lines.push(format!("//   • {sub_id} [error]: {e}"));
+            }
+        }
+    }
+
+    if handles_to_merge.is_empty() {
+        let report = format!(
+            "\nSubagents finished with no file changes:\n{}\n",
+            summary_lines.join("\n")
+        );
+        deps.bus.publish(SessionEvent::StreamContent {
+            agent_id: "main".into(),
+            delta: report,
+        });
+        deps.bus.publish(SessionEvent::AgentStageChanged {
+            agent_id: "main".into(),
+            stage: AgentStage::Succeeded,
+        });
+        return Ok(());
+    }
+
+    let combine = combine_agent_worktrees(
+        &deps.worktrees,
+        session_id,
+        &subagent_base_sha,
+        &handles_to_merge,
+    )?;
+
+    // Sync merged files from `integration_handle` back into `main_wt` so `main` stays completely up to date!
+    let merged_diff = deps.worktrees.diff_worktree(&combine.integration_handle)?;
+    for rel in &merged_diff.changed_files {
+        let src = combine.integration_handle.path.join(rel);
+        let dst = main_wt.path.join(rel);
+        if src.exists() {
+            if let Some(parent) = dst.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::copy(&src, &dst);
+        } else if dst.exists() {
+            let _ = std::fs::remove_file(&dst);
+        }
+    }
+
+    let conflicts = combine.unresolved_conflicts.len();
+    deps.bus.publish(SessionEvent::SwarmCombined {
+        integration_worktree: combine.integration_handle.path.display().to_string(),
+        integration_branch: combine.integration_handle.branch.clone(),
+        tier_used: combine.tier_used.to_string(),
+        conflicts_remaining: conflicts,
+        verification: VerificationSummary {
+            syntax_ok: conflicts == 0,
+            command_executed: None,
+            tests_passed: 0,
+            tests_failed: 0,
+            distilled_failure: None,
+            sandboxed: true,
+            sandbox_backend: deps.sandbox.backend_name().into(),
+        },
+    });
+
+    let mut applied_suffix = String::new();
+    if auto_apply && conflicts == 0 && all_passed {
+        if let Ok(applied) = deps.worktrees.apply_worktree_to_repo(&main_wt)
+            && !applied.is_empty()
+        {
+            applied_suffix = format!(" & applied [{}] to folder", applied.join(", "));
+        }
+    } else if conflicts == 0 && !merged_diff.changed_files.is_empty() {
+        applied_suffix = " (press [a] on main or /apply to write to folder)".into();
+    }
+
+    let display_diff = format!(
+        "// Main Agent Coordinated & Merged {} Subagent(s) via {} ({} conflict(s)):\n{}\n\n{}",
+        handles_to_merge.len(),
+        combine.tier_used,
+        conflicts,
+        summary_lines.join("\n"),
+        merged_diff.unified_diff
+    );
+    deps.bus.publish(SessionEvent::PatchUpdated {
+        agent_id: "main".into(),
+        files_changed: merged_diff.changed_files.clone(),
+        unified_diff: display_diff,
+    });
+    deps.bus.publish(SessionEvent::StreamContent {
+        agent_id: "main".into(),
+        delta: format!(
+            "✓ Merged {} file(s) across {} subagent(s) via {}{applied_suffix}\n",
+            merged_diff.changed_files.len(),
+            handles_to_merge.len(),
+            combine.tier_used
+        ),
+    });
+    deps.bus.publish(SessionEvent::AgentStageChanged {
+        agent_id: "main".into(),
+        stage: if conflicts == 0 {
+            AgentStage::Succeeded
+        } else {
+            AgentStage::Failed {
+                reason: format!("{conflicts} merge conflict(s) need review"),
+            }
+        },
+    });
+    deps.bus.publish(SessionEvent::StatusMessage {
+        message: format!(
+            "Main Agent merged {} subagent(s) via {} ({} files, {} conflicts){applied_suffix}",
+            handles_to_merge.len(),
+            combine.tier_used,
+            merged_diff.changed_files.len(),
+            conflicts
+        ),
+    });
+
+    Ok(())
 }
 
 async fn discover_interactive_model_catalog(
@@ -1735,6 +1992,7 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
                     ThinkingMode::Off
                 }),
                 auto_apply_to_main: apply,
+                interactive_chat_enabled: true,
                 ..Default::default()
             };
 
@@ -2540,4 +2798,71 @@ fn resolve_model_or_cascade(
         }
     }
     Ok((primary, primary_llm, chain))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chamfer_llm::MockLlmProvider;
+    use tempfile::tempdir;
+
+    #[test]
+    fn normal_single_tasks_stay_directly_on_main_without_planner_overhead() {
+        assert!(!might_warrant_subagents(
+            "Fix off-by-one bug in parser",
+            &[]
+        ));
+        assert!(!might_warrant_subagents(
+            "Add retry timeout to @src/client.rs and update its error message",
+            &["src/client.rs".into()]
+        ));
+        assert!(might_warrant_subagents(
+            "Add retry helper in @src/http.rs and CLI flag in @src/cli.rs",
+            &["src/http.rs".into(), "src/cli.rs".into()]
+        ));
+        assert!(might_warrant_subagents(
+            "Spin up subagents to implement caching and add rate limiting",
+            &[]
+        ));
+        assert!(might_warrant_subagents(
+            "Refactor auth tokens; Add telemetry counter",
+            &[]
+        ));
+    }
+
+    #[tokio::test]
+    async fn main_agent_planner_respects_mode_direct_and_decomposes_mode_subagents() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(dir.path().join("src/b.rs"), "pub fn b() {}\n").unwrap();
+
+        let direct_llm = Arc::new(MockLlmProvider::with_outputs(vec!["MODE: DIRECT\n".into()]));
+        let res_direct = plan_main_subagents(
+            dir.path(),
+            "mock/coder",
+            direct_llm,
+            "Update function signatures across both modules",
+            false,
+        )
+        .await;
+        assert!(res_direct.is_none());
+
+        let sub_llm = Arc::new(MockLlmProvider::with_outputs(vec![
+            "MODE: SUBAGENTS\nSUBAGENT: Add helper in @src/a.rs\nSUBAGENT: Add formatter in @src/b.rs\n"
+                .into(),
+        ]));
+        let res_sub = plan_main_subagents(
+            dir.path(),
+            "mock/coder",
+            sub_llm,
+            "Spin up subagents for a.rs and b.rs",
+            false,
+        )
+        .await
+        .expect("subagents planned");
+        assert_eq!(res_sub.len(), 2);
+        assert!(res_sub[0].contains("src/a.rs"));
+        assert!(res_sub[1].contains("src/b.rs"));
+    }
 }

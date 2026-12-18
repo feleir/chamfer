@@ -9,8 +9,9 @@ pub use migration::{
     contains_rust_unsafe_keyword, run_checkpointed_migration,
 };
 pub use pipeline::{
-    AgentPipelineResult, AgentRunRequest, CascadeTier, RuntimeDeps,
-    extract_locked_test_contract_summary, is_folder_inquiry_prompt, run_single_agent_pipeline,
+    AgentPipelineResult, AgentRunRequest, CascadeTier, PromptExecutionKind, RuntimeDeps,
+    classify_prompt_intent, extract_locked_test_contract_summary, is_folder_inquiry_prompt,
+    run_single_agent_pipeline,
 };
 pub use swarms::{
     RaceContenderSummary, RaceSwarmOutcome, run_dag_swarm, run_race_swarm, run_spec_tdd_pipeline,
@@ -484,5 +485,120 @@ mod tests {
         assert_eq!(res.receipt.model, "strong-9b");
         assert_eq!(res.receipt.files_changed, vec!["src/svc.py".to_string()]);
         assert!(!res.worktree.path.join("default_1.sqlite3").exists());
+    }
+
+    #[tokio::test]
+    async fn greetings_questions_with_edit_words_and_conversational_replies_never_fail() {
+        let dir = tempdir().unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.name", "Test"],
+            vec!["config", "user.email", "test@local"],
+        ] {
+            Command::new("git")
+                .args(&args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+        }
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/app.py"), "def run():\n    return 1\n").unwrap();
+        Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+
+        // 1) Intent classification: "Hello", "How do I add a route?", "Where do we update prices?"
+        assert_eq!(
+            classify_prompt_intent(&AgentRunRequest {
+                task_prompt: "Hello".into(),
+                interactive_chat_enabled: true,
+                ..Default::default()
+            }),
+            PromptExecutionKind::InstantGreetingOrHelp
+        );
+        assert_eq!(
+            classify_prompt_intent(&AgentRunRequest {
+                task_prompt: "How do I add a new scraper module?".into(),
+                interactive_chat_enabled: true,
+                ..Default::default()
+            }),
+            PromptExecutionKind::FolderInquiry
+        );
+        assert_eq!(
+            classify_prompt_intent(&AgentRunRequest {
+                task_prompt: "Where do we update the user session".into(),
+                interactive_chat_enabled: true,
+                ..Default::default()
+            }),
+            PromptExecutionKind::FolderInquiry
+        );
+        assert_eq!(
+            classify_prompt_intent(&AgentRunRequest {
+                task_prompt: "Can you fix the off-by-one bug in @src/app.py?".into(),
+                explicit_files: vec!["src/app.py".into()],
+                interactive_chat_enabled: true,
+                ..Default::default()
+            }),
+            PromptExecutionKind::CodeEdit
+        );
+
+        let deps = RuntimeDeps {
+            worktrees: WorktreeManager::discover(dir.path(), None).unwrap(),
+            ledger: Arc::new(LedgerStore::open_in_repo(dir.path()).unwrap()),
+            sandbox: Arc::new(NativeOsSandbox::new()),
+            pricing: PricingRegistry::default(),
+            bus: CoordinatorBus::new("sess-chat", None),
+        };
+
+        // 2) "Hello" responds in 0 LLM tokens without touching the LLM provider or failing!
+        let empty_llm = Arc::new(MockLlmProvider::with_outputs(vec![]));
+        let hello_res = run_single_agent_pipeline(
+            &deps,
+            empty_llm,
+            AgentRunRequest {
+                session_id: "sess-chat".into(),
+                agent_id: "main".into(),
+                model_spec: "mock/fast".into(),
+                task_prompt: "Hello!".into(),
+                interactive_chat_enabled: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(hello_res.receipt.status, "answered");
+        assert_eq!(hello_res.receipt.exit_code, 0);
+        assert_eq!(hello_res.receipt.tokens.total_tokens(), 0);
+
+        // 3) Ambiguous prompt with an edit word ("Hello, I want to build something here") where the LLM
+        //    replies conversationally in prose instead of a patch MUST succeed as "answered", NOT fail!
+        let prose_llm = Arc::new(MockLlmProvider::with_outputs(vec![
+            "Sure! Tell me which feature or file in `src/app.py` you would like to build.".into(),
+        ]));
+        let fallback_res = run_single_agent_pipeline(
+            &deps,
+            prose_llm,
+            AgentRunRequest {
+                session_id: "sess-chat".into(),
+                agent_id: "main".into(),
+                model_spec: "mock/fast".into(),
+                task_prompt: "Hello, I want to build something here".into(),
+                interactive_chat_enabled: true,
+                auto_dream_threshold: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(fallback_res.receipt.status, "answered");
+        assert_eq!(fallback_res.receipt.exit_code, 0);
+        assert_eq!(fallback_res.receipt.retries_used, 0);
     }
 }

@@ -468,6 +468,7 @@ Do NOT modify test files.\n\nEXERCISE SPECIFICATION:\n{}",
             thinking_override: None,
             auto_apply_to_main: true,
             reuse_existing_worktree: false,
+            interactive_chat_enabled: false,
             auto_dream_threshold: None,
         },
     )

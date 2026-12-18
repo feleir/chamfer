@@ -60,8 +60,17 @@ pub struct AgentRunRequest {
     pub auto_apply_to_main: bool,
     /// When true, reuses the agent window's existing worktree so follow-up prompts build on prior edits.
     pub reuse_existing_worktree: bool,
+    /// Enables conversational/greeting handling and non-failing prose fallback for interactive CLI/TUI sessions.
+    pub interactive_chat_enabled: bool,
     /// Automatically spawns detached `chamfer-dreamd --once` after accumulating N unconsolidated episodes.
     pub auto_dream_threshold: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptExecutionKind {
+    InstantGreetingOrHelp,
+    FolderInquiry,
+    CodeEdit,
 }
 
 impl Default for AgentRunRequest {
@@ -86,6 +95,7 @@ impl Default for AgentRunRequest {
             thinking_override: None,
             auto_apply_to_main: false,
             reuse_existing_worktree: false,
+            interactive_chat_enabled: false,
             auto_dream_threshold: Some(5),
         }
     }
@@ -114,8 +124,14 @@ pub async fn run_single_agent_pipeline(
     llm: Arc<dyn LlmProvider>,
     req: AgentRunRequest,
 ) -> Result<AgentPipelineResult> {
-    if is_folder_inquiry_prompt(&req) {
-        return run_folder_inquiry_pipeline(deps, llm, req).await;
+    match classify_prompt_intent(&req) {
+        PromptExecutionKind::InstantGreetingOrHelp => {
+            return run_instant_greeting_pipeline(deps, req);
+        }
+        PromptExecutionKind::FolderInquiry => {
+            return run_folder_inquiry_pipeline(deps, llm, req).await;
+        }
+        PromptExecutionKind::CodeEdit => {}
     }
 
     let wt = deps.worktrees.open_or_create_worktree(
@@ -676,7 +692,7 @@ pub async fn run_single_agent_pipeline(
         ) {
             Ok(s) => s,
             Err((is_parse_err, err_msg)) => {
-                let _ = deps.ledger.record_turn(
+                let turn_rec = deps.ledger.record_turn(
                     &req.session_id,
                     &req.agent_id,
                     turn_idx,
@@ -686,6 +702,85 @@ pub async fn run_single_agent_pipeline(
                     &gen_resp.wire,
                 );
                 cumulative_usage.accumulate(&turn_usage);
+
+                // Interactive Safety Net: if the user typed an ambiguous/conversational message and on Turn 0
+                // the model responded in clean prose rather than emitting broken patch markers, succeed cleanly
+                // as an answered message instead of failing in red!
+                if req.interactive_chat_enabled
+                    && turn_idx == 0
+                    && is_parse_err
+                    && !gen_resp.content.trim().is_empty()
+                    && !looks_like_attempted_patch(&gen_resp.content)
+                {
+                    if let Ok(rec) = turn_rec {
+                        deps.bus.publish(SessionEvent::WireExchangeRecorded {
+                            agent_id: req.agent_id.clone(),
+                            turn_id: rec.id,
+                            request_preview: gen_resp
+                                .wire
+                                .request_payload
+                                .chars()
+                                .take(1200)
+                                .collect(),
+                            response_preview: gen_resp
+                                .wire
+                                .response_payload
+                                .chars()
+                                .take(1200)
+                                .collect(),
+                            usage: turn_usage,
+                        });
+                    }
+                    let note = "\n\n(No files were modified — describe the concrete code change or @file when you want me to edit code.)";
+                    deps.bus.publish(SessionEvent::StreamContent {
+                        agent_id: req.agent_id.clone(),
+                        delta: note.into(),
+                    });
+                    deps.bus.publish(SessionEvent::AgentStageChanged {
+                        agent_id: req.agent_id.clone(),
+                        stage: AgentStage::Succeeded,
+                    });
+                    deps.bus.publish(SessionEvent::AgentFinished {
+                        agent_id: req.agent_id.clone(),
+                        succeeded: true,
+                        cumulative_usage: cumulative_usage.clone(),
+                        message: "answered".into(),
+                    });
+                    let (provider_name, model_short) =
+                        PricingRegistry::split_model_spec(&last_model_spec_used);
+                    let receipt = ExecutionReceipt {
+                        session_id: req.session_id,
+                        status: "answered".into(),
+                        exit_code: HeadlessExitCode::Green as i32,
+                        worktree_path: wt.path.to_string_lossy().into_owned(),
+                        branch: wt.branch.clone(),
+                        files_changed: Vec::new(),
+                        diff_unified: String::new(),
+                        verification: VerificationSummary {
+                            syntax_ok: true,
+                            command_executed: None,
+                            tests_passed: 0,
+                            tests_failed: 0,
+                            distilled_failure: None,
+                            sandboxed: false,
+                            sandbox_backend: "conversational-reply".into(),
+                        },
+                        preflight_breakdown: breakdown,
+                        cost_usd: cumulative_usage.cost_usd,
+                        cloud_equiv_usd: cumulative_usage.cloud_equiv_usd,
+                        tokens: cumulative_usage,
+                        provider: provider_name,
+                        model: model_short,
+                        retries_used: 0,
+                    };
+                    return Ok(AgentPipelineResult {
+                        receipt,
+                        worktree: wt,
+                        episode_id: Uuid::new_v4().to_string(),
+                        response_text: Some(format!("{}{note}", gen_resp.content)),
+                    });
+                }
+
                 if is_parse_err {
                     repair_diagnostic = Some(format!(
                         "Edit format parse error: {err_msg}. Emit valid {active_edit_format} blocks with exact relative file paths."
@@ -1066,60 +1161,154 @@ pub async fn run_single_agent_pipeline(
 }
 
 pub fn is_folder_inquiry_prompt(req: &AgentRunRequest) -> bool {
+    matches!(
+        classify_prompt_intent(req),
+        PromptExecutionKind::InstantGreetingOrHelp | PromptExecutionKind::FolderInquiry
+    )
+}
+
+pub fn classify_prompt_intent(req: &AgentRunRequest) -> PromptExecutionKind {
     if req.spec.is_some()
         || req.edit_format_override.is_some()
-        || std::env::var("CHAMFER_DISABLE_AUTO_DREAM").as_deref() == Ok("1")
+        || (!req.interactive_chat_enabled
+            && std::env::var("CHAMFER_DISABLE_AUTO_DREAM").as_deref() == Ok("1"))
     {
-        return false;
+        return PromptExecutionKind::CodeEdit;
     }
     let trimmed = req.task_prompt.trim();
     if trimmed.is_empty() {
-        return false;
+        return PromptExecutionKind::CodeEdit;
     }
-    for prefix in ["/ask ", "/explain ", "/check ", "/summary", "/overview"] {
-        if trimmed.to_ascii_lowercase().starts_with(prefix) {
-            return true;
+    let lower_trim = trimmed.to_ascii_lowercase();
+    if matches!(lower_trim.as_str(), "/help" | "help" | "?") {
+        return PromptExecutionKind::InstantGreetingOrHelp;
+    }
+    for prefix in [
+        "/ask ",
+        "/explain ",
+        "/check ",
+        "/summary",
+        "/overview",
+        "/chat ",
+    ] {
+        if lower_trim.starts_with(prefix) {
+            return PromptExecutionKind::FolderInquiry;
         }
     }
 
-    let lower = format!(" {} ", trimmed.to_ascii_lowercase());
-    let edit_markers = [
-        " fix ",
-        " add ",
-        " implement",
-        " create ",
-        " write ",
-        " refactor",
-        " update ",
-        " modify",
-        " change ",
-        " remove ",
-        " delete ",
-        " replace ",
-        " rename ",
-        " migrate",
-        " port ",
-        " convert ",
-        " bump ",
-        " patch ",
-        " edit ",
-        " build a ",
-        " generate a ",
-    ];
-    if edit_markers.iter().any(|m| lower.contains(m)) {
-        return false;
+    // Normalize punctuation into clean words for word-boundary checks
+    let clean_words: Vec<String> = lower_trim
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '\'')
+        .filter(|w| !w.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    let normalized = clean_words.join(" ");
+
+    // 1) Instant `<2 ms`, `0`-token response for casual greetings & conversational acknowledgements
+    if req.explicit_files.is_empty() && clean_words.len() <= 5 {
+        const GREETINGS: &[&str] = &[
+            "hello",
+            "hi",
+            "hey",
+            "hola",
+            "yo",
+            "sup",
+            "greetings",
+            "good morning",
+            "good afternoon",
+            "good evening",
+            "hi there",
+            "hello there",
+            "hey there",
+            "hi chamfer",
+            "hello chamfer",
+            "hey chamfer",
+            "thanks",
+            "thank you",
+            "thx",
+            "ok",
+            "okay",
+            "cool",
+            "nice",
+            "great",
+            "awesome",
+            "ping",
+            "are you there",
+            "who are you",
+            "what can you do",
+        ];
+        if GREETINGS.contains(&normalized.as_str()) {
+            return PromptExecutionKind::InstantGreetingOrHelp;
+        }
     }
 
+    // 2) Interrogative question openers ALWAYS route to Q&A (even if the question mentions words like
+    //    `add`, `update`, or `delete`, e.g. "How do I add a route?" or "Where do we update prices?")!
+    const QUESTION_OPENERS: &[&str] = &[
+        "what ",
+        "what's ",
+        "whats ",
+        "why ",
+        "where ",
+        "when ",
+        "which ",
+        "who ",
+        "whose ",
+        "explain",
+        "describe",
+        "summarize",
+        "tell me",
+        "show me",
+        "walk me through",
+        "can you check",
+        "could you check",
+        "can you explain",
+        "could you explain",
+        "can you tell",
+        "could you tell",
+        "can you show",
+        "could you show",
+        "can you describe",
+        "can you summarize",
+        "do you ",
+        "do we ",
+        "does this ",
+        "does it ",
+        "does the ",
+        "is there ",
+        "is this ",
+        "is it ",
+        "are there ",
+        "are we ",
+    ];
+    if QUESTION_OPENERS.iter().any(|op| lower_trim.starts_with(op))
+        || (lower_trim.starts_with("how ") && !lower_trim.starts_with("how about "))
+    {
+        return PromptExecutionKind::FolderInquiry;
+    }
+
+    let has_edit_verb = has_code_edit_verb(&clean_words);
+
+    // 3) Prompts ending with `?`: treat as Q&A unless phrased as a polite edit request ("Can you fix ...?")
+    if trimmed.ends_with('?') {
+        let polite_edit_request = (lower_trim.starts_with("can you ")
+            || lower_trim.starts_with("could you ")
+            || lower_trim.starts_with("would you ")
+            || lower_trim.starts_with("will you ")
+            || lower_trim.starts_with("please "))
+            && has_edit_verb;
+        if !polite_edit_request {
+            return PromptExecutionKind::FolderInquiry;
+        }
+    }
+
+    // 4) Read-only analysis phrases without direct mutation verbs
+    let padded = format!(" {lower_trim} ");
     let inquiry_markers = [
         "what does ",
         "what is ",
         "what are ",
         "check what ",
-        "can you check",
-        "could you check",
-        "explain",
-        "describe",
-        "summarize",
         "summary of",
         "overview",
         "how does ",
@@ -1128,16 +1317,191 @@ pub fn is_folder_inquiry_prompt(req: &AgentRunRequest) -> bool {
         "where is ",
         "where are ",
         "which file",
-        "list ",
-        "show me ",
-        "tell me ",
         "analyze",
         "understand",
         "inspect",
-        "walk me through",
         "review ",
+        "audit ",
     ];
-    trimmed.ends_with('?') || inquiry_markers.iter().any(|m| lower.contains(m))
+    if !has_edit_verb && inquiry_markers.iter().any(|m| padded.contains(m)) {
+        return PromptExecutionKind::FolderInquiry;
+    }
+
+    // 5) In interactive mode, if the prompt contains NO code-editing verbs at all (e.g. "Hello friend",
+    //    "architecture details", "thoughts on this repo"), answer conversationally instead of failing codegen!
+    if req.interactive_chat_enabled && !has_edit_verb {
+        return PromptExecutionKind::FolderInquiry;
+    }
+
+    PromptExecutionKind::CodeEdit
+}
+
+fn has_code_edit_verb(words: &[String]) -> bool {
+    const EDIT_VERBS: &[&str] = &[
+        "fix",
+        "fixes",
+        "add",
+        "implement",
+        "create",
+        "write",
+        "refactor",
+        "update",
+        "modify",
+        "change",
+        "remove",
+        "delete",
+        "replace",
+        "rename",
+        "migrate",
+        "port",
+        "convert",
+        "bump",
+        "patch",
+        "edit",
+        "rewrite",
+        "optimize",
+        "simplify",
+        "extract",
+        "inline",
+        "deduplicate",
+        "wire",
+        "expose",
+        "enforce",
+        "upgrade",
+        "downgrade",
+        "scaffold",
+        "generate",
+        "build",
+        "clean",
+        "format",
+        "move",
+        "split",
+        "merge",
+        "handle",
+        "support",
+        "enable",
+        "disable",
+        "prevent",
+        "allow",
+        "configure",
+    ];
+    words.iter().any(|w| EDIT_VERBS.contains(&w.as_str()))
+}
+
+fn looks_like_attempted_patch(output: &str) -> bool {
+    output.contains("<<<<<<<")
+        || output.contains("=======")
+        || output.contains(">>>>>>>")
+        || output.contains("@@ -")
+        || output.lines().any(|l| {
+            let t = l.trim();
+            t.starts_with("FILE:") || t.starts_with("--- a/") || t.starts_with("+++ b/")
+        })
+}
+
+fn run_instant_greeting_pipeline(
+    deps: &RuntimeDeps,
+    req: AgentRunRequest,
+) -> Result<AgentPipelineResult> {
+    let repo_root = deps.worktrees.repo_root().to_path_buf();
+    let folder_name = repo_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("workspace");
+    let (file_count, sample_file) = RepoIndex::build(&repo_root)
+        .map(|idx| {
+            let count = idx.workspace_files.len();
+            let sample = idx
+                .files
+                .keys()
+                .next()
+                .cloned()
+                .or_else(|| idx.workspace_files.first().map(|(p, _)| p.clone()))
+                .unwrap_or_else(|| "src/main.rs".into());
+            (count, sample)
+        })
+        .unwrap_or((0, "src/main.rs".into()));
+
+    deps.bus.publish(SessionEvent::AgentSpawned {
+        agent_id: req.agent_id.clone(),
+        role: req.role.clone(),
+        model: req.model_spec.clone(),
+        worktree_path: repo_root.to_string_lossy().into_owned(),
+        branch: "read-only".into(),
+        token_budget: req.max_input_token_budget,
+    });
+
+    let reply = format!(
+        "Hi! I'm Chamfer (`{}`), active in `{}` ({} indexed project files).\n\n\
+You can ask questions about this folder or give coding instructions directly:\n\
+  • Ask questions       : \"What does this repository do?\", \"How does `{sample_file}` work?\"\n\
+  • Edit or add code    : \"Add input validation to @{sample_file}\", \"Fix failing tests\"\n\
+  • Parallel subagents  : Give a multi-file goal (or `/swarm <goal>`) and `main` will spin up & merge subagents\n\
+  • Models & windows    : `/model` (live Ollama & Cloud picker), `[+ New Task]` / `Ctrl+N`, `/quit`\n",
+        req.model_spec, folder_name, file_count
+    );
+
+    let usage = TokenUsage::default();
+    let breakdown = TokenBreakdown::default();
+    deps.bus.publish(SessionEvent::PreFlightMetered {
+        agent_id: req.agent_id.clone(),
+        turn_index: 0,
+        breakdown,
+    });
+    deps.bus.publish(SessionEvent::StreamContent {
+        agent_id: req.agent_id.clone(),
+        delta: reply.clone(),
+    });
+    deps.bus.publish(SessionEvent::AgentStageChanged {
+        agent_id: req.agent_id.clone(),
+        stage: AgentStage::Succeeded,
+    });
+    deps.bus.publish(SessionEvent::AgentFinished {
+        agent_id: req.agent_id.clone(),
+        succeeded: true,
+        cumulative_usage: usage.clone(),
+        message: "answered".into(),
+    });
+
+    let (provider_name, model_short) = PricingRegistry::split_model_spec(&req.model_spec);
+    let receipt = ExecutionReceipt {
+        session_id: req.session_id,
+        status: "answered".into(),
+        exit_code: HeadlessExitCode::Green as i32,
+        worktree_path: repo_root.to_string_lossy().into_owned(),
+        branch: "read-only".into(),
+        files_changed: Vec::new(),
+        diff_unified: String::new(),
+        verification: VerificationSummary {
+            syntax_ok: true,
+            command_executed: None,
+            tests_passed: 0,
+            tests_failed: 0,
+            distilled_failure: None,
+            sandboxed: false,
+            sandbox_backend: "instant-help".into(),
+        },
+        preflight_breakdown: breakdown,
+        cost_usd: 0.0,
+        cloud_equiv_usd: 0.0,
+        tokens: usage,
+        provider: provider_name,
+        model: model_short,
+        retries_used: 0,
+    };
+    let dummy_wt = WorktreeHandle {
+        session_id: receipt.session_id.clone(),
+        agent_id: req.agent_id,
+        branch: "read-only".into(),
+        path: repo_root,
+        base_commit: "HEAD".into(),
+    };
+    Ok(AgentPipelineResult {
+        receipt,
+        worktree: dummy_wt,
+        episode_id: Uuid::new_v4().to_string(),
+        response_text: Some(reply),
+    })
 }
 
 async fn run_folder_inquiry_pipeline(
@@ -1178,6 +1542,7 @@ async fn run_folder_inquiry_pipeline(
         .strip_prefix("/ask ")
         .or_else(|| req.task_prompt.trim().strip_prefix("/explain "))
         .or_else(|| req.task_prompt.trim().strip_prefix("/check "))
+        .or_else(|| req.task_prompt.trim().strip_prefix("/chat "))
         .unwrap_or(req.task_prompt.trim())
         .to_string();
 
@@ -1189,10 +1554,34 @@ async fn run_folder_inquiry_pipeline(
         stage: AgentStage::Slicing,
     });
 
+    let q_lower = clean_question.to_ascii_lowercase();
+    let is_broad_overview = q_lower.contains("repository")
+        || q_lower.contains("repo")
+        || q_lower.contains("project")
+        || q_lower.contains("folder")
+        || q_lower.contains("codebase")
+        || q_lower.contains("overview")
+        || q_lower.contains("summarize")
+        || q_lower.contains("architecture");
+
+    // Adaptive token sizing for fast question prefill:
+    // - Pinned `@file` questions: ~1,050-token overview + pinned file
+    // - Targeted symbol/how/where/why questions: ~1,450-token slice
+    // - Broad repo overview questions: ~2,200-token full folder overview
+    let target_slice_budget = if !req.explicit_files.is_empty() {
+        1050
+    } else if is_broad_overview {
+        2200
+    } else {
+        1450
+    };
     let slice_budget = req
         .max_input_token_budget
         .saturating_sub(600)
-        .clamp(1600, 2800);
+        .min(target_slice_budget)
+        .max(900);
+    let max_out_tokens = if is_broad_overview { 1024 } else { 768 };
+
     let (overview_block, mut excerpts_block) =
         repo_index.build_folder_overview_blocks(&repo_root, &clean_question, &priors, slice_budget);
 
@@ -1205,9 +1594,9 @@ async fn run_folder_inquiry_pipeline(
         }
     }
 
-    let sys_prompt = "You are Chamfer, a local software engineering assistant operating directly inside the user's project folder shown below. \
-Answer the user's question accurately, concretely, and concisely based strictly on the real files, manifests, directories, and source code provided in LOCAL_WORKSPACE_ROOT, WORKSPACE_FILES, PROJECT_FILE, REPO_MAP_SYMBOLS, and FILE_EXCERPT. \
-Cite actual relative file paths and key modules/functions. Never say you cannot access external repositories—the local repository files are already loaded below.";
+    let sys_prompt = "You are Chamfer, a fast local software engineering assistant operating directly inside the user's project folder shown below. \
+Answer the user's question or message helpfully, accurately, and concisely based on the real files, manifests, directories, and source code provided below. \
+Cite actual relative file paths and key modules/functions when relevant. Never say you cannot access external repositories—the local workspace is already loaded below.";
 
     let task_block = format!("USER_QUESTION:\n{clean_question}");
     let breakdown = meter_prompt_breakdown(
@@ -1233,7 +1622,7 @@ Cite actual relative file paths and key modules/functions. Never say you cannot 
     let profile = deps.pricing.profile_for(&active_model_spec);
     let needed_ctx = breakdown
         .total_estimated_input()
-        .saturating_add(1536)
+        .saturating_add(max_out_tokens)
         .saturating_add(512);
     let safe_num_ctx = if needed_ctx <= profile.default_num_ctx {
         profile.default_num_ctx
@@ -1252,7 +1641,7 @@ Cite actual relative file paths and key modules/functions. Never say you cannot 
         messages: vec![ChatMessage::system(sys_prompt), ChatMessage::user(user_msg)],
         temperature: 0.1,
         num_ctx: safe_num_ctx,
-        max_output_tokens: Some(1536),
+        max_output_tokens: Some(max_out_tokens),
         thinking: req.thinking_override.unwrap_or(ThinkingMode::Off),
     };
 

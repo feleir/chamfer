@@ -314,8 +314,8 @@ impl MultiWindowApp {
             SessionEvent::WorkspaceConfigUpdated { model, auto_apply } => {
                 self.active_model_label = model.clone();
                 self.auto_apply = auto_apply;
-                if let Some(coord) = self.pane_mut("coordinator") {
-                    coord.model = model;
+                if let Some(main_pane) = self.pane_mut("main") {
+                    main_pane.model = model;
                 }
             }
             SessionEvent::ModelsCatalogLoaded {
@@ -661,8 +661,8 @@ impl MultiWindowApp {
                     AgentStage::Idle => vec![
                         Line::raw(""),
                         Line::styled(
-                            if pane.agent_id == "coordinator" {
-                                "  Main Coordinator Window — coding tasks typed while this window is selected are automatically pushed into a new worker task window (`task-1`, `task-2`, ...).\n  • Click any task window with your mouse (or press Tab / 1-9) to send prompts directly into that window.\n  • Click `[ + New Task ]` in the top bar (or press Ctrl+N / type `/new`) to manually open a new task window.\n  • Type `/swarm <goal>` to decompose & dispatch multiple parallel worker windows.\n  • Type `/model` (or click `[ Model: ... ]`) to pick from live Ollama & Cloud models."
+                            if pane.agent_id == "main" {
+                                "  Main Agent Window — talk directly to `main` for repository questions, code edits, and iterative follow-ups.\n  • When a task splits cleanly into parallel independent files/modules (or via `/swarm <goal>`), `main` automatically spins up `subagent-1`, `subagent-2`, ... windows and coordinates/merges their Git worktrees back via 3-Tier AST merge.\n  • Click any subagent or task window with your mouse (or press Tab / 1-9) to steer or enter data directly into it.\n  • Click `[ + New Task ]` in the top bar (or press Ctrl+N / `/new`) to manually open an independent task window.\n  • Click `[ Model: ... ]` (or type `/model`) to pick from live Ollama & Cloud models."
                             } else {
                                 "  Idle Task Window — click this window to select it, then type instructions in the Prompt Bar below."
                             },
@@ -702,11 +702,11 @@ impl MultiWindowApp {
     fn render_prompt_bar(&self, frame: &mut Frame<'_>, area: Rect) {
         self.hit_regions.borrow_mut().prompt_rect = Some(area);
         let target_desc = match self.panes.get(self.focused_idx) {
-            Some(p) if p.agent_id == "coordinator" => {
-                "coordinator (Main: pushes coding tasks -> new worker window)".to_string()
+            Some(p) if p.agent_id == "main" => {
+                "main (Main Agent — executes directly; spins up & coordinates subagents when parallel)".to_string()
             }
             Some(p) => format!("{} (Direct input to this window)", p.agent_id),
-            None => "new window".to_string(),
+            None => "main".to_string(),
         };
 
         let (border_color, title, content) = if self.input_focused {
@@ -1106,10 +1106,12 @@ async fn handle_keypress(
                 .await;
         }
         KeyCode::Char('c') if app.interactive_mode && app.modal == ActiveModal::None => {
-            if let Some(pos) = app.panes.iter().position(|p| p.agent_id == "coordinator") {
+            if let Some(pos) = app.panes.iter().position(|p| p.agent_id == "main") {
                 app.focused_idx = pos;
                 app.input_focused = true;
-                app.status_toast = "Selected 'coordinator' (Main) — coding tasks will dispatch to a new worker window".into();
+                app.status_toast =
+                    "Selected 'main' (Main Agent) — executes tasks directly and coordinates subagents when needed"
+                        .into();
             }
         }
         KeyCode::Char('/') if app.interactive_mode && app.modal == ActiveModal::None => {
@@ -1337,8 +1339,8 @@ pub async fn handle_mouse(
                 if app.interactive_mode {
                     app.input_focused = true;
                     if let Some(pane) = app.panes.get(*idx) {
-                        app.status_toast = if pane.agent_id == "coordinator" {
-                            "Selected [1] coordinator (Main) — coding tasks push to a new worker window; repo questions answer here".into()
+                        app.status_toast = if pane.agent_id == "main" {
+                            "Selected [1] main (Main Agent) — executes tasks directly and coordinates subagents when needed".into()
                         } else {
                             format!(
                                 "Selected [{}] {} — prompt below now sends directly into '{}'",

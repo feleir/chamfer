@@ -54,10 +54,10 @@ cargo install --path crates/chamfer-dream
 cargo build --release --bin chamfer --bin chamfer-dreamd
 
 # Interactive Multi-Window Workspace: just `cd` into ANY folder and run `chamfer`!
-#   • Window [1] `coordinator` pushes coding tasks into child worker windows (`task-1`, `task-2`, ...)
-#   • Click any window with the mouse (or Tab / 1-9) to send follow-up prompts directly into that window
-#   • Click `[ + New Task ]` (or Ctrl+N / `/new`) to manually open a fresh task window
-#   • Type `/swarm <goal>` to dispatch parallel worker windows, or `/model` to pick from live Ollama & Cloud models
+#   • Talk continuously to Window [1] `main` — `main` executes tasks directly by default, and spins up
+#     `subagent-1`, `subagent-2`, ... (merging their branches via 3-Tier AST merge) only when parallelizable
+#   • Click any subagent or task window with the mouse (or Tab / 1-9) to steer or send prompts directly to it
+#   • Click `[ + New Task ]` (or Ctrl+N / `/new`) to manually open an independent task window, or `/model` to pick models
 cd /path/to/your/project
 chamfer
 

@@ -8,8 +8,8 @@ use chamfer_bench::{
 };
 use chamfer_core::{
     ChangeRequestPayload, ControlCommand, DEFAULT_MAX_DREAM_RULE_TOKENS, EditFormatKind,
-    LedgerStore, LlmProvider, SandboxBackend, SessionEvent, SpecContract, SwarmManifest,
-    ThinkingMode, encode_ndjson,
+    LedgerStore, LlmProvider, ModelPickerItem, SandboxBackend, SessionEvent, SpecContract,
+    SwarmManifest, ThinkingMode, encode_ndjson,
 };
 use chamfer_dream::{DreamConfig, run_dream_cycle};
 use chamfer_llm::{OllamaProvider, PricingRegistry, ProviderRouter};
@@ -55,7 +55,7 @@ struct Cli {
     repo: PathBuf,
 
     /// Default model or speculative cascade for interactive workspace mode
-    #[arg(short, long, default_value = "ollama/qwen3.5:4b,ollama/qwen3.5:9b")]
+    #[arg(short, long, default_value = "ollama/qwen3.5:4b")]
     model: String,
 
     /// Disable automatic apply of verified patches in interactive workspace mode
@@ -71,8 +71,8 @@ enum Commands {
     /// Launch interactive multi-window TUI workspace on the target folder (default when no subcommand is given)
     #[command(visible_alias = "tui")]
     Ui {
-        /// Model or speculative cascade (`ollama/qwen3.5:4b,ollama/qwen3.5:9b`, `gemini/gemini-flash-lite-latest`, etc.)
-        #[arg(short, long, default_value = "ollama/qwen3.5:4b,ollama/qwen3.5:9b")]
+        /// Model or speculative cascade (`ollama/qwen3.5:4b`, `ollama/qwen3.5:4b,ollama/qwen3.5:9b`, `gemini/gemini-flash-lite-latest`, etc.)
+        #[arg(short, long, default_value = "ollama/qwen3.5:4b")]
         model: String,
         /// Disable automatic apply of verified patches onto working folder
         #[arg(long)]
@@ -891,6 +891,19 @@ async fn cmd_interactive_workspace(
     let supervisor = tokio::spawn(async move {
         while let Ok(cmd) = ctrl_rx.recv().await {
             match cmd {
+                ControlCommand::RequestModelsList => {
+                    let pricing_c = deps_sup.pricing.clone();
+                    let router_c = router_sup.clone();
+                    let bus_c = deps_sup.bus.clone();
+                    let cur_model = active_model.clone();
+                    tokio::spawn(async move {
+                        let items = discover_interactive_model_catalog(&router_c, &pricing_c).await;
+                        bus_c.publish(SessionEvent::ModelsCatalogLoaded {
+                            items,
+                            active_model: cur_model,
+                        });
+                    });
+                }
                 ControlCommand::ApplyAgentWorktree { agent_id } => {
                     let wt_path = deps_sup
                         .worktrees
@@ -945,9 +958,18 @@ async fn cmd_interactive_workspace(
                     }
                     if let Some(new_m) = trimmed.strip_prefix("/model") {
                         let candidate = new_m.trim();
-                        if candidate.is_empty() {
-                            deps_sup.bus.publish(SessionEvent::StatusMessage {
-                                message: format!("Current model/cascade: {active_model} (usage: /model <provider/model>)"),
+                        if candidate.is_empty() || candidate == "s" {
+                            let pricing_c = deps_sup.pricing.clone();
+                            let router_c = router_sup.clone();
+                            let bus_c = deps_sup.bus.clone();
+                            let cur_model = active_model.clone();
+                            tokio::spawn(async move {
+                                let items =
+                                    discover_interactive_model_catalog(&router_c, &pricing_c).await;
+                                bus_c.publish(SessionEvent::ModelsCatalogLoaded {
+                                    items,
+                                    active_model: cur_model,
+                                });
                             });
                             continue;
                         }
@@ -1226,6 +1248,134 @@ async fn cmd_interactive_workspace(
     supervisor.abort();
     let _ = std::fs::remove_file(&sock);
     tui_res
+}
+
+async fn discover_interactive_model_catalog(
+    router: &ProviderRouter,
+    pricing: &PricingRegistry,
+) -> Vec<ModelPickerItem> {
+    let mut items = Vec::new();
+    let ollama = OllamaProvider::new(None, pricing.clone());
+    if let Ok(mut local_models) = ollama.list_models().await {
+        let running = ollama.running_models().await.unwrap_or_default();
+        // Sort smallest/fastest first so 4B sits right at the top!
+        local_models.sort_by_key(|m| m.size_bytes.unwrap_or(u64::MAX));
+
+        let mut local_specs = Vec::new();
+        for m in &local_models {
+            let spec = format!("ollama/{}", m.id);
+            let gb = m.size_bytes.unwrap_or(0) as f64 / 1_000_000_000.0;
+            let warm = if running.iter().any(|r| r.name == m.id) {
+                " [WARM IN RAM]"
+            } else {
+                ""
+            };
+            let speed_hint = if gb > 0.0 && gb <= 5.0 {
+                " · fast"
+            } else {
+                ""
+            };
+            items.push(ModelPickerItem {
+                spec: spec.clone(),
+                detail: format!(
+                    "Local Ollama · {:.2} GB · {}{speed_hint} · $0.00{warm}",
+                    gb,
+                    m.runner.as_deref().unwrap_or("gguf")
+                ),
+            });
+            local_specs.push(spec);
+        }
+
+        if local_specs.len() >= 2 {
+            let cascade_spec = format!("{},{}", local_specs[0], local_specs[1]);
+            items.push(ModelPickerItem {
+                spec: cascade_spec,
+                detail: "Local Speculative Cascade (fast Turn 0 -> strong escalation) · $0.00"
+                    .into(),
+            });
+        }
+    }
+
+    // Check configured cloud providers (live Gemini API with 1.5s cap + configured profiles)
+    if let Ok(gemini) = router.resolve("gemini/gemini-flash-lite-latest") {
+        let mut added_gemini = false;
+        if let Ok(Ok(gmodels)) =
+            tokio::time::timeout(std::time::Duration::from_millis(1500), gemini.list_models()).await
+        {
+            for gm in gmodels {
+                if matches!(
+                    gm.id.as_str(),
+                    "gemini-flash-lite-latest"
+                        | "gemini-flash-latest"
+                        | "gemini-3.5-flash-lite"
+                        | "gemini-3.8-flash"
+                        | "gemini-4-hydrogen"
+                ) {
+                    items.push(ModelPickerItem {
+                        spec: format!("gemini/{}", gm.id),
+                        detail: format!(
+                            "Google Gemini Cloud · ctx={}",
+                            gm.context_length.unwrap_or(1_048_576)
+                        ),
+                    });
+                    added_gemini = true;
+                }
+            }
+        }
+        if !added_gemini {
+            items.push(ModelPickerItem {
+                spec: "gemini/gemini-flash-lite-latest".into(),
+                detail: "Google Gemini Cloud (fast Flash-Lite)".into(),
+            });
+            items.push(ModelPickerItem {
+                spec: "gemini/gemini-flash-latest".into(),
+                detail: "Google Gemini Cloud (Gemini 3.8 Flash)".into(),
+            });
+        }
+    }
+
+    for (env_vars, key_file, prefix, label) in [
+        (
+            &["DEEPSEEK_API_KEY"][..],
+            "deepseek_api_key",
+            "deepseek/",
+            "DeepSeek Cloud",
+        ),
+        (
+            &["ANTHROPIC_API_KEY"][..],
+            "anthropic_api_key",
+            "anthropic/",
+            "Anthropic Cloud",
+        ),
+        (
+            &["OPENAI_API_KEY"][..],
+            "openai_api_key",
+            "openai/",
+            "OpenAI Cloud",
+        ),
+        (
+            &["OPENROUTER_API_KEY"][..],
+            "openrouter_api_key",
+            "openrouter/",
+            "OpenRouter Cloud",
+        ),
+    ] {
+        if ProviderRouter::resolve_api_key(env_vars, key_file).is_some() {
+            for (k, prof) in &pricing.models {
+                if k.starts_with(prefix) {
+                    items.push(ModelPickerItem {
+                        spec: k.clone(),
+                        detail: format!(
+                            "{label} · ${:.2}/${:.2} per 1M tok",
+                            prof.input_cost_per_1m_usd, prof.output_cost_per_1m_usd
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    items
 }
 
 async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {

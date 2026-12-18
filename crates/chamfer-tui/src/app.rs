@@ -2,7 +2,8 @@ use crate::launcher::spawn_popout_os_window;
 use crate::layout::{WindowLayoutMode, compute_window_rects};
 use anyhow::Result;
 use chamfer_core::{
-    AgentStage, ControlCommand, SessionEvent, TokenBreakdown, TokenUsage, VerificationSummary,
+    AgentStage, ControlCommand, ModelPickerItem, SessionEvent, TokenBreakdown, TokenUsage,
+    VerificationSummary,
 };
 use crossterm::{
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
@@ -50,6 +51,10 @@ pub enum ActiveModal {
     WireInspector,
     DreamJournal,
     SteerPrompt(String),
+    ModelPicker {
+        items: Vec<ModelPickerItem>,
+        selected_idx: usize,
+    },
 }
 
 pub struct MultiWindowApp {
@@ -263,6 +268,23 @@ impl MultiWindowApp {
                 self.active_model_label = model;
                 self.auto_apply = auto_apply;
             }
+            SessionEvent::ModelsCatalogLoaded {
+                items,
+                active_model,
+            } => {
+                self.active_model_label = active_model.clone();
+                let selected_idx = items
+                    .iter()
+                    .position(|it| it.spec == active_model)
+                    .unwrap_or(0);
+                self.modal = ActiveModal::ModelPicker {
+                    items,
+                    selected_idx,
+                };
+                self.status_toast =
+                    "Model Picker: [Up/Down or j/k] select model, [Enter] switch, [Esc] cancel"
+                        .into();
+            }
         }
     }
 
@@ -314,6 +336,10 @@ impl MultiWindowApp {
             ActiveModal::WireInspector => self.render_wire_inspector_modal(frame),
             ActiveModal::DreamJournal => self.render_dream_modal(frame),
             ActiveModal::SteerPrompt(buf) => self.render_steer_modal(frame, buf),
+            ActiveModal::ModelPicker {
+                items,
+                selected_idx,
+            } => self.render_model_picker_modal(frame, items, *selected_idx),
         }
     }
 
@@ -404,7 +430,10 @@ impl MultiWindowApp {
                         "    /race <task>               Race multiple models side-by-side in parallel tiled windows",
                     ),
                     Line::raw(
-                        "    /model <spec>              Switch model or cascade (e.g. ollama/qwen3.5:9b or gemini/gemini-flash-lite-latest)",
+                        "    /model                     Open live interactive Model Picker (queries local Ollama API & cloud keys!)",
+                    ),
+                    Line::raw(
+                        "    /model <spec>              Or switch directly (e.g. /model ollama/qwen3.5:4b)",
                     ),
                     Line::raw(
                         "    /apply                     Apply focused window's worktree diff onto your working folder",
@@ -515,24 +544,52 @@ impl MultiWindowApp {
                 &pane.thinking_stream
             };
 
-            let styled_lines: Vec<Line<'_>> = body_source
-                .lines()
-                .map(|l| {
-                    if l.starts_with('+') && !l.starts_with("+++") {
-                        Line::styled(l.to_string(), Style::default().fg(Color::Green))
-                    } else if l.starts_with('-') && !l.starts_with("---") {
-                        Line::styled(l.to_string(), Style::default().fg(Color::Red))
-                    } else if l.starts_with("@@")
-                        || l.starts_with("<<<<<<<")
-                        || l.starts_with("=======")
-                        || l.starts_with(">>>>>>>")
-                    {
-                        Line::styled(l.to_string(), Style::default().fg(Color::Cyan))
-                    } else {
-                        Line::raw(l.to_string())
-                    }
-                })
-                .collect();
+            let styled_lines: Vec<Line<'_>> = if body_source.is_empty() {
+                match &pane.stage {
+                    AgentStage::Localizing | AgentStage::Slicing => vec![
+                        Line::raw(""),
+                        Line::styled(
+                            "  Indexing local workspace files & ranking AST symbol slices...",
+                            Style::default().fg(Color::Yellow),
+                        ),
+                    ],
+                    AgentStage::Generating | AgentStage::Repairing { .. } => vec![
+                        Line::raw(""),
+                        Line::styled(
+                            format!(
+                                "  Waiting for '{}' first token (prefilling ~{} workspace tokens)...",
+                                pane.model,
+                                pane.preflight.total_estimated_input()
+                            ),
+                            Style::default().fg(Color::Cyan),
+                        ),
+                        Line::styled(
+                            "  Tip: first cold request loads model weights into Ollama RAM; type `/model` to switch to fast `ollama/qwen3.5:4b`.",
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                    ],
+                    _ => Vec::new(),
+                }
+            } else {
+                body_source
+                    .lines()
+                    .map(|l| {
+                        if l.starts_with('+') && !l.starts_with("+++") {
+                            Line::styled(l.to_string(), Style::default().fg(Color::Green))
+                        } else if l.starts_with('-') && !l.starts_with("---") {
+                            Line::styled(l.to_string(), Style::default().fg(Color::Red))
+                        } else if l.starts_with("@@")
+                            || l.starts_with("<<<<<<<")
+                            || l.starts_with("=======")
+                            || l.starts_with(">>>>>>>")
+                        {
+                            Line::styled(l.to_string(), Style::default().fg(Color::Cyan))
+                        } else {
+                            Line::raw(l.to_string())
+                        }
+                    })
+                    .collect()
+            };
 
             let body = Paragraph::new(styled_lines)
                 .scroll((pane.scroll_offset, 0))
@@ -637,6 +694,65 @@ impl MultiWindowApp {
         );
         frame.render_widget(widget, popup);
     }
+
+    fn render_model_picker_modal(
+        &self,
+        frame: &mut Frame<'_>,
+        items: &[ModelPickerItem],
+        selected_idx: usize,
+    ) {
+        let popup = centered_rect(78, 68, frame.area());
+        frame.render_widget(Clear, popup);
+
+        let mut lines = vec![
+            Line::styled(
+                " Use [↑/↓] or [j/k] to highlight a model, [Enter] to activate, [Esc] to close:",
+                Style::default().fg(Color::DarkGray),
+            ),
+            Line::raw(""),
+        ];
+
+        if items.is_empty() {
+            lines.push(Line::raw(
+                "   (No models discovered — ensure `ollama serve` is running or a cloud key is configured)",
+            ));
+        } else {
+            for (idx, it) in items.iter().enumerate() {
+                let is_sel = idx == selected_idx;
+                let is_active = it.spec == self.active_model_label;
+                let cursor = if is_sel { " ▶ " } else { "   " };
+                let active_badge = if is_active { " ● ACTIVE" } else { "" };
+                let style = if is_sel {
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else if is_active {
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                lines.push(Line::styled(
+                    format!("{cursor}{:<38} | {}{active_badge}", it.spec, it.detail),
+                    style,
+                ));
+            }
+        }
+
+        let scroll_top = selected_idx.saturating_sub(10) as u16;
+        let widget = Paragraph::new(lines)
+            .scroll((scroll_top, 0))
+            .block(
+                Block::default()
+                    .title(" Select Active Model / Cascade (Live Ollama API + Cloud Profiles) ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Cyan)),
+            )
+            .wrap(Wrap { trim: false });
+        frame.render_widget(widget, popup);
+    }
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
@@ -706,6 +822,49 @@ async fn handle_keypress(
         return;
     }
 
+    if let ActiveModal::ModelPicker {
+        ref items,
+        ref mut selected_idx,
+    } = app.modal
+    {
+        match code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                app.modal = ActiveModal::None;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if !items.is_empty() {
+                    *selected_idx = if *selected_idx == 0 {
+                        items.len() - 1
+                    } else {
+                        *selected_idx - 1
+                    };
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if !items.is_empty() {
+                    *selected_idx = (*selected_idx + 1) % items.len();
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(chosen) = items.get(*selected_idx).cloned() {
+                    app.modal = ActiveModal::None;
+                    if app.interactive_mode {
+                        app.input_focused = true;
+                    }
+                    let _ = control_tx
+                        .send(ControlCommand::SubmitTask {
+                            prompt: format!("/model {}", chosen.spec),
+                        })
+                        .await;
+                } else {
+                    app.modal = ActiveModal::None;
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
     if let ActiveModal::SteerPrompt(ref mut buf) = app.modal {
         match code {
             KeyCode::Esc => app.modal = ActiveModal::None,
@@ -744,6 +903,12 @@ async fn handle_keypress(
                 }
                 if matches!(submitted.as_str(), "/quit" | "/exit" | "/q") {
                     app.should_quit = true;
+                    return;
+                }
+                if matches!(submitted.as_str(), "/model" | "/models") {
+                    app.status_toast =
+                        "Querying live Ollama API & configured cloud models...".into();
+                    let _ = control_tx.send(ControlCommand::RequestModelsList).await;
                     return;
                 }
                 let keep_input_focus = submitted.starts_with("/model")
@@ -823,6 +988,10 @@ async fn handle_keypress(
             } else {
                 WindowLayoutMode::Zoomed
             };
+        }
+        KeyCode::Char('m') if app.interactive_mode && app.modal == ActiveModal::None => {
+            app.status_toast = "Querying live Ollama API & configured cloud models...".into();
+            let _ = control_tx.send(ControlCommand::RequestModelsList).await;
         }
         KeyCode::Char('i') => {
             app.modal = if app.modal == ActiveModal::WireInspector {

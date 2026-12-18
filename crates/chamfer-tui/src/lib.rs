@@ -136,4 +136,48 @@ mod tests {
         assert!(rendered.contains("Task Prompt"));
         assert!(rendered.contains("Add retry backoff to @src/client.rs"));
     }
+
+    #[test]
+    fn model_picker_modal_renders_live_ollama_and_cloud_catalog() {
+        let backend = TestBackend::new(130, 38);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = MultiWindowApp::new_interactive(
+            "/Users/dev/cardmarket".into(),
+            "ollama/qwen3.5:9b".into(),
+            true,
+            None,
+        );
+        app.ingest_event(SessionEvent::ModelsCatalogLoaded {
+            items: vec![
+                chamfer_core::ModelPickerItem {
+                    spec: "ollama/qwen3.5:4b".into(),
+                    detail: "Local Ollama · 3.97 GB · mlx · fast · $0.00".into(),
+                },
+                chamfer_core::ModelPickerItem {
+                    spec: "ollama/qwen3.5:9b".into(),
+                    detail: "Local Ollama · 7.64 GB · mlx · $0.00 [WARM IN RAM]".into(),
+                },
+            ],
+            active_model: "ollama/qwen3.5:9b".into(),
+        });
+        assert!(matches!(
+            app.modal,
+            ActiveModal::ModelPicker {
+                selected_idx: 1,
+                ..
+            }
+        ));
+
+        terminal.draw(|f| app.render(f)).unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains("Select Active Model / Cascade"));
+        assert!(rendered.contains("ollama/qwen3.5:4b"));
+        assert!(rendered.contains("ACTIVE"));
+    }
 }

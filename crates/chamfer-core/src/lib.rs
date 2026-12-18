@@ -4,7 +4,7 @@ pub mod spec;
 pub mod traits;
 pub mod types;
 
-pub use ipc::{ControlCommand, SessionEvent, decode_ndjson, encode_ndjson};
+pub use ipc::{ControlCommand, ModelPickerItem, SessionEvent, decode_ndjson, encode_ndjson};
 pub use ledger::{
     DEFAULT_MAX_DREAM_RULE_TOKENS, DreamJournalEntry, DreamRule, EpisodeRecord,
     LearnedModelProfile, LedgerStats, LedgerStore, RepoMapPrior, TurnRecord,

@@ -99,7 +99,8 @@ impl CoordinatorBus {
         match cmd {
             ControlCommand::SubscribeSnapshot
             | ControlCommand::SubmitTask { .. }
-            | ControlCommand::ApplyAgentWorktree { .. } => {}
+            | ControlCommand::ApplyAgentWorktree { .. }
+            | ControlCommand::RequestModelsList => {}
             ControlCommand::PauseAgent { agent_id } => {
                 let mut map = self.controls.lock().unwrap();
                 map.entry(agent_id).or_default().paused = true;

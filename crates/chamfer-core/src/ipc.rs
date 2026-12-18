@@ -2,6 +2,12 @@ use crate::types::{AgentStage, TokenBreakdown, TokenUsage, VerificationSummary};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelPickerItem {
+    pub spec: String,
+    pub detail: String,
+}
+
 /// Real-time NDJSON event stream broadcast over `.chamfer/run/<session>.sock` to all open windows.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -78,6 +84,10 @@ pub enum SessionEvent {
         model: String,
         auto_apply: bool,
     },
+    ModelsCatalogLoaded {
+        items: Vec<ModelPickerItem>,
+        active_model: String,
+    },
 }
 
 /// Bidirectional user control commands sent from any TUI pane or pop-out OS window to the Coordinator.
@@ -92,6 +102,7 @@ pub enum ControlCommand {
     SetBudget { agent_id: String, max_tokens: u32 },
     SubmitTask { prompt: String },
     ApplyAgentWorktree { agent_id: String },
+    RequestModelsList,
     AbortSession,
 }
 

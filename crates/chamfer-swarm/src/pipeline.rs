@@ -1141,11 +1141,7 @@ async fn run_folder_inquiry_pipeline(
 ) -> Result<AgentPipelineResult> {
     let repo_root = deps.worktrees.repo_root().to_path_buf();
     let (active_model_spec, active_llm): (String, Arc<dyn LlmProvider>) =
-        if let Some(strongest) = req.cascade_chain.last() {
-            (strongest.model_spec.clone(), strongest.provider.clone())
-        } else {
-            (req.model_spec.clone(), llm)
-        };
+        (req.model_spec.clone(), llm);
 
     deps.bus.publish(SessionEvent::AgentSpawned {
         agent_id: req.agent_id.clone(),
@@ -1181,7 +1177,7 @@ async fn run_folder_inquiry_pipeline(
     let slice_budget = req
         .max_input_token_budget
         .saturating_sub(600)
-        .clamp(1800, 6000);
+        .clamp(1600, 2800);
     let (overview_block, mut excerpts_block) =
         repo_index.build_folder_overview_blocks(&repo_root, &clean_question, &priors, slice_budget);
 

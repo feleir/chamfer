@@ -125,7 +125,7 @@ async fn run_nrem_rule_consolidation_pass(
         let scope_hint = derive_scope_glob(scope_files);
         digest.push_str(&format!(
             "EPISODE [{}] scope_hint={} retries={} syntax_errs={} ut_passed={}\nTASK: {}\n",
-            &ep.id[..8.min(ep.id.len())],
+            ep.id.chars().take(8).collect::<String>(),
             scope_hint,
             ep.retry_count,
             ep.syntax_errors,

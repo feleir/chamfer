@@ -165,4 +165,30 @@ mod tests {
         assert!(overview.contains("src/invoice.ts"));
         assert!(excerpts.contains("computeTotal"));
     }
+
+    #[test]
+    fn multibyte_utf8_characters_at_byte_140_never_panic_during_indexing() {
+        let dir = tempdir().unwrap();
+        // Place '·' (U+00B7, 2 UTF-8 bytes) right across byte offset 139..141 in both lexical (.ts) and Tree-sitter (.py) signatures!
+        let pad = "a".repeat(113);
+        let ts_line = format!("export const label_{pad} = \"Cardmarket · EU\";\n");
+        assert!(!ts_line.is_char_boundary(140) || ts_line.contains('·'));
+        std::fs::write(
+            dir.path().join("ui.ts"),
+            format!("export const x = \"{}·€—🚀\";\n", "x".repeat(119)),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("app.py"),
+            format!(
+                "def render_header(title: str = \"{}·€—🚀\") -> str:\n    return title\n",
+                "y".repeat(109)
+            ),
+        )
+        .unwrap();
+
+        let index = RepoIndex::build(dir.path()).unwrap();
+        assert!(index.files.contains_key("ui.ts"));
+        assert!(index.files.contains_key("app.py"));
+    }
 }

@@ -694,11 +694,7 @@ fn try_extract_lexical_definition(trimmed: &str) -> Option<(&'static str, String
                 .collect();
             if name.len() >= 2 {
                 let sig_raw = trimmed.trim_end_matches('{').trim_end_matches(':').trim();
-                let sig = if sig_raw.len() > 140 {
-                    format!("{}...", &sig_raw[..140])
-                } else {
-                    sig_raw.to_string()
-                };
+                let sig = truncate_utf8_chars(sig_raw, 140);
                 return Some((kind, name, sig));
             }
         }
@@ -781,8 +777,8 @@ fn extract_compact_signature(node: Node<'_>, src: &[u8]) -> String {
     let end = node
         .child_by_field_name("body")
         .map(|b| b.start_byte())
-        .unwrap_or_else(|| node.end_byte().min(start + 160));
-    let slice = std::str::from_utf8(&src[start..end.max(start)]).unwrap_or("");
+        .unwrap_or_else(|| node.end_byte().min(start + 240));
+    let slice = String::from_utf8_lossy(&src[start..end.max(start)]);
     let collapsed = slice
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -791,10 +787,16 @@ fn extract_compact_signature(node: Node<'_>, src: &[u8]) -> String {
         .trim_end_matches(':')
         .trim()
         .to_string();
-    if collapsed.len() > 140 {
-        format!("{}...", &collapsed[..140])
+    truncate_utf8_chars(&collapsed, 140)
+}
+
+fn truncate_utf8_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
     } else {
-        collapsed
+        prefix
     }
 }
 

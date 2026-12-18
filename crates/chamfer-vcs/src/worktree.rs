@@ -168,11 +168,10 @@ impl WorktreeManager {
         let mut unified_diff = run_git(&handle.path, &["diff", &handle.base_commit])?;
 
         for line in status_out.lines() {
-            if line.len() < 4 {
+            let (Some(code), Some(rest)) = (line.get(..2), line.get(3..)) else {
                 continue;
-            }
-            let code = &line[..2];
-            let rel_path = line[3..].trim().to_string();
+            };
+            let rel_path = rest.trim().to_string();
             if is_ephemeral_runtime_artifact(&rel_path) {
                 continue;
             }
@@ -210,8 +209,10 @@ impl WorktreeManager {
         status_out
             .lines()
             .filter_map(|line| {
-                if line.len() >= 4 && &line[..2] == "??" {
-                    Some(line[3..].trim().to_string())
+                if line.get(..2) == Some("??")
+                    && let Some(rest) = line.get(3..)
+                {
+                    Some(rest.trim().to_string())
                 } else {
                     None
                 }

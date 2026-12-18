@@ -64,9 +64,12 @@ enum Commands {
     Run {
         /// Coding task description
         prompt: String,
-        /// Target model (`ollama/qwen3.5:9b`, `anthropic/...`, `openai/...`, `gemini/...`)
+        /// Target model (`ollama/qwen3.5:9b`, or comma-separated cascade `ollama/qwen3.5:4b,ollama/qwen3.5:9b`)
         #[arg(short, long, default_value = "ollama/qwen3.5:9b")]
         model: String,
+        /// Optional speculative escalation chain (e.g. `ollama/qwen3.5:4b,ollama/qwen3.5:9b`)
+        #[arg(long, value_delimiter = ',')]
+        cascade: Vec<String>,
         /// Optional pinned target files (comma-separated or repeated)
         #[arg(short, long, value_delimiter = ',')]
         files: Vec<String>,
@@ -109,6 +112,9 @@ enum Commands {
         stdin: bool,
         #[arg(short, long, default_value = "ollama/qwen3.5:9b")]
         model: String,
+        /// Optional speculative escalation chain (e.g. `ollama/qwen3.5:4b,ollama/qwen3.5:9b`)
+        #[arg(long, value_delimiter = ',')]
+        cascade: Vec<String>,
         #[arg(short, long, value_delimiter = ',')]
         files: Vec<String>,
         #[arg(long)]
@@ -699,6 +705,7 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
         Commands::Run {
             prompt,
             model,
+            cascade,
             files,
             tui,
             os_window,
@@ -734,12 +741,14 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
                 pricing: pricing.clone(),
                 bus: bus.clone(),
             });
-            let llm = router.resolve(&model)?;
+            let (primary_model, llm, cascade_chain) =
+                resolve_model_or_cascade(&router, &model, &cascade)?;
             let req = AgentRunRequest {
                 session_id: session_id.clone(),
                 agent_id: "coder-1".into(),
                 role: "Surgical Coder".into(),
-                model_spec: model,
+                model_spec: primary_model,
+                cascade_chain,
                 task_prompt: prompt,
                 explicit_files: files,
                 verify_enabled: !no_verify,
@@ -776,6 +785,7 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
             prompt,
             stdin,
             model,
+            cascade,
             files,
             spec,
             verify,
@@ -824,7 +834,8 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
                 pricing,
                 bus,
             };
-            let llm = router.resolve(&model)?;
+            let (primary_model, llm, cascade_chain) =
+                resolve_model_or_cascade(&router, &model, &cascade)?;
             let res = run_single_agent_pipeline(
                 &deps,
                 llm,
@@ -832,7 +843,8 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
                     session_id,
                     agent_id: "exec-1".into(),
                     role: "Headless Code Engine".into(),
-                    model_spec: model,
+                    model_spec: primary_model,
+                    cascade_chain,
                     task_prompt: task_text,
                     spec: spec_contract,
                     explicit_files: files,
@@ -1493,4 +1505,43 @@ fn print_human_receipt(r: &chamfer_core::ExecutionReceipt) {
     if !r.diff_unified.is_empty() {
         println!("{}", r.diff_unified);
     }
+}
+
+fn resolve_model_or_cascade(
+    router: &ProviderRouter,
+    model_arg: &str,
+    explicit_cascade: &[String],
+) -> Result<(
+    String,
+    Arc<dyn chamfer_core::LlmProvider>,
+    Vec<chamfer_swarm::CascadeTier>,
+)> {
+    let specs: Vec<String> = if !explicit_cascade.is_empty() {
+        explicit_cascade
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        model_arg
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let primary = specs
+        .first()
+        .cloned()
+        .unwrap_or_else(|| model_arg.to_string());
+    let primary_llm = router.resolve(&primary)?;
+    let mut chain = Vec::new();
+    if specs.len() > 1 {
+        for sp in &specs {
+            chain.push(chamfer_swarm::CascadeTier {
+                model_spec: sp.clone(),
+                provider: router.resolve(sp)?,
+            });
+        }
+    }
+    Ok((primary, primary_llm, chain))
 }

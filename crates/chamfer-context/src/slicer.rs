@@ -161,42 +161,74 @@ fn slice_single_editable_file(
         *flag = true;
     }
 
+    // Score every AST symbol definition by query term specificity + body identifier occurrences
+    // (preventing short generic prefixes at the top of a 2,500-line file from crowding out deep target methods!)
+    let mut scored_defs: Vec<(usize, &crate::repomap::SymbolDef)> = info
+        .definitions
+        .iter()
+        .filter_map(|def| {
+            let def_lower = def.name.to_ascii_lowercase();
+            let mut score = 0usize;
+            for t in query_terms {
+                let tl = t.to_ascii_lowercase();
+                if def_lower == tl {
+                    score += 120;
+                } else if tl.len() >= 5 && (def_lower.contains(&tl) || tl.contains(&def_lower)) {
+                    score += 20;
+                } else if tl.len() == 4 && def_lower.contains(&tl) {
+                    score += 4;
+                }
+            }
+            // Also check if rare query identifiers (>= 6 chars) appear inside this symbol's body lines
+            let s_line = def.start_line.saturating_sub(1).min(lines.len());
+            let e_line = def.end_line.min(lines.len());
+            let span_len = e_line.saturating_sub(s_line);
+            if span_len <= 140 && s_line < e_line {
+                let body_slice = &lines[s_line..e_line];
+                for t in query_terms {
+                    if t.len() >= 6
+                        && body_slice.iter().any(|l| l.contains(t.as_str()))
+                    {
+                        score += 25;
+                    }
+                }
+            }
+            if score > 0 { Some((score, def)) } else { None }
+        })
+        .collect();
+
+    scored_defs.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.start_line.cmp(&b.1.start_line))
+    });
+
     let mut matched_any_symbol = false;
-    for def in &info.definitions {
+    for (_, def) in scored_defs {
         if kept_count >= max_kept_lines {
             break;
         }
-        let matches_query = query_terms.iter().any(|t| {
-            def.name.eq_ignore_ascii_case(t)
-                || def
-                    .name
-                    .to_ascii_lowercase()
-                    .contains(&t.to_ascii_lowercase())
+        matched_any_symbol = true;
+        let span_len = def.end_line.saturating_sub(def.start_line);
+        let has_nested_children = info.definitions.iter().any(|child| {
+            child.start_line > def.start_line && child.end_line <= def.end_line
         });
-        if matches_query {
-            matched_any_symbol = true;
-            let span_len = def.end_line.saturating_sub(def.start_line);
-            let has_nested_children = info.definitions.iter().any(|child| {
-                child.start_line > def.start_line && child.end_line <= def.end_line
-            });
-            // If this is a giant container class/impl (e.g. 2,400-line Django `class Query`) with nested methods,
-            // keep ONLY its 14-line class header so nested matching methods are sliced surgically without blowing budget!
-            let (start_idx, end_idx) = if span_len > 130 && has_nested_children {
-                (
-                    def.start_line.saturating_sub(2),
-                    (def.start_line + 14).min(lines.len()),
-                )
-            } else {
-                let s = def.start_line.saturating_sub(4);
-                let max_span = max_kept_lines.saturating_sub(kept_count).max(30);
-                let e = (def.end_line + 3).min(s + max_span).min(lines.len());
-                (s, e)
-            };
-            for flag in &mut keep_line[start_idx..end_idx] {
-                if !*flag {
-                    *flag = true;
-                    kept_count += 1;
-                }
+        // If this is a giant container class/impl (e.g. >130-line class) with nested methods,
+        // keep ONLY its 14-line class header so nested matching methods are sliced surgically without blowing budget!
+        let (start_idx, end_idx) = if span_len > 130 && has_nested_children {
+            (
+                def.start_line.saturating_sub(2),
+                (def.start_line + 14).min(lines.len()),
+            )
+        } else {
+            let s = def.start_line.saturating_sub(4);
+            let max_span = max_kept_lines.saturating_sub(kept_count).max(30);
+            let e = (def.end_line + 3).min(s + max_span).min(lines.len());
+            (s, e)
+        };
+        for flag in &mut keep_line[start_idx..end_idx] {
+            if !*flag {
+                *flag = true;
+                kept_count += 1;
             }
         }
     }

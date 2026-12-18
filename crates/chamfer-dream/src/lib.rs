@@ -368,6 +368,8 @@ async fn run_rem_sandbox_replay_pass(
             edit_format_override: Some(alt_format),
             thinking_override: Some(ThinkingMode::Off),
             auto_apply_to_main: false,
+            auto_dream_threshold: None,
+            ..Default::default()
         };
 
         if let Ok(replay_res) = run_single_agent_pipeline(&deps, llm.clone(), replay_req).await {

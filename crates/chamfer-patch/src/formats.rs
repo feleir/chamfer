@@ -41,6 +41,20 @@ FILE: <relative_path>\n\
     }
 }
 
+/// Turn-aware system contract: omits `NEED_CONTEXT:` once context expansion has already occurred,
+/// on repair turns, or when target files were explicitly pinned—preventing runaway `NEED_CONTEXT` loops!
+pub fn system_contract_for_turn(format: EditFormatKind, allow_need_context: bool) -> String {
+    let base = system_contract_for(format);
+    if allow_need_context {
+        base.to_string()
+    } else {
+        base.lines()
+            .filter(|l| !l.contains("NEED_CONTEXT:"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
 /// Extracts any `NEED_CONTEXT: <relative_path>` directives requested by the LLM for on-demand AST expansion.
 pub fn parse_need_context_directives(raw_output: &str) -> Vec<String> {
     let mut paths = Vec::new();
@@ -226,7 +240,11 @@ pub fn parse_search_replace(
                 }
                 i += 1;
             }
-            if i >= lines.len() {
+            // Note: local models frequently emit `<|im_end|>` right after the last replacement line of a single
+            // `<<<<<<< SEARCH ... =======` hunk without trailing `>>>>>>> REPLACE`. Because Chamfer's 0-ms Tree-sitter
+            // syntax gate validates the resulting file AST before touching disk, accepting non-empty EOF-closed
+            // replacement blocks is 100% syntax-safe while rescuing valid single-hunk patches!
+            if i >= lines.len() && replace_lines.is_empty() {
                 bail!("unterminated ======= block (missing >>>>>>> REPLACE)");
             }
             ops.push(FileEditOperation::SearchReplace {
@@ -445,6 +463,16 @@ fn apply_search_replace_buffer(
         return Ok(out);
     }
 
+    // Tier 1.5: Elision-marker-aware split matching!
+    // When `AstSpanSlicer` elides unchanged sections with `// ... [elided ...]` (or `# ...`),
+    // models sometimes include those markers inside `SEARCH` (and `REPLACE`). Splitting around aligned
+    // elision markers applies each real code hunk cleanly without deleting elided middle lines!
+    if search.lines().any(is_elision_marker_line)
+        && let Some(patched) = try_apply_elided_search_replace(source, file_path, search, replace)
+    {
+        return Ok(patched);
+    }
+
     let src_lines: Vec<&str> = source.lines().collect();
     let search_lines: Vec<&str> = search.lines().collect();
     let replace_lines: Vec<&str> = replace.lines().collect();
@@ -516,6 +544,89 @@ fn apply_search_replace_buffer(
     }
 
     bail!("failed to match SEARCH block in '{file_path}'")
+}
+
+fn is_elision_marker_line(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with("// ... [elided")
+        || t.starts_with("# ... [elided")
+        || t == "// ..."
+        || t == "# ..."
+        || t == "/* ... */"
+}
+
+fn split_on_elision_markers(block: &str) -> (Vec<String>, usize) {
+    let mut segments = Vec::new();
+    let mut cur = Vec::new();
+    let mut marker_count = 0usize;
+    for line in block.lines() {
+        if is_elision_marker_line(line) {
+            marker_count += 1;
+            if !cur.is_empty() {
+                segments.push(cur.join("\n"));
+                cur.clear();
+            }
+        } else {
+            cur.push(line);
+        }
+    }
+    if !cur.is_empty() {
+        segments.push(cur.join("\n"));
+    }
+    (segments, marker_count)
+}
+
+fn try_apply_elided_search_replace(
+    source: &str,
+    file_path: &str,
+    search: &str,
+    replace: &str,
+) -> Option<String> {
+    // Case A: Leading/trailing elision lines only -> strip outer elision lines and retry directly!
+    let s_trimmed: Vec<&str> = search
+        .lines()
+        .skip_while(|l| is_elision_marker_line(l))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .skip_while(|l| is_elision_marker_line(l))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let r_trimmed: Vec<&str> = replace
+        .lines()
+        .skip_while(|l| is_elision_marker_line(l))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .skip_while(|l| is_elision_marker_line(l))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+
+    if !s_trimmed.is_empty() && !s_trimmed.iter().any(|l| is_elision_marker_line(l)) {
+        let s_clean = s_trimmed.join("\n");
+        let r_clean = r_trimmed.join("\n");
+        return apply_search_replace_buffer(Some(source), file_path, &s_clean, &r_clean).ok();
+    }
+
+    // Case B: Aligned internal elision markers in both SEARCH and REPLACE -> apply paired sub-hunks!
+    let (s_segs, s_markers) = split_on_elision_markers(&s_trimmed.join("\n"));
+    let (r_segs, r_markers) = split_on_elision_markers(&r_trimmed.join("\n"));
+    if s_markers > 0 && s_markers == r_markers && s_segs.len() == r_segs.len() && !s_segs.is_empty()
+    {
+        let mut working = source.to_string();
+        for (s_part, r_part) in s_segs.iter().zip(r_segs.iter()) {
+            if s_part.trim() == r_part.trim() {
+                continue;
+            }
+            working = apply_search_replace_buffer(Some(&working), file_path, s_part, r_part).ok()?;
+        }
+        return Some(working);
+    }
+    None
 }
 
 fn apply_udiff_hunk_buffer(source: &str, file_path: &str, hunk: &[DiffLine]) -> Result<String> {

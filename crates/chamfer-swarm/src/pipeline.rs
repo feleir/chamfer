@@ -10,7 +10,7 @@ use chamfer_core::{
 use chamfer_llm::PricingRegistry;
 use chamfer_patch::{
     commit_patch_set_to_disk, extract_public_interface_signatures, parse_edits,
-    parse_need_context_directives, stage_operations_on_worktree, system_contract_for,
+    parse_need_context_directives, stage_operations_on_worktree, system_contract_for_turn,
     validate_file_syntax, verify_public_signatures_preserved,
 };
 use chamfer_sandbox::TestTamperGuard;
@@ -24,12 +24,29 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use uuid::Uuid;
 
+#[derive(Clone)]
+pub struct CascadeTier {
+    pub model_spec: String,
+    pub provider: Arc<dyn LlmProvider>,
+}
+
+impl std::fmt::Debug for CascadeTier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CascadeTier")
+            .field("model_spec", &self.model_spec)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AgentRunRequest {
     pub session_id: String,
     pub agent_id: String,
     pub role: String,
     pub model_spec: String,
+    /// Optional speculative escalation chain (e.g. `[qwen3.5:4b, qwen3.5:9b]`): Turn 0 runs tier 0,
+    /// escalating seamlessly to tier `min(turn_idx, len-1)` on subsequent repair turns!
+    pub cascade_chain: Vec<CascadeTier>,
     pub task_prompt: String,
     pub spec: Option<SpecContract>,
     pub explicit_files: Vec<String>,
@@ -43,6 +60,8 @@ pub struct AgentRunRequest {
     pub edit_format_override: Option<EditFormatKind>,
     pub thinking_override: Option<ThinkingMode>,
     pub auto_apply_to_main: bool,
+    /// Automatically spawns detached `chamfer-dreamd --once` after accumulating N unconsolidated episodes.
+    pub auto_dream_threshold: Option<usize>,
 }
 
 impl Default for AgentRunRequest {
@@ -52,6 +71,7 @@ impl Default for AgentRunRequest {
             agent_id: "coder-1".into(),
             role: "Surgical Coder".into(),
             model_spec: "ollama/qwen3.5:9b".into(),
+            cascade_chain: Vec::new(),
             task_prompt: String::new(),
             spec: None,
             explicit_files: Vec::new(),
@@ -65,6 +85,7 @@ impl Default for AgentRunRequest {
             edit_format_override: None,
             thinking_override: None,
             auto_apply_to_main: false,
+            auto_dream_threshold: Some(5),
         }
     }
 }
@@ -113,9 +134,6 @@ pub async fn run_single_agent_pipeline(
     let edit_format = req
         .edit_format_override
         .unwrap_or(profile.preferred_edit_format);
-    let thinking_mode = req
-        .thinking_override
-        .unwrap_or_else(|| profile.default_thinking_mode());
 
     // Snapshot test tamper guard prior to any LLM code edits
     let spec_locked = req
@@ -270,11 +288,30 @@ pub async fn run_single_agent_pipeline(
     let mut restored_to_best_on_exit = false;
     let mut prev_zero_pass_compile_fp: Option<String> = None;
 
+    let mut last_model_spec_used = req.model_spec.clone();
+
     while func_attempt <= req.max_retries && turn_idx < max_total_turns {
         deps.bus.wait_if_paused(&req.agent_id).await;
         if deps.bus.is_aborted() {
             break;
         }
+
+        // Resolve active model & provider for this turn (supporting speculative `--cascade` escalation!)
+        let (turn_model_spec, turn_llm): (String, Arc<dyn LlmProvider>) =
+            if !req.cascade_chain.is_empty() {
+                let tier = &req.cascade_chain[(turn_idx as usize).min(req.cascade_chain.len() - 1)];
+                (tier.model_spec.clone(), tier.provider.clone())
+            } else {
+                (req.model_spec.clone(), llm.clone())
+            };
+        last_model_spec_used = turn_model_spec.clone();
+        let mut turn_profile = deps.pricing.profile_for(&turn_model_spec);
+        if let Ok(Some(learned)) = deps.ledger.get_learned_model_profile(&turn_model_spec) {
+            turn_profile.preferred_edit_format = learned.preferred_edit_format;
+            turn_profile.temperature = learned.temperature;
+            turn_profile.default_num_ctx = learned.num_ctx;
+        }
+        let turn_thinking_default = turn_profile.default_thinking_mode();
 
         // Re-index & re-slice fresh from current worktree state (Stateless Bounded-Turn O(N) scaling!)
         let current_index = if turn_idx == 0 && expansions_used == 0 {
@@ -362,7 +399,10 @@ pub async fn run_single_agent_pipeline(
             repair_diagnostic.as_deref(),
         );
 
-        let sys_contract = system_contract_for(active_edit_format);
+        let allow_need_context =
+            req.explicit_files.is_empty() && expansions_used == 0 && turn_idx == 0;
+        let sys_contract_owned = system_contract_for_turn(active_edit_format, allow_need_context);
+        let sys_contract = sys_contract_owned.as_str();
         let expanded_context_block = read_expanded_files(&wt.path, &dynamically_expanded_files);
         let mut combined_dep_sigs = if expanded_context_block.is_empty() {
             bundle.dependency_signatures_block.clone()
@@ -468,7 +508,7 @@ pub async fn run_single_agent_pipeline(
         // Selective Functional-Only Thinking: Turn 0 and compiler/syntax/signature repairs run at 1-pass `think: false` speed;
         // ONLY when code already compiled cleanly and failed a functional unit-test assertion do we enable the <=448-token scratchpad!
         let is_functional_assertion_repair = turn_idx >= 1
-            && profile.supports_thinking
+            && turn_profile.supports_thinking
             && last_verification.syntax_ok
             && !is_compile_or_import_failure(&last_verification);
         let active_thinking = if let Some(explicit) = req.thinking_override {
@@ -476,7 +516,7 @@ pub async fn run_single_agent_pipeline(
         } else if is_functional_assertion_repair {
             ThinkingMode::On
         } else {
-            thinking_mode
+            turn_thinking_default
         };
         let max_out = if turn_idx >= 1 && active_edit_format == EditFormatKind::SearchReplace {
             1280
@@ -487,18 +527,18 @@ pub async fn run_single_agent_pipeline(
             .total_estimated_input()
             .saturating_add(max_out)
             .saturating_add(512);
-        let safe_num_ctx = if needed_ctx <= profile.default_num_ctx {
-            profile.default_num_ctx
+        let safe_num_ctx = if needed_ctx <= turn_profile.default_num_ctx {
+            turn_profile.default_num_ctx
         } else {
             needed_ctx.next_power_of_two().clamp(8192, 32768)
         };
         let gen_req = GenerateRequest {
-            model: req.model_spec.clone(),
+            model: turn_model_spec,
             messages: vec![
                 ChatMessage::system(sys_contract),
                 ChatMessage::user(user_content),
             ],
-            temperature: profile.temperature,
+            temperature: turn_profile.temperature,
             num_ctx: safe_num_ctx,
             max_output_tokens: Some(max_out),
             thinking: active_thinking,
@@ -506,7 +546,7 @@ pub async fn run_single_agent_pipeline(
 
         let bus_for_stream = deps.bus.clone();
         let agent_for_stream = req.agent_id.clone();
-        let gen_resp = llm
+        let gen_resp = turn_llm
             .stream_generate(
                 gen_req,
                 Box::new(move |chunk| match chunk {
@@ -530,33 +570,61 @@ pub async fn run_single_agent_pipeline(
         let mut turn_usage = gen_resp.usage.clone();
         let stage_label = if turn_idx == 0 { "generate" } else { "repair" };
 
-        // Check if the model requested on-demand AST/file expansion (`NEED_CONTEXT: <path>`)
+        // Check if the model requested on-demand AST/file expansion (`NEED_CONTEXT: <path>`) — strictly capped at 1 expansion!
         let requested_ctx = parse_need_context_directives(&gen_resp.content);
-        if !requested_ctx.is_empty() && expansions_used < 2 {
-            let mut added_any = false;
-            for req_path in requested_ctx {
-                if wt.path.join(&req_path).is_file()
-                    && !dynamically_expanded_files.contains(&req_path)
-                {
-                    dynamically_expanded_files.push(req_path);
-                    added_any = true;
+        if !requested_ctx.is_empty() {
+            if expansions_used < 1 {
+                let mut added_any = false;
+                for req_path in requested_ctx {
+                    if wt.path.join(&req_path).is_file()
+                        && !dynamically_expanded_files.contains(&req_path)
+                    {
+                        dynamically_expanded_files.push(req_path);
+                        added_any = true;
+                    }
+                }
+                expansions_used += 1;
+                if added_any {
+                    let _ = deps.ledger.record_turn(
+                        &req.session_id,
+                        &req.agent_id,
+                        turn_idx,
+                        "context-expand",
+                        &breakdown,
+                        &turn_usage,
+                        &gen_resp.wire,
+                    );
+                    cumulative_usage.accumulate(&turn_usage);
+                    // Re-run stateless turn with newly pulled file (and `NEED_CONTEXT` now disabled!) without consuming a retry!
+                    continue;
                 }
             }
-            if added_any {
-                expansions_used += 1;
-                let _ = deps.ledger.record_turn(
-                    &req.session_id,
-                    &req.agent_id,
-                    turn_idx,
-                    "context-expand",
-                    &breakdown,
-                    &turn_usage,
-                    &gen_resp.wire,
-                );
-                cumulative_usage.accumulate(&turn_usage);
-                // Re-run stateless turn with newly pulled file WITHOUT consuming a failure retry!
-                continue;
-            }
+            // Model emitted `NEED_CONTEXT` after expansion limit or for an invalid/already-loaded path:
+            // immediately redirect to code generation without burning a functional retry!
+            let _ = deps.ledger.record_turn(
+                &req.session_id,
+                &req.agent_id,
+                turn_idx,
+                stage_label,
+                &breakdown,
+                &turn_usage,
+                &gen_resp.wire,
+            );
+            cumulative_usage.accumulate(&turn_usage);
+            expansions_used = expansions_used.max(1);
+            repair_diagnostic = Some(
+                "Context expansion budget reached—all relevant code is already shown above. Do NOT emit NEED_CONTEXT; emit the plain-text file edit block now.".into(),
+            );
+            last_verification.syntax_ok = false;
+            last_verification.distilled_failure = repair_diagnostic.clone();
+            advance_repair_counters(
+                true,
+                &mut compile_repairs_used,
+                max_compile_repairs,
+                &mut func_attempt,
+                &mut turn_idx,
+            );
+            continue;
         }
 
         // Parse plain-text edit blocks
@@ -571,38 +639,16 @@ pub async fn run_single_agent_pipeline(
             None
         };
 
-        let ops = match parse_edits(&gen_resp.content, active_edit_format, default_file) {
-            Ok(o) => o,
-            Err(parse_err) => {
-                let _ = deps.ledger.record_turn(
-                    &req.session_id,
-                    &req.agent_id,
-                    turn_idx,
-                    stage_label,
-                    &breakdown,
-                    &turn_usage,
-                    &gen_resp.wire,
-                );
-                cumulative_usage.accumulate(&turn_usage);
-                repair_diagnostic = Some(format!(
-                    "Edit format parse error: {parse_err}. Emit valid {active_edit_format} blocks with file paths."
-                ));
-                last_verification.syntax_ok = false;
-                last_verification.distilled_failure = repair_diagnostic.clone();
-                advance_repair_counters(
-                    true,
-                    &mut compile_repairs_used,
-                    max_compile_repairs,
-                    &mut func_attempt,
-                    &mut turn_idx,
-                );
-                continue;
-            }
-        };
-
-        let staged = match stage_operations_on_worktree(&wt.path, &ops) {
+        let staged = match parse_and_stage_with_editable_inference(
+            &wt.path,
+            &gen_resp.content,
+            active_edit_format,
+            default_file,
+            &bundle.editable_files,
+            &current_index,
+        ) {
             Ok(s) => s,
-            Err(apply_err) => {
+            Err((is_parse_err, err_msg)) => {
                 let _ = deps.ledger.record_turn(
                     &req.session_id,
                     &req.agent_id,
@@ -613,9 +659,16 @@ pub async fn run_single_agent_pipeline(
                     &gen_resp.wire,
                 );
                 cumulative_usage.accumulate(&turn_usage);
-                repair_diagnostic = Some(format!(
-                    "Patch anchor mismatch: {apply_err}. Ensure SEARCH lines match FILE content verbatim."
-                ));
+                if is_parse_err {
+                    repair_diagnostic = Some(format!(
+                        "Edit format parse error: {err_msg}. Emit valid {active_edit_format} blocks with exact relative file paths."
+                    ));
+                    last_verification.syntax_ok = false;
+                } else {
+                    repair_diagnostic = Some(format!(
+                        "Patch anchor mismatch: {err_msg}. Ensure SEARCH lines match FILE content verbatim (do not include omitted middle lines without matching code)."
+                    ));
+                }
                 last_verification.distilled_failure = repair_diagnostic.clone();
                 advance_repair_counters(
                     true,
@@ -637,7 +690,17 @@ pub async fn run_single_agent_pipeline(
         let mut syntax_diags = Vec::new();
         let mut sig_violations = Vec::new();
         for (rel, new_src) in &staged.modified_files {
-            syntax_diags.extend(validate_file_syntax(rel, new_src));
+            let candidate_diags = validate_file_syntax(rel, new_src);
+            if !candidate_diags.is_empty() {
+                let baseline_err_count = std::fs::read_to_string(wt.path.join(rel))
+                    .map(|orig| validate_file_syntax(rel, &orig).len())
+                    .unwrap_or(0);
+                // If baseline file had 0 errors, strictly enforce 0 errors; if baseline file already had
+                // Tree-sitter grammar quirks (e.g. newer language syntax in untouched regions), reject only regressions.
+                if baseline_err_count == 0 || candidate_diags.len() > baseline_err_count {
+                    syntax_diags.extend(candidate_diags);
+                }
+            }
             if let Some(expected_sigs) = locked_interface_sigs.get(rel) {
                 sig_violations.extend(verify_public_signatures_preserved(
                     rel,
@@ -708,6 +771,22 @@ pub async fn run_single_agent_pipeline(
         });
 
         let wt_diff = deps.worktrees.diff_worktree(&wt)?;
+        // Non-Empty Diff Gate: prevent false-green 0-diff exits when pre-existing PASS_TO_PASS tests pass on unmodified code!
+        if wt_diff.changed_files.is_empty() || wt_diff.unified_diff.trim().is_empty() {
+            repair_diagnostic = Some(
+                "Edit produced zero net diff against the repository. Emit a concrete source modification resolving the task.".into(),
+            );
+            last_verification.syntax_ok = false;
+            last_verification.distilled_failure = repair_diagnostic.clone();
+            advance_repair_counters(
+                true,
+                &mut compile_repairs_used,
+                max_compile_repairs,
+                &mut func_attempt,
+                &mut turn_idx,
+            );
+            continue;
+        }
         deps.bus.publish(SessionEvent::PatchUpdated {
             agent_id: req.agent_id.clone(),
             files_changed: wt_diff.changed_files.clone(),
@@ -756,6 +835,7 @@ pub async fn run_single_agent_pipeline(
             } else {
                 None
             };
+            let pre_verify_untracked = deps.worktrees.list_untracked_files(&wt);
             let ver = run_sandboxed_verification(
                 deps.sandbox.as_ref(),
                 &wt.path,
@@ -765,6 +845,12 @@ pub async fn run_single_agent_pipeline(
                 120,
             )
             .await?;
+            // Clean up any ephemeral untracked runtime files created by the test runner itself (e.g. `.sqlite3` test DBs)
+            for post_rel in deps.worktrees.list_untracked_files(&wt) {
+                if !pre_verify_untracked.contains(&post_rel) {
+                    let _ = std::fs::remove_file(wt.path.join(&post_rel));
+                }
+            }
             last_verification = ver.clone();
             deps.bus.publish(SessionEvent::VerificationUpdated {
                 agent_id: req.agent_id.clone(),
@@ -883,7 +969,7 @@ pub async fn run_single_agent_pipeline(
         session_id: req.session_id.clone(),
         task_summary: query_text,
         base_commit: wt.base_commit.clone(),
-        model: req.model_spec.clone(),
+        model: last_model_spec_used.clone(),
         edit_format,
         prompt_files: prompt_files_used,
         modified_files: final_diff.changed_files.clone(),
@@ -896,6 +982,8 @@ pub async fn run_single_agent_pipeline(
         consolidated: false,
         created_at: Utc::now().to_rfc3339(),
     });
+
+    maybe_spawn_auto_dream_daemon(deps, req.auto_dream_threshold, &last_model_spec_used);
 
     let exit_code = if succeeded {
         HeadlessExitCode::Green as i32
@@ -920,7 +1008,7 @@ pub async fn run_single_agent_pipeline(
         message: status_str.into(),
     });
 
-    let (provider_name, model_short) = PricingRegistry::split_model_spec(&req.model_spec);
+    let (provider_name, model_short) = PricingRegistry::split_model_spec(&last_model_spec_used);
     let receipt = ExecutionReceipt {
         session_id: req.session_id,
         status: status_str.into(),
@@ -944,6 +1032,112 @@ pub async fn run_single_agent_pipeline(
         worktree: wt,
         episode_id,
     })
+}
+
+fn maybe_spawn_auto_dream_daemon(
+    deps: &RuntimeDeps,
+    auto_dream_threshold: Option<usize>,
+    dream_model: &str,
+) {
+    let Some(threshold) = auto_dream_threshold else {
+        return;
+    };
+    if threshold == 0 || std::env::var_os("CHAMFER_DISABLE_AUTO_DREAM").is_some() {
+        return;
+    }
+    let unconsolidated = deps
+        .ledger
+        .list_unconsolidated_episodes(threshold + 1)
+        .map(|v| v.len())
+        .unwrap_or(0);
+    if unconsolidated < threshold {
+        return;
+    }
+    let Ok(cur_exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(bin_dir) = cur_exe.parent() else {
+        return;
+    };
+    let dreamd = bin_dir.join("chamfer-dreamd");
+    if !dreamd.is_file() {
+        return;
+    }
+    let _ = std::process::Command::new(dreamd)
+        .arg("--repo")
+        .arg(deps.worktrees.repo_root())
+        .arg("--model")
+        .arg(dream_model)
+        .arg("--once")
+        .arg("--no-rem-replay")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+fn parse_and_stage_with_editable_inference(
+    worktree_root: &std::path::Path,
+    raw_output: &str,
+    preferred_format: EditFormatKind,
+    default_file: Option<&str>,
+    editable_files: &[String],
+    repo_index: &RepoIndex,
+) -> std::result::Result<chamfer_patch::AppliedPatchSet, (bool, String)> {
+    match parse_edits(raw_output, preferred_format, default_file) {
+        Ok(mut ops) => {
+            // Normalize basename-only paths (e.g. `aggregator.py` -> `src/analytics/aggregator.py`) when unique!
+            for op in &mut ops {
+                let cur_p = op.file_path().to_string();
+                if !worktree_root.join(&cur_p).exists() {
+                    let suffix = format!("/{cur_p}");
+                    let mut matches: Vec<&String> = editable_files
+                        .iter()
+                        .filter(|ef| *ef == &cur_p || ef.ends_with(&suffix))
+                        .collect();
+                    if matches.is_empty() {
+                        matches = repo_index
+                            .files
+                            .keys()
+                            .filter(|rf| rf.ends_with(&suffix))
+                            .collect();
+                    }
+                    if matches.len() == 1 {
+                        let resolved = matches[0].clone();
+                        match op {
+                            chamfer_patch::FileEditOperation::SearchReplace { file_path, .. }
+                            | chamfer_patch::FileEditOperation::UnifiedDiffHunk { file_path, .. }
+                            | chamfer_patch::FileEditOperation::WholeFile { file_path, .. } => {
+                                *file_path = resolved;
+                            }
+                        }
+                    }
+                }
+            }
+            stage_operations_on_worktree(worktree_root, &ops).map_err(|e| (false, e.to_string()))
+        }
+        Err(parse_err) => {
+            // If `editable_files.len() > 1` (`default_file == None`) and the model omitted the filename header
+            // before `<<<<<<< SEARCH`, test which editable candidate uniquely matches the `SEARCH` anchor on disk!
+            if default_file.is_none() && editable_files.len() > 1 {
+                let mut valid_staged = Vec::new();
+                for cand in editable_files {
+                    if let Ok(cand_ops) = parse_edits(raw_output, preferred_format, Some(cand))
+                        && cand_ops.iter().all(|o| {
+                            !matches!(o, chamfer_patch::FileEditOperation::WholeFile { .. })
+                        })
+                        && let Ok(st) = stage_operations_on_worktree(worktree_root, &cand_ops)
+                    {
+                        valid_staged.push(st);
+                    }
+                }
+                if valid_staged.len() == 1 {
+                    return Ok(valid_staged.remove(0));
+                }
+            }
+            Err((true, parse_err.to_string()))
+        }
+    }
 }
 
 struct BestWorktreeSnapshot {

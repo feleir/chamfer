@@ -5,6 +5,7 @@ pub use formats::{
     AppliedPatchSet, DiffLine, FileEditOperation, apply_operation_to_buffer,
     commit_patch_set_to_disk, parse_anchored_udiff, parse_edits, parse_need_context_directives,
     parse_search_replace, parse_whole_file, stage_operations_on_worktree, system_contract_for,
+    system_contract_for_turn,
 };
 pub use syntax::{
     SyntaxDiagnostic, extract_public_interface_signatures, validate_file_syntax,
@@ -111,6 +112,34 @@ pub fn compute(&self, x: i32) -> i32 {
         // Truncated conflict block missing `<<<<<<<` must NEVER be swallowed as raw WholeFile code!
         let malformed = "```python\n=======\ndef recite():\n    pass\n>>>>>>> REPLACE\n```\n";
         assert!(parse_edits(malformed, EditFormatKind::SearchReplace, Some("beer_song.py")).is_err());
+    }
+
+    #[test]
+    fn elision_marker_aware_search_replace_preserves_elided_middle_lines() {
+        let full_file = "class BigService:\n    def helper_a(self):\n        return 1\n\n    def hidden_middle(self):\n        return 999\n\n    def target_method(self, x):\n        return x\n";
+        let llm_out = r#"src/service.py
+<<<<<<< SEARCH
+class BigService:
+// ... [elided unchanged lines L2-L7] ...
+    def target_method(self, x):
+        return x
+=======
+class BigService:
+// ... [elided unchanged lines L2-L7] ...
+    def target_method(self, x):
+        return x + 42
+>>>>>>> REPLACE
+"#;
+        let ops = parse_edits(llm_out, EditFormatKind::SearchReplace, None).unwrap();
+        let patched = apply_operation_to_buffer(Some(full_file), &ops[0]).unwrap();
+        assert!(patched.contains("def hidden_middle(self):\n        return 999"));
+        assert!(patched.contains("return x + 42"));
+
+        // Single-hunk EOF-closed `<<<<<<< SEARCH ... =======` (omitting trailing `>>>>>>> REPLACE`) also parses cleanly!
+        let eof_closed = "src/service.py\n<<<<<<< SEARCH\n    def target_method(self, x):\n        return x\n=======\n    def target_method(self, x):\n        return x * 10";
+        let ops_eof = parse_edits(eof_closed, EditFormatKind::SearchReplace, None).unwrap();
+        let patched_eof = apply_operation_to_buffer(Some(full_file), &ops_eof[0]).unwrap();
+        assert!(patched_eof.contains("return x * 10"));
     }
 
     proptest! {

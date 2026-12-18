@@ -174,23 +174,48 @@ impl RepoIndex {
                 score += 25.0;
             }
             if query.contains(rel.as_str()) {
-                score += 18.0;
+                score += 40.0;
             }
+            let file_stem_lower = Path::new(rel)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let rel_lower = rel.to_ascii_lowercase();
             for tok in &query_tokens {
-                if rel.to_ascii_lowercase().contains(&tok.to_ascii_lowercase()) {
+                let tl = tok.to_ascii_lowercase();
+                if tl.len() >= 4 && file_stem_lower == tl {
+                    // Exact module/file stem hit (e.g. `serializer` -> `serializer.py`, `combiner` -> `combiner.rs`)
+                    score += 65.0;
+                } else if tl.len() >= 4 && rel_lower.contains(&tl) {
                     score += 6.0;
                 }
             }
             for def in &info.definitions {
+                let df = self
+                    .symbol_to_files
+                    .get(&def.name)
+                    .map(|v| v.len())
+                    .unwrap_or(1) as f64;
                 if query_tokens.contains(&def.name) {
-                    // Weight exact symbol definition match by inverse document frequency so unique
-                    // target functions beat ubiquitous foundation hub types during fault localization!
-                    let df = self
-                        .symbol_to_files
-                        .get(&def.name)
-                        .map(|v| v.len())
-                        .unwrap_or(1) as f64;
-                    score += 180.0 / df;
+                    // Exact case-sensitive identifier definition match weighted by IDF
+                    score += 220.0 / df;
+                } else if def.name.len() >= 5
+                    && query_tokens
+                        .iter()
+                        .any(|qt| qt.len() >= 5 && qt.eq_ignore_ascii_case(&def.name))
+                {
+                    score += 160.0 / df;
+                }
+            }
+            // Also boost files that call/reference rare domain symbols (1 <= df <= 5, len >= 6) named in the query
+            for tok in &query_tokens {
+                if tok.len() >= 6
+                    && info.referenced_identifiers.contains_key(tok)
+                    && let Some(def_files) = self.symbol_to_files.get(tok)
+                    && def_files.len() <= 5
+                {
+                    score += 30.0 / (def_files.len() as f64);
                 }
             }
             // Deprioritize test/doc files unless explicitly pinned so production modules rank #1-#3
@@ -448,9 +473,18 @@ fn extract_compact_signature(node: Node<'_>, src: &[u8]) -> String {
 }
 
 pub(crate) fn extract_query_terms(query: &str) -> HashSet<String> {
+    const STOPWORDS: &[&str] = &[
+        "the", "and", "for", "with", "from", "that", "this", "when", "where", "which", "while",
+        "have", "has", "had", "will", "would", "could", "should", "does", "did", "not", "are",
+        "was", "were", "into", "only", "also", "than", "then", "there", "here", "after", "before",
+        "using", "used", "use", "make", "made", "some", "more", "most", "such", "each", "both",
+        "issue", "github", "resolve", "cleanly", "minimal", "idiomatic", "modify", "files",
+    ];
     query
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .filter(|w| w.len() >= 3)
+        .filter(|w| {
+            w.len() >= 3 && !STOPWORDS.contains(&w.to_ascii_lowercase().as_str())
+        })
         .map(ToString::to_string)
         .collect()
 }

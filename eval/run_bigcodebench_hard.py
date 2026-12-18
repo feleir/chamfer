@@ -255,6 +255,7 @@ def run_chamfer_exec_bcb(
         )
         t0 = time.time()
         receipt = {}
+        model_arg = model_tag if "/" in model_tag else f"ollama/{model_tag}"
         try:
             proc = subprocess.run(
                 [
@@ -266,7 +267,7 @@ def run_chamfer_exec_bcb(
                     "--files",
                     "solution.py",
                     "--model",
-                    f"ollama/{model_tag}",
+                    model_arg,
                     "--verify-cmd",
                     verify_cmd,
                     "--max-retries",
@@ -276,6 +277,7 @@ def run_chamfer_exec_bcb(
                     "json",
                 ],
                 input=task_prompt,
+                env=dict(os.environ, CHAMFER_DISABLE_AUTO_DREAM="1"),
                 capture_output=True,
                 text=True,
                 timeout=300,
@@ -309,6 +311,7 @@ def run_chamfer_exec_bcb(
                 "total_tokens": in_tok + reason_tok + code_tok,
                 "retries_used": retries_used,
                 "elapsed_ms": elapsed_ms,
+                "winning_model": f"{receipt.get('provider', '')}/{receipt.get('model', '')}".strip("/"),
             },
         )
 
@@ -473,6 +476,7 @@ def main() -> None:
                 reason_tok = stats["reasoning_tokens"]
                 out_tok = stats["code_output_tokens"]
                 elapsed_ms = stats["elapsed_ms"]
+                win_model = stats.get("winning_model", args.model_tag)
             else:
                 # Chamfer Attempt 1 (Pass@1)
                 base_prompt = (
@@ -529,11 +533,12 @@ def main() -> None:
                     "code_output_tokens": out_tok,
                     "total_tokens": in_tok + reason_tok + out_tok,
                     "elapsed_ms": elapsed_ms,
+                    "winning_model": win_model if args.use_exec else f"ollama/{args.model_tag}",
                 }
             )
             print(
                 f"[BCB-Hard {idx+1}/{total_n} {tid}] Raw({raw_str}) | "
-                f"Chamfer(P@1={p1_ok}, P@2={p2_ok}, tok={in_tok+out_tok}, ms={elapsed_ms})",
+                f"Chamfer(P@1={p1_ok}, P@2={p2_ok}, model={win_model if args.use_exec else args.model_tag}, tok={in_tok+reason_tok+out_tok}, ms={elapsed_ms})",
                 flush=True,
             )
     finally:

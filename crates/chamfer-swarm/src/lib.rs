@@ -9,8 +9,8 @@ pub use migration::{
     contains_rust_unsafe_keyword, run_checkpointed_migration,
 };
 pub use pipeline::{
-    AgentPipelineResult, AgentRunRequest, RuntimeDeps, extract_locked_test_contract_summary,
-    run_single_agent_pipeline,
+    AgentPipelineResult, AgentRunRequest, CascadeTier, RuntimeDeps,
+    extract_locked_test_contract_summary, run_single_agent_pipeline,
 };
 pub use swarms::{
     RaceContenderSummary, RaceSwarmOutcome, run_dag_swarm, run_race_swarm, run_spec_tdd_pipeline,
@@ -383,5 +383,90 @@ mod tests {
             res.receipt.retries_used, 1,
             "must early-stop after 1st repeated compiler stall instead of burning 4 turns"
         );
+    }
+
+    #[tokio::test]
+    async fn non_empty_diff_gate_cascade_escalation_and_verification_artifact_cleanup() {
+        let dir = tempdir().unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.name", "Test"],
+            vec!["config", "user.email", "test@local"],
+        ] {
+            Command::new("git")
+                .args(&args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+        }
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/svc.py"), "def compute() -> int:\n    return 1\n").unwrap();
+        Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+
+        let deps = RuntimeDeps {
+            worktrees: WorktreeManager::discover(dir.path(), None).unwrap(),
+            ledger: Arc::new(LedgerStore::open_in_repo(dir.path()).unwrap()),
+            sandbox: Arc::new(NativeOsSandbox::new()),
+            pricing: PricingRegistry::default(),
+            bus: CoordinatorBus::new("sess-cascade", None),
+        };
+
+        // Tier-0 (`mock/fast-4b`) emits a no-op identical file (`0` net diff) -> blocked by Non-Empty Diff Gate!
+        // Tier-1 (`mock/strong-9b`) escalates seamlessly and emits `return 42` -> passes verification, AND the test
+        // command creates `default_1.sqlite3` on disk which must be cleaned up automatically out of `files_changed`!
+        let tier0_4b = Arc::new(MockLlmProvider::with_outputs(vec![
+            "FILE: src/svc.py\n```\ndef compute() -> int:\n    return 1\n```\n".into(),
+        ]));
+        let tier1_9b = Arc::new(MockLlmProvider::with_outputs(vec![
+            "FILE: src/svc.py\n```\ndef compute() -> int:\n    return 42\n```\n".into(),
+        ]));
+
+        let verify_with_sqlite_pollution = "python3 -c 'open(\"default_1.sqlite3\",\"w\").write(\"tmp\"); \
+            from src.svc import compute; assert compute() == 42'";
+
+        let res = run_single_agent_pipeline(
+            &deps,
+            tier0_4b.clone(),
+            AgentRunRequest {
+                session_id: "sess-cascade".into(),
+                agent_id: "coder-cas".into(),
+                model_spec: "mock/fast-4b".into(),
+                cascade_chain: vec![
+                    CascadeTier {
+                        model_spec: "mock/fast-4b".into(),
+                        provider: tier0_4b,
+                    },
+                    CascadeTier {
+                        model_spec: "mock/strong-9b".into(),
+                        provider: tier1_9b,
+                    },
+                ],
+                task_prompt: "Make compute() return 42".into(),
+                explicit_files: vec!["src/svc.py".into()],
+                verify_enabled: true,
+                verify_command_override: Some(verify_with_sqlite_pollution.into()),
+                lock_tests: false,
+                max_retries: 1,
+                auto_dream_threshold: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.receipt.status, "passed");
+        assert_eq!(res.receipt.retries_used, 1);
+        assert_eq!(res.receipt.model, "strong-9b");
+        assert_eq!(res.receipt.files_changed, vec!["src/svc.py".to_string()]);
+        assert!(!res.worktree.path.join("default_1.sqlite3").exists());
     }
 }

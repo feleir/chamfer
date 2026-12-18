@@ -24,10 +24,10 @@ Instead of treating the LLM as an operating system—stuffing 15,000+ tokens of 
    - Rust `cargo test` and Python `pytest` failure distillers compress 10,000-token logs into ~100-token assertion spans.
 5. **Zero-Chatter Swarms & 3-Tier Structural AST Merging:**
    - **Contract DAG Swarms (`chamfer swarm dag`)** coordinate parallel subagents via typed file-ownership contracts rather than verbose group chat, then combine branches via **Tier-1 Git Merge → Tier-2 Pure-Rust Tree-sitter 3-Way AST Merge → Tier-3 Sandboxed Integrator**.
-   - **Multi-Model Tournament Races (`chamfer swarm race`)** pit multiple models (e.g. `ollama/qwen3.5:4b` vs `ollama/qwen3.5:9b` vs `ollama/gemma4:e4b`) against the same unit tests and select the lowest-token passing diff.
-6. **Offline Self-Improvement & "Dreaming" Daemon (`chamfer-dreamd`):**
+   - **Multi-Model Tournament Races (`chamfer swarm race`) & Speculative Model Cascades (`--cascade`)** pit multiple models (e.g. `ollama/qwen3.5:4b` vs `ollama/qwen3.5:9b` vs `ollama/gemma4:e4b`) against the same unit tests or run Turn 0 on fast `4B` and automatically escalate Turn `>= 1` to `9B` (or cloud) only on failure.
+6. **Offline & Auto-Triggered Self-Improvement "Dreaming" Daemon (`chamfer-dreamd`):**
    - Active coding (**Wake**) passively logs episodes, context hit-rates, and human post-edit diffs into a SQLite WAL + Zstd content-addressed store.
-   - A separate background OS process **`chamfer-dreamd`** (`chamfer dream`) runs offline via local Ollama ($0.00 API cost) to perform **NREM Rule Consolidation** (strictly capped at **$\le 200$ tokens per file scope** with utility/decay eviction), **Context Diet PageRank Calibration**, and **REM Sandboxed Worktree Replay**, complete with 1-command rollback (`chamfer dream revert`).
+   - A separate background OS process **`chamfer-dreamd`** (`chamfer dream`, also auto-triggered in the background every `5` unconsolidated episodes) runs offline via local Ollama ($0.00 API cost) to perform **NREM Rule Consolidation** (strictly capped at **$\le 200$ tokens per file scope** with utility/decay eviction), **Context Diet PageRank Calibration**, and **REM Sandboxed Worktree Replay**, complete with 1-command rollback (`chamfer dream revert`).
 7. **Radical Token, Cost & Raw Wire I/O Transparency:**
    - `<1ms` pre-flight BPE token breakdown bar (`Sys | Dream | RepoMap | Deps | Slices | Spec/UT`), exact cached/reasoning/code output accounting, USD + Cloud-Reference-Equivalent pricing, and a **Verbatim HTTP Wire I/O Inspector** (`[i]` in TUI or `chamfer ledger inspect <turn-id>`).
 8. **Ollama-First Multi-LLM, GitHub/GitLab Forges, Agent Skills & `lm-evaluation-harness`:**
@@ -50,8 +50,12 @@ cargo build --release
 # Run a surgical code-generation task in a sandboxed Git worktree
 ./target/release/chamfer run "Add saturating_mul helper and unit test" --model ollama/qwen3.5:9b
 
-# Headless JSON mode for external AI agents & CI pipelines
-./target/release/chamfer exec --prompt "Implement clamp_u32" --files src/lib.rs --output json
+# Headless JSON mode with Speculative 4B -> 9B Model Cascade (`--cascade`)
+./target/release/chamfer exec \
+  --prompt "Implement clamp_u32" \
+  --files src/lib.rs \
+  --cascade ollama/qwen3.5:4b,ollama/qwen3.5:9b \
+  --output json
 
 # Multi-model Tournament Race across isolated sandboxed Git worktrees
 ./target/release/chamfer swarm race \
@@ -72,14 +76,14 @@ cargo build --release
 
 ## Empirical Benchmarks & Competitive Comparisons
 
-See **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for full methodology, static code-quality scoring (`cargo clippy`, `ruff`, McCabe Cyclomatic Complexity), multi-model local evaluations (`ollama/qwen3.5:9b` vs. Xiaomi `ollama/mimo-v2.6:9b` vs. Raw Ollama), comparisons against **published leaderboards & SWE-bench harness token studies**, and Chamfer's **v0.2 benchmark-driven upgrades**:
+See **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for full methodology, static code-quality scoring (`cargo clippy`, `ruff`, McCabe Cyclomatic Complexity), zero-overfitting fast development validation, multi-model local evaluations (`ollama/qwen3.5:4b → qwen3.5:9b` Speculative Cascade, `ollama/qwen3.5:9b`, Xiaomi `ollama/mimo-v2.6:9b`, Google `ollama/gemma4:e4b`, and Raw Ollama), comparisons against **published leaderboards & SWE-bench harness token studies**, and Chamfer's **`v0.1 → v0.2 → v0.3` benchmark-driven upgrades**:
 
 - **RepoMap + AST Span Slicing (`chamfer bench repomap`):** **`100%` (`4/4`) Top-1 localization** and **`-77.1%` input token reduction** (`2,867` vs. `12,512` tokens) across Chamfer's 43-file workspace at `0` LLM token cost.
-- **`BigCodeBench-Hard v0.1.4` (`eval/run_bigcodebench_hard.py --use-exec`):** **`36.0%` Pass@1 / `40.0%` Pass@2** (`50.0%` on the 10-task A/B slice vs. `20.0%` Raw Ollama) with local `ollama/qwen3.5:9b` (`$0.00`)—beating published `Qwen2.5-Coder-32B` (`30.8%`), `GPT-4o` (`~31%`), and `Gemini 2.5 Pro` (`~34%`), and matching `Claude 3.7 Sonnet` (`35.8%`) at Pass@1.
-- **`SWE-bench Verified` (`django` & `sympy` 1,500–2,500+ file repos, zero file hints):** **`25.0%` (`2/8`) blind issues resolved** on the 8-issue matched slice (**`16.7%` [`2/12`]** across the expanded 12-issue set, up from `0.0%` in `v0.1`) and **`62.5%` (`5/8`; `41.7%` across 12) exact blind gold-file localization** while averaging **`12,922–16,104` total tokens/issue** (`8,946` & `9,351` tok on solved)—**`62×–230×` fewer tokens/issue** than `Claude Code` (`1M–3M+`), `OpenHands` (`1M–2.5M`), and `SWE-agent` (`500k–1.2M`).
-- **`Aider Polyglot` (`Rust` + `Python`, `chamfer bench polyglot`):** **`16.7%` Pass@1 / `33.3%` Pass@2** on the 6-task slice with **`100.0 / 100` static code quality** on solved tasks (`rust::accumulate` & `python::affine-cipher`), **`0` edit-parse errors**, and **`21.0%` MLX KV-cache reuse** at `$0.00` offline.
+- **`BigCodeBench-Hard v0.1.4` (`eval/run_bigcodebench_hard.py --use-exec`):** **`36.0%` Pass@1 (`qwen3.5:4b` alone!) / `52.0%` Pass@2 (`13/25` with `--cascade ollama/qwen3.5:4b,ollama/qwen3.5:9b`)** (up from `28% / 36%` in `v0.1` and `36% / 40%` on pure `9B` in `v0.2`; `$0.00` offline)—beating published `Qwen2.5-Coder-32B` (`30.8%`), `GPT-4o` (`~31%`), `DeepSeek-V3` (`34.5%`), and `Claude 3.7 Sonnet` (`35.8%`).
+- **`SWE-bench Verified` (`django` & `sympy` 1,500–2,500+ file repos, zero file hints):** **`25.0%` (`2/8`) blind issues resolved** on the 8-issue matched slice (**`16.7%` [`2/12`]** single-run across all 12, resolving **`django__django-17084`**, **`sympy__sympy-24213`**, and **`sympy__sympy-24539`** across `v0.2`–`v0.3`), **`75.0%` (`6/8`; `58.3%` [`7/12`] overall) exact blind gold-file localization**, and **`0/12` zero-diff or `.sqlite3`-polluted exits** while averaging **`11,992` total tokens/issue** (`6,823–8,430` tok on `v0.3` solved)—**`83×–250×` fewer tokens/issue** than `Claude Code` (`1M–3M+`) and `OpenHands` (`1M–2.5M`).
+- **`Aider Polyglot` (`Rust` + `Python`, `chamfer bench polyglot`):** **`16.7%` Pass@1 (`9B`) / `33.3%` Pass@2 (`9B` & `4B → 9B` Cascade)** on the 6-task slice with **`100.0 / 100` static code quality** on solved tasks (`rust::accumulate` & `python::affine-cipher`), **`0` edit-parse errors** (`9B`), and **`25.6%` MLX KV-cache reuse** at `$0.00` offline.
 - **`CRUST-Bench` Multi-File C → Safe Rust Migration (`chamfer migrate` / `chamfer bench crust`):** **`100%` `0 unsafe` enforcement**, **`0-ms` Tree-sitter public signature protection**, **`-57.0%` repair token savings** via early compiler-stall stopping, strictly bounded **`O(1)` `< 6.6k` peak single-wave input tokens**, and crash-resumable `.chamfer/migrations/<id>.toml` Git wave checkpoints.
-- **Offline Dreaming Self-Improvement (`eval/run_dream_ab.py` / `chamfer-dreamd`):** Controlled held-out A/B on unseen tasks jumped from **`0.0%` (`0/3` Cold) → `100.0%` (`3/3` first-shot Pass@1, `0` retries)** after `9.8s` offline consolidation (`72` tokens of path-scoped rules, strictly under the `200`-token ceiling), cutting total tokens by **`-59.4%`** and wall-clock latency by **`-44.3%`**.
+- **Offline & Auto-Triggered Dreaming Self-Improvement (`eval/run_dream_ab.py` / `chamfer-dreamd`):** Controlled held-out A/B on unseen tasks jumped from **`0.0%` (`0/3` Cold) → `100.0%` (`3/3` first-shot Pass@1, `0` retries)** after `9.8s` offline consolidation (`72` tokens of path-scoped rules, strictly under the `200`-token ceiling), cutting total tokens by **`-59.4%`** and wall-clock latency by **`-44.3%`**, with automatic detached background spawning verified at `5` unconsolidated episodes.
 - **4-Model Local MLX Tournament Race (`eval/run_swarm_race_bench.py` / `chamfer swarm race`):** Pitting `qwen3.5:4b`, `qwen3.5:9b`, Xiaomi `mimo-v2.6:9b`, and Google `gemma4:e4b` solved **`75.0%` (`3/4`)** of tasks with `0` unified-memory swap thrashing, crowning `qwen3.5:4b` (`3.97 GB`) winner on `2/3` solved tasks in **`932–992` tokens** (`4.6×` fewer tokens than `9B`).
 
 ```bash

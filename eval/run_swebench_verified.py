@@ -260,6 +260,7 @@ def main() -> None:
                         "json",
                     ],
                     input=prompt_text,
+                    env=dict(os.environ, CHAMFER_DISABLE_AUTO_DREAM="1"),
                     capture_output=True,
                     text=True,
                     timeout=540,

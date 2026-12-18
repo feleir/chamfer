@@ -202,6 +202,7 @@ pub async fn run_dag_swarm(
                 edit_format_override: None,
                 thinking_override: None,
                 auto_apply_to_main: false,
+                ..Default::default()
             };
             wave_futs.push(run_single_agent_pipeline(deps, llm, req));
         }

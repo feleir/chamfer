@@ -158,7 +158,26 @@ pub async fn run_polyglot_benchmark(cfg: &PolyglotBenchConfig) -> Result<Polyglo
         std::fs::canonicalize(&cfg.chamfer_repo_root).unwrap_or_else(|_| cfg.chamfer_repo_root.clone());
     let pricing = PricingRegistry::load_with_repo_overrides(Some(&repo_canon))?;
     let router = ProviderRouter::new(pricing.clone(), None);
-    let llm = router.resolve(&cfg.model_spec)?;
+    let specs: Vec<String> = cfg
+        .model_spec
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let primary_spec = specs
+        .first()
+        .cloned()
+        .unwrap_or_else(|| cfg.model_spec.clone());
+    let llm = router.resolve(&primary_spec)?;
+    let mut cascade_chain = Vec::new();
+    if specs.len() > 1 {
+        for sp in &specs {
+            cascade_chain.push(chamfer_swarm::CascadeTier {
+                model_spec: sp.clone(),
+                provider: router.resolve(sp)?,
+            });
+        }
+    }
     let sandbox = Arc::new(NativeOsSandbox::new());
 
     let venv_pytest = repo_canon.join("eval/.venv/bin/pytest");
@@ -216,7 +235,8 @@ pub async fn run_polyglot_benchmark(cfg: &PolyglotBenchConfig) -> Result<Polyglo
             let score = match evaluate_single_polyglot_exercise(
                 &lang_norm,
                 &ex_dir,
-                &cfg.model_spec,
+                &primary_spec,
+                &cascade_chain,
                 cfg.max_retries,
                 llm.clone(),
                 sandbox.clone(),
@@ -340,6 +360,7 @@ async fn evaluate_single_polyglot_exercise(
     language: &str,
     ex_dir: &Path,
     model_spec: &str,
+    cascade_chain: &[chamfer_swarm::CascadeTier],
     max_retries: u32,
     llm: Arc<dyn chamfer_core::LlmProvider>,
     sandbox: Arc<NativeOsSandbox>,
@@ -416,6 +437,7 @@ async fn evaluate_single_polyglot_exercise(
             agent_id: "poly-coder".into(),
             role: "Polyglot Benchmark Coder".into(),
             model_spec: model_spec.to_string(),
+            cascade_chain: cascade_chain.to_vec(),
             task_prompt: format!(
                 "Solve this {language} programming exercise by editing ONLY the implementation file(s): {}.\n\
 Do NOT modify test files.\n\nEXERCISE SPECIFICATION:\n{}",
@@ -434,6 +456,7 @@ Do NOT modify test files.\n\nEXERCISE SPECIFICATION:\n{}",
             edit_format_override: None,
             thinking_override: None,
             auto_apply_to_main: true,
+            auto_dream_threshold: None,
         },
     )
     .await?;

@@ -450,6 +450,7 @@ Implement the complete `{target_file}` module cleanly.",
                 edit_format_override: None,
                 thinking_override: None,
                 auto_apply_to_main: true,
+                ..Default::default()
             },
         )
         .await?;

@@ -345,33 +345,34 @@ async fn execute_linux_landlock(
                 .map_err(|e| std::io::Error::other(format!("landlock create: {e}")))?;
 
             for ro_path in &ro_roots {
-                if ro_path.exists()
+                if ro_path.is_dir()
                     && let Ok(fd) = PathFd::new(ro_path)
-                    && let Ok(next) =
-                        created.add_rule(PathBeneath::new(fd, AccessFs::from_read(abi)))
                 {
-                    created = next;
+                    created = created
+                        .add_rule(PathBeneath::new(fd, AccessFs::from_read(abi)))
+                        .map_err(|e| std::io::Error::other(format!("landlock ro rule: {e}")))?;
                 }
             }
             let dev_null = Path::new("/dev/null");
             if dev_null.exists()
                 && let Ok(fd) = PathFd::new(dev_null)
-                && let Ok(next) = created.add_rule(PathBeneath::new(fd, AccessFs::from_file(abi)))
             {
-                created = next;
+                created = created
+                    .add_rule(PathBeneath::new(fd, AccessFs::from_file(abi)))
+                    .map_err(|e| std::io::Error::other(format!("landlock /dev/null rule: {e}")))?;
             }
-            if let Ok(fd) = PathFd::new(&wt_for_hook)
-                && let Ok(next) = created.add_rule(PathBeneath::new(fd, AccessFs::from_all(abi)))
-            {
-                created = next;
+            if let Ok(fd) = PathFd::new(&wt_for_hook) {
+                created = created
+                    .add_rule(PathBeneath::new(fd, AccessFs::from_all(abi)))
+                    .map_err(|e| std::io::Error::other(format!("landlock worktree rule: {e}")))?;
             }
             for extra in &extra_for_hook {
-                if extra.exists()
+                if extra.is_dir()
                     && let Ok(fd) = PathFd::new(extra)
-                    && let Ok(next) =
-                        created.add_rule(PathBeneath::new(fd, AccessFs::from_all(abi)))
                 {
-                    created = next;
+                    created = created
+                        .add_rule(PathBeneath::new(fd, AccessFs::from_all(abi)))
+                        .map_err(|e| std::io::Error::other(format!("landlock extra rule: {e}")))?;
                 }
             }
             let _ = created.restrict_self();

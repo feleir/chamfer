@@ -12,7 +12,10 @@ use chamfer_core::{
     SwarmManifest, ThinkingMode, encode_ndjson,
 };
 use chamfer_dream::{DreamConfig, run_dream_cycle};
-use chamfer_llm::{OllamaProvider, PricingRegistry, ProviderRouter};
+use chamfer_llm::{
+    DEFAULT_VLLM_MLX_MODEL, OllamaProvider, PricingRegistry, ProviderRouter, VllmMlxManager,
+    discover_mlx_models, find_vllm_mlx_binary, normalize_hf_model_id,
+};
 use chamfer_sandbox::{ContainerSandbox, NativeOsSandbox};
 use chamfer_swarm::{
     AgentRunRequest, CoordinatorBus, MigrationPlan, RuntimeDeps, auto_discover_migration_steps,
@@ -60,6 +63,10 @@ struct Cli {
     #[arg(short, long, default_value = "ollama/qwen3.5:4b")]
     model: String,
 
+    /// Auto-start Apple Silicon `vllm-mlx` server with this Hugging Face MLX model (e.g. `mlx-community/Qwen3.5-4B-MLX-4bit` or `mlx-community/Qwen3.5-9B-MLX-4bit`)
+    #[arg(long)]
+    vllm: Option<String>,
+
     /// Disable automatic apply of verified patches in interactive workspace mode
     #[arg(long)]
     no_auto_apply: bool,
@@ -76,13 +83,22 @@ enum Commands {
         /// Model or speculative cascade (`ollama/qwen3.5:4b`, `ollama/qwen3.5:4b,ollama/qwen3.5:9b`, `gemini/gemini-flash-lite-latest`, etc.)
         #[arg(short, long, default_value = "ollama/qwen3.5:4b")]
         model: String,
+        /// Auto-start Apple Silicon `vllm-mlx` server with this Hugging Face MLX model
+        #[arg(long)]
+        vllm: Option<String>,
         /// Disable automatic apply of verified patches onto working folder
         #[arg(long)]
         no_auto_apply: bool,
     },
 
-    /// Discover installed local Ollama models (VRAM/MLX/thinking caps) and configured model profiles
+    /// Discover installed local Ollama models, cached Apple Silicon vLLM-MLX models, and configured cloud profiles
     Models,
+
+    /// Manage local Apple Silicon `vllm-mlx` continuous-batching server (`start <model>`, `stop`, `status`, `list`)
+    Vllm {
+        #[command(subcommand)]
+        action: VllmAction,
+    },
 
     /// Execute a surgical code-generation task in an isolated sandboxed Git worktree
     Run {
@@ -275,6 +291,22 @@ enum Commands {
         #[command(subcommand)]
         action: BenchAction,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum VllmAction {
+    /// Start (or hot-switch) background `vllm-mlx` server with continuous batching for any Hugging Face MLX model
+    Start {
+        /// Hugging Face MLX model ID (e.g. `mlx-community/Qwen3.5-4B-MLX-4bit` or `mlx-community/Qwen3.5-9B-MLX-4bit`)
+        #[arg(default_value = DEFAULT_VLLM_MLX_MODEL)]
+        model: String,
+    },
+    /// Stop the local `vllm-mlx` server and free Apple Silicon Unified Memory
+    Stop,
+    /// Show live `vllm-mlx` server status, PID, port, and active model
+    Status,
+    /// List locally cached Hugging Face MLX models and recommended 4-bit Apple Silicon coding models
+    List,
 }
 
 #[derive(Debug, Subcommand)]
@@ -536,15 +568,27 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     let Some(command) = cli.command else {
-        return cmd_interactive_workspace(&cli.repo, &cli.model, !cli.no_auto_apply).await;
+        let init_model = match cli.vllm {
+            Some(ref m) => format!("vllm/{}", normalize_hf_model_id(m)),
+            None => cli.model.clone(),
+        };
+        return cmd_interactive_workspace(&cli.repo, &init_model, !cli.no_auto_apply).await;
     };
 
     match command {
         Commands::Ui {
             model,
+            vllm,
             no_auto_apply,
-        } => cmd_interactive_workspace(&cli.repo, &model, !no_auto_apply).await?,
+        } => {
+            let init_model = match vllm {
+                Some(ref m) => format!("vllm/{}", normalize_hf_model_id(m)),
+                None => model,
+            };
+            cmd_interactive_workspace(&cli.repo, &init_model, !no_auto_apply).await?;
+        }
         Commands::Models => cmd_models(&cli.repo).await?,
+        Commands::Vllm { action } => cmd_vllm(&cli.repo, action).await?,
         Commands::Watch { socket, agent } => {
             let (rx, tx) = connect_ipc_client(&socket).await?;
             let app = MultiWindowApp::new(agent, Some(socket));
@@ -715,6 +759,44 @@ async fn cmd_models(repo_dir: &Path) -> Result<()> {
         Err(e) => println!("  (Ollama daemon unreachable: {e})"),
     }
 
+    let vllm_mgr = VllmMlxManager::default();
+    let vst = vllm_mgr.status().await;
+    println!(
+        "\n=== Local Apple Silicon vLLM-MLX ({} | binary: {}) ===",
+        vst.endpoint,
+        vst.binary_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "not installed (`uv tool install vllm-mlx`)".into())
+    );
+    if vst.running {
+        println!(
+            "  Status: RUNNING (PID: {:?}) -> active: {}",
+            vst.managed_pid,
+            vst.active_models.join(", ")
+        );
+    } else {
+        println!(
+            "  Status: stopped (start anytime with `chamfer --vllm <model>`, `chamfer vllm start <model>`, or `/vllm` in TUI)"
+        );
+    }
+    for cand in discover_mlx_models(None) {
+        let active_tag = if vst.active_models.iter().any(|a| a == &cand.hf_id) {
+            " [RUNNING]"
+        } else {
+            ""
+        };
+        let cache_tag = match cand.cached_bytes {
+            Some(b) => format!("{:>5.2} GB cached", b as f64 / 1e9),
+            None => "  not cached yet".into(),
+        };
+        let note = cand
+            .recommended_note
+            .map(|n| format!(" | {n}"))
+            .unwrap_or_default();
+        println!("  vllm/{:<44} {cache_tag}{note}{active_tag}", cand.hf_id);
+    }
+
     let router = ProviderRouter::new(pricing.clone(), None);
     if let Ok(gemini) = router.resolve("gemini/gemini-2.5-flash") {
         println!("\n=== Live Google Gemini Models (Authenticated) ===");
@@ -852,6 +934,7 @@ async fn cmd_interactive_workspace(
     let ledger = Arc::new(LedgerStore::open_in_repo(&repo_root)?);
     let pricing = PricingRegistry::load_with_repo_overrides(Some(&repo_root))?;
     let router = ProviderRouter::new(pricing.clone(), None);
+    let vllm_mgr = VllmMlxManager::default();
 
     let session_id = format!("ws-{}", &Uuid::new_v4().to_string()[..6]);
     let sock = repo_root
@@ -902,6 +985,46 @@ async fn cmd_interactive_workspace(
     let subagent_counter = Arc::new(Mutex::new(0u32));
     let mut last_agent_id: Option<String> = Some("main".into());
     let busy_agents: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let vllm_sup = vllm_mgr.clone();
+
+    // If launched with `--vllm <model>` (or `--model vllm/<model>`), boot `vllm-mlx` asynchronously right away!
+    if is_vllm_model_spec(initial_model) {
+        let vm = vllm_mgr.clone();
+        let pr = pricing.clone();
+        let bus_boot = bus.clone();
+        let init_m = initial_model.to_string();
+        tokio::spawn(async move {
+            let hf_id = normalize_hf_model_id(&init_m);
+            bus_boot.publish(SessionEvent::StatusMessage {
+                message: format!(
+                    "Starting Apple Silicon vLLM-MLX on :{} with '{hf_id}' (unloading Ollama & loading Metal weights)...",
+                    vm.port()
+                ),
+            });
+            match vm
+                .ensure_serving_with_progress(&hf_id, false, &pr, |prog| {
+                    bus_boot.publish(SessionEvent::StatusMessage {
+                        message: prog.to_string(),
+                    });
+                })
+                .await
+            {
+                Ok(st) => {
+                    bus_boot.publish(SessionEvent::StatusMessage {
+                        message: format!(
+                            "vLLM-MLX ready on {} serving '{}' (continuous batching + prefix cache enabled)",
+                            st.endpoint, hf_id
+                        ),
+                    });
+                }
+                Err(e) => {
+                    bus_boot.publish(SessionEvent::StatusMessage {
+                        message: format!("vLLM-MLX startup failed: {e}"),
+                    });
+                }
+            }
+        });
+    }
 
     let supervisor = tokio::spawn(async move {
         while let Ok(cmd) = ctrl_rx.recv().await {
@@ -911,8 +1034,10 @@ async fn cmd_interactive_workspace(
                     let router_c = router_sup.clone();
                     let bus_c = deps_sup.bus.clone();
                     let cur_model = active_model.clone();
+                    let vm_c = vllm_sup.clone();
                     tokio::spawn(async move {
-                        let items = discover_interactive_model_catalog(&router_c, &pricing_c).await;
+                        let items =
+                            discover_interactive_model_catalog(&router_c, &pricing_c, &vm_c).await;
                         bus_c.publish(SessionEvent::ModelsCatalogLoaded {
                             items,
                             active_model: cur_model,
@@ -1016,6 +1141,125 @@ async fn cmd_interactive_workspace(
                     if trimmed.is_empty() {
                         continue;
                     }
+                    if let Some(vllm_rest) = trimmed.strip_prefix("/vllm") {
+                        let arg = vllm_rest.trim();
+                        if arg.is_empty() || arg == "list" {
+                            let pricing_c = deps_sup.pricing.clone();
+                            let router_c = router_sup.clone();
+                            let bus_c = deps_sup.bus.clone();
+                            let cur_model = active_model.clone();
+                            let vm_c = vllm_sup.clone();
+                            tokio::spawn(async move {
+                                let items = discover_interactive_model_catalog(
+                                    &router_c, &pricing_c, &vm_c,
+                                )
+                                .await;
+                                bus_c.publish(SessionEvent::ModelsCatalogLoaded {
+                                    items,
+                                    active_model: cur_model,
+                                });
+                            });
+                            continue;
+                        }
+                        if matches!(arg, "stop" | "off") {
+                            let vm_c = vllm_sup.clone();
+                            let bus_c = deps_sup.bus.clone();
+                            if is_vllm_model_spec(&active_model) {
+                                active_model = "ollama/qwen3.5:4b".into();
+                                deps_sup.bus.publish(SessionEvent::WorkspaceConfigUpdated {
+                                    model: active_model.clone(),
+                                    auto_apply,
+                                });
+                            }
+                            let fallback_m = active_model.clone();
+                            tokio::spawn(async move {
+                                let _ = vm_c.stop_server().await;
+                                bus_c.publish(SessionEvent::StatusMessage {
+                                    message: format!(
+                                        "Stopped vLLM-MLX server on :{} & freed Metal RAM (active model: {fallback_m})",
+                                        vm_c.port()
+                                    ),
+                                });
+                            });
+                            continue;
+                        }
+                        if arg == "status" {
+                            let vm_c = vllm_sup.clone();
+                            let bus_c = deps_sup.bus.clone();
+                            tokio::spawn(async move {
+                                let st = vm_c.status().await;
+                                let msg = if st.running {
+                                    format!(
+                                        "vLLM-MLX RUNNING on {} (PID: {:?}) — serving [{}]",
+                                        st.endpoint,
+                                        st.managed_pid,
+                                        st.active_models.join(", ")
+                                    )
+                                } else {
+                                    format!(
+                                        "vLLM-MLX stopped on :{} — type `/vllm start` (or `/vllm mlx-community/Qwen3.5-9B-MLX-4bit`) or `/model` to turn on",
+                                        st.port
+                                    )
+                                };
+                                bus_c.publish(SessionEvent::StatusMessage { message: msg });
+                            });
+                            continue;
+                        }
+                        let raw_target = if matches!(arg, "start" | "on") {
+                            DEFAULT_VLLM_MLX_MODEL
+                        } else {
+                            arg.strip_prefix("start ").unwrap_or(arg).trim()
+                        };
+                        let hf_id = normalize_hf_model_id(raw_target);
+                        if hf_id.is_empty() {
+                            deps_sup.bus.publish(SessionEvent::StatusMessage {
+                                message:
+                                    "Usage: /vllm [start|<hf-model>] | /vllm stop | /vllm status"
+                                        .into(),
+                            });
+                            continue;
+                        }
+                        active_model = format!("vllm/{hf_id}");
+                        deps_sup.bus.publish(SessionEvent::WorkspaceConfigUpdated {
+                            model: active_model.clone(),
+                            auto_apply,
+                        });
+                        let vm_c = vllm_sup.clone();
+                        let pr_c = deps_sup.pricing.clone();
+                        let bus_c = deps_sup.bus.clone();
+                        tokio::spawn(async move {
+                            bus_c.publish(SessionEvent::StatusMessage {
+                                message: format!(
+                                    "Starting vLLM-MLX on :{} with '{hf_id}' (unloading Ollama & loading Metal weights)...",
+                                    vm_c.port()
+                                ),
+                            });
+                            match vm_c
+                                .ensure_serving_with_progress(&hf_id, false, &pr_c, |prog| {
+                                    bus_c.publish(SessionEvent::StatusMessage {
+                                        message: prog.to_string(),
+                                    });
+                                })
+                                .await
+                            {
+                                Ok(st) => {
+                                    bus_c.publish(SessionEvent::StatusMessage {
+                                        message: format!(
+                                            "vLLM-MLX active on {} with 'vllm/{hf_id}' (continuous batching + prefix cache ON)",
+                                            st.endpoint
+                                        ),
+                                    });
+                                }
+                                Err(e) => {
+                                    bus_c.publish(SessionEvent::StatusMessage {
+                                        message: format!("vLLM-MLX error for '{hf_id}': {e}"),
+                                    });
+                                }
+                            }
+                        });
+                        continue;
+                    }
+
                     if let Some(new_m) = trimmed.strip_prefix("/model") {
                         let candidate = new_m.trim();
                         if candidate.is_empty() || candidate == "s" {
@@ -1023,9 +1267,12 @@ async fn cmd_interactive_workspace(
                             let router_c = router_sup.clone();
                             let bus_c = deps_sup.bus.clone();
                             let cur_model = active_model.clone();
+                            let vm_c = vllm_sup.clone();
                             tokio::spawn(async move {
-                                let items =
-                                    discover_interactive_model_catalog(&router_c, &pricing_c).await;
+                                let items = discover_interactive_model_catalog(
+                                    &router_c, &pricing_c, &vm_c,
+                                )
+                                .await;
                                 bus_c.publish(SessionEvent::ModelsCatalogLoaded {
                                     items,
                                     active_model: cur_model,
@@ -1035,16 +1282,74 @@ async fn cmd_interactive_workspace(
                         }
                         match resolve_model_or_cascade(&router_sup, candidate, &[]) {
                             Ok(_) => {
-                                active_model = candidate.to_string();
+                                let prev_was_vllm = is_vllm_model_spec(&active_model);
+                                let next_is_vllm = is_vllm_model_spec(candidate);
+                                active_model = if next_is_vllm && !candidate.contains(',') {
+                                    format!("vllm/{}", normalize_hf_model_id(candidate))
+                                } else {
+                                    candidate.to_string()
+                                };
                                 deps_sup.bus.publish(SessionEvent::WorkspaceConfigUpdated {
                                     model: active_model.clone(),
                                     auto_apply,
                                 });
-                                deps_sup.bus.publish(SessionEvent::StatusMessage {
-                                    message: format!(
-                                        "Active model/cascade switched to '{active_model}'"
-                                    ),
-                                });
+                                if next_is_vllm {
+                                    let primary_vllm = active_model
+                                        .split(',')
+                                        .find(|s| is_vllm_model_spec(s))
+                                        .unwrap_or(&active_model)
+                                        .to_string();
+                                    let hf_id = normalize_hf_model_id(&primary_vllm);
+                                    let vm_c = vllm_sup.clone();
+                                    let pr_c = deps_sup.pricing.clone();
+                                    let bus_c = deps_sup.bus.clone();
+                                    tokio::spawn(async move {
+                                        bus_c.publish(SessionEvent::StatusMessage {
+                                            message: format!(
+                                                "Activating vLLM-MLX on :{} with '{hf_id}'...",
+                                                vm_c.port()
+                                            ),
+                                        });
+                                        match vm_c
+                                            .ensure_serving_with_progress(
+                                                &hf_id,
+                                                false,
+                                                &pr_c,
+                                                |prog| {
+                                                    bus_c.publish(SessionEvent::StatusMessage {
+                                                        message: prog.to_string(),
+                                                    });
+                                                },
+                                            )
+                                            .await
+                                        {
+                                            Ok(st) => {
+                                                bus_c.publish(SessionEvent::StatusMessage {
+                                                    message: format!(
+                                                        "vLLM-MLX ready on {} serving 'vllm/{hf_id}'",
+                                                        st.endpoint
+                                                    ),
+                                                });
+                                            }
+                                            Err(e) => {
+                                                bus_c.publish(SessionEvent::StatusMessage {
+                                                    message: format!(
+                                                        "vLLM-MLX startup failed for '{hf_id}': {e}"
+                                                    ),
+                                                });
+                                            }
+                                        }
+                                    });
+                                } else {
+                                    if prev_was_vllm {
+                                        vllm_sup.stop_session_child_on_exit();
+                                    }
+                                    deps_sup.bus.publish(SessionEvent::StatusMessage {
+                                        message: format!(
+                                            "Active model/cascade switched to '{active_model}'"
+                                        ),
+                                    });
+                                }
                             }
                             Err(e) => {
                                 deps_sup.bus.publish(SessionEvent::StatusMessage {
@@ -1308,6 +1613,7 @@ async fn cmd_interactive_workspace(
                     let busy_t = busy_agents.clone();
                     let sub_ctr_t = subagent_counter.clone();
                     let model_badge = active_model.clone();
+                    let vm_t = vllm_sup.clone();
 
                     deps_sup.bus.publish(SessionEvent::StatusMessage {
                         message: if exec_agent_id == "main" {
@@ -1318,6 +1624,27 @@ async fn cmd_interactive_workspace(
                     });
 
                     tokio::spawn(async move {
+                        if is_vllm_model_spec(&primary_model)
+                            && let Err(e) = vm_t
+                                .ensure_serving_with_progress(
+                                    &primary_model,
+                                    false,
+                                    &deps_t.pricing,
+                                    |prog| {
+                                        deps_t.bus.publish(SessionEvent::StatusMessage {
+                                            message: prog.to_string(),
+                                        });
+                                    },
+                                )
+                                .await
+                        {
+                            busy_t.lock().unwrap().remove(&exec_agent_id);
+                            deps_t.bus.publish(SessionEvent::StatusMessage {
+                                message: format!("vLLM-MLX server error: {e}"),
+                            });
+                            return;
+                        }
+
                         let req = AgentRunRequest {
                             session_id: sid_t,
                             agent_id: exec_agent_id.clone(),
@@ -1428,13 +1755,86 @@ async fn cmd_interactive_workspace(
     let tui_res = run_interactive_tui(app, rx, tx).await;
     bus.apply_control(ControlCommand::AbortSession);
     supervisor.abort();
+    vllm_mgr.stop_session_child_on_exit();
     let _ = std::fs::remove_file(&sock);
     tui_res
+}
+
+fn is_vllm_model_spec(spec: &str) -> bool {
+    let trimmed = spec.trim();
+    trimmed.starts_with("vllm/") || trimmed.starts_with("vllm-mlx/") || trimmed.starts_with("mlx/")
+}
+
+async fn cmd_vllm(repo_dir: &Path, action: VllmAction) -> Result<()> {
+    let pricing = PricingRegistry::load_with_repo_overrides(Some(repo_dir))?;
+    let mgr = VllmMlxManager::default();
+    match action {
+        VllmAction::Start { model } => {
+            let hf_id = normalize_hf_model_id(&model);
+            println!(
+                "Starting Apple Silicon `vllm-mlx` daemon on :{} with '{hf_id}' (continuous batching + prefix cache)...",
+                mgr.port()
+            );
+            let st = mgr
+                .ensure_serving_with_progress(&hf_id, true, &pricing, |prog| {
+                    eprintln!("  {prog}");
+                })
+                .await?;
+            println!(
+                "Ready! Serving '{}' at {} (PID: {:?}, log: {})",
+                st.active_models.join(", "),
+                st.endpoint,
+                st.managed_pid,
+                st.log_path.display()
+            );
+            println!("Use with: `chamfer --model vllm/{hf_id}` or stop with: `chamfer vllm stop`");
+        }
+        VllmAction::Stop => {
+            let stopped = mgr.stop_server().await?;
+            if stopped {
+                println!(
+                    "Stopped `vllm-mlx` server on :{} and released Apple Silicon Unified Memory.",
+                    mgr.port()
+                );
+            } else {
+                println!("No active `vllm-mlx` server found on :{}.", mgr.port());
+            }
+        }
+        VllmAction::Status => {
+            let st = mgr.status().await;
+            println!("{}", serde_json::to_string_pretty(&st)?);
+        }
+        VllmAction::List => {
+            let st = mgr.status().await;
+            println!(
+                "=== Apple Silicon vLLM-MLX Models (vllm-mlx installed: {}) ===",
+                st.binary_path.is_some()
+            );
+            for cand in discover_mlx_models(None) {
+                let live = if st.active_models.iter().any(|a| a == &cand.hf_id) {
+                    " [RUNNING]"
+                } else {
+                    ""
+                };
+                let cache = match cand.cached_bytes {
+                    Some(b) => format!("{:>5.2} GB cached", b as f64 / 1e9),
+                    None => "  download on start".into(),
+                };
+                let note = cand
+                    .recommended_note
+                    .map(|n| format!(" | {n}"))
+                    .unwrap_or_default();
+                println!("  vllm/{:<44} {cache}{note}{live}", cand.hf_id);
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn discover_interactive_model_catalog(
     router: &ProviderRouter,
     pricing: &PricingRegistry,
+    vllm_mgr: &VllmMlxManager,
 ) -> Vec<ModelPickerItem> {
     let mut items = Vec::new();
     let ollama = OllamaProvider::new(None, pricing.clone());
@@ -1478,20 +1878,40 @@ async fn discover_interactive_model_catalog(
         }
     }
 
-    // Probe local `vllm-mlx` / `mlx_lm.server` / `llama-server` on `http://127.0.0.1:8000/v1` (`LOCAL_OPENAI_URL`)
-    if let Ok(vllm_local) = router.resolve("vllm/local")
-        && let Ok(Ok(vmodels)) = tokio::time::timeout(
-            std::time::Duration::from_millis(450),
-            vllm_local.list_models(),
-        )
-        .await
-    {
-        for vm in vmodels {
-            items.push(ModelPickerItem {
-                spec: format!("vllm/{}", vm.id),
-                detail: "Local vLLM-MLX / OpenAI Server (Metal continuous batching) · $0.00 [LIVE]"
-                    .into(),
-            });
+    // Probe live `vllm-mlx` server AND list cached / recommended Hugging Face MLX models (auto-started on selection!)
+    let vst = vllm_mgr.status().await;
+    let has_vllm_bin = vst.binary_path.is_some() || find_vllm_mlx_binary().is_some();
+    let mut added_vllm_specs = HashSet::new();
+    for live_id in &vst.active_models {
+        let spec = format!("vllm/{live_id}");
+        added_vllm_specs.insert(spec.clone());
+        items.push(ModelPickerItem {
+            spec,
+            detail: format!(
+                "Local vLLM-MLX · Metal continuous batching · $0.00 [RUNNING :{}]",
+                vst.port
+            ),
+        });
+    }
+    if has_vllm_bin {
+        for cand in discover_mlx_models(None) {
+            let spec = format!("vllm/{}", cand.hf_id);
+            if added_vllm_specs.contains(&spec) {
+                continue;
+            }
+            added_vllm_specs.insert(spec.clone());
+            let detail = match cand.cached_bytes {
+                Some(b) => format!(
+                    "Local vLLM-MLX · {:.2} GB cached · $0.00 [Enter/Click to start vLLM-MLX]",
+                    b as f64 / 1e9
+                ),
+                None => format!(
+                    "Local vLLM-MLX · {} · $0.00 [Enter/Click to download & start]",
+                    cand.recommended_note
+                        .unwrap_or_else(|| "HF MLX 4-bit".into())
+                ),
+            };
+            items.push(ModelPickerItem { spec, detail });
         }
     }
 
@@ -1623,8 +2043,14 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
                 pricing: pricing.clone(),
                 bus: bus.clone(),
             });
+            let vllm_mgr = VllmMlxManager::default();
             let (primary_model, llm, cascade_chain) =
                 resolve_model_or_cascade(&router, &model, &cascade)?;
+            if is_vllm_model_spec(&primary_model) {
+                vllm_mgr
+                    .ensure_serving(&primary_model, false, &pricing)
+                    .await?;
+            }
             let req = AgentRunRequest {
                 session_id: session_id.clone(),
                 agent_id: "main".into(),
@@ -1673,8 +2099,11 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
                     }
                 }
                 print_human_receipt(&res.receipt);
+                vllm_mgr.stop_session_child_on_exit();
             } else {
-                let res = run_autonomous_agent_or_subagents(&deps, llm, req, None, false).await?;
+                let res = run_autonomous_agent_or_subagents(&deps, llm, req, None, false).await;
+                vllm_mgr.stop_session_child_on_exit();
+                let res = res?;
                 if let Some(ref answer) = res.response_text {
                     println!("{answer}\n");
                 }
@@ -1756,8 +2185,14 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
                 pricing,
                 bus,
             };
+            let vllm_mgr = VllmMlxManager::default();
             let (primary_model, llm, cascade_chain) =
                 resolve_model_or_cascade(&router, &model, &cascade)?;
+            if is_vllm_model_spec(&primary_model) {
+                vllm_mgr
+                    .ensure_serving(&primary_model, false, &deps.pricing)
+                    .await?;
+            }
             let run_req = AgentRunRequest {
                 session_id,
                 agent_id: if auto_subagents {
@@ -1787,7 +2222,9 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
 
             if auto_subagents {
                 let auto_out =
-                    run_autonomous_agent_or_subagents(&deps, llm, run_req, None, false).await?;
+                    run_autonomous_agent_or_subagents(&deps, llm, run_req, None, false).await;
+                vllm_mgr.stop_session_child_on_exit();
+                let auto_out = auto_out?;
                 match output {
                     OutputFormat::Json => {
                         println!("{}", serde_json::to_string_pretty(&auto_out)?)
@@ -1799,7 +2236,9 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
                     std::process::exit(auto_out.receipt.exit_code);
                 }
             } else {
-                let res = run_single_agent_pipeline(&deps, llm, run_req).await?;
+                let res = run_single_agent_pipeline(&deps, llm, run_req).await;
+                vllm_mgr.stop_session_child_on_exit();
+                let res = res?;
                 match output {
                     OutputFormat::Json => {
                         println!("{}", serde_json::to_string_pretty(&res.receipt)?)

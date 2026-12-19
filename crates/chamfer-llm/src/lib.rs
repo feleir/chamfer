@@ -1,10 +1,16 @@
 pub mod cloud;
 pub mod ollama;
 pub mod pricing;
+pub mod vllm_mlx;
 
 pub use cloud::{AnthropicProvider, GeminiProvider, MockLlmProvider, OpenAiCompatProvider};
 pub use ollama::{OllamaProvider, OllamaRunningModel};
 pub use pricing::{DefaultsConfig, ModelProfile, PricingRegistry};
+pub use vllm_mlx::{
+    DEFAULT_VLLM_MLX_MODEL, DEFAULT_VLLM_MLX_PORT, VllmMlxCandidateModel, VllmMlxManager,
+    VllmMlxServerStatus, build_vllm_mlx_serve_args, discover_mlx_models, find_vllm_mlx_binary,
+    normalize_hf_model_id,
+};
 
 use anyhow::{Context, Result};
 use chamfer_core::LlmProvider;
@@ -150,5 +156,44 @@ mod tests {
         let (anth_cost, _) = reg.compute_costs("anthropic/claude-sonnet-4-5", 10_000, 9_000, 500);
         let expected = (1_000.0 * 3.0 + 9_000.0 * 0.30 + 500.0 * 15.0) / 1_000_000.0;
         assert!((anth_cost - expected).abs() < 1e-8);
+    }
+
+    #[test]
+    fn vllm_mlx_serve_args_and_hf_cache_scanner_configure_continuous_batching_and_qwen3_parser() {
+        let args = build_vllm_mlx_serve_args(
+            "vllm/mlx-community/Qwen3.5-4B-MLX-4bit",
+            "127.0.0.1",
+            8000,
+            Some(600),
+        );
+        assert_eq!(args[0], "serve");
+        assert_eq!(args[1], "mlx-community/Qwen3.5-4B-MLX-4bit");
+        assert!(args.contains(&"--continuous-batching".to_string()));
+        assert!(args.contains(&"--enable-prefix-cache".to_string()));
+        assert!(args.contains(&"--reasoning-parser".to_string()));
+        assert!(args.contains(&"qwen3".to_string()));
+
+        let qwen4_args = build_vllm_mlx_serve_args(
+            "vllm/mlx-community/Qwen4-35B-A3B-4bit-text",
+            "127.0.0.1",
+            8000,
+            None,
+        );
+        assert!(qwen4_args.contains(&"qwen3".to_string()));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let snap = tmp
+            .path()
+            .join("models--mlx-community--Qwen3.5-4B-MLX-4bit/snapshots/rev1");
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::write(snap.join("model.safetensors"), vec![0u8; 4096]).unwrap();
+
+        let discovered = discover_mlx_models(Some(tmp.path()));
+        let qwen = discovered
+            .iter()
+            .find(|m| m.hf_id == "mlx-community/Qwen3.5-4B-MLX-4bit")
+            .expect("cached Qwen3.5-4B-MLX-4bit discovered");
+        assert_eq!(qwen.cached_bytes, Some(4096));
+        assert!(qwen.recommended_note.is_some());
     }
 }

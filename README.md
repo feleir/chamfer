@@ -1,6 +1,6 @@
 # Chamfer
 
-[![CI](https://github.com/chamfer-rs/chamfer/actions/workflows/ci.yml/badge.svg)](https://github.com/chamfer-rs/chamfer/actions/workflows/ci.yml)
+[![CI](https://github.com/feleir/chamfer/actions/workflows/ci.yml/badge.svg)](https://github.com/feleir/chamfer/actions/workflows/ci.yml)
 [![Version](https://img.shields.io/badge/version-0.3.0-blue.svg)](CHANGELOG.md)
 [![Rust 2024](https://img.shields.io/badge/rust-1.87%2B%20(2024)-orange.svg)](Cargo.toml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](LICENSE-MIT)
@@ -57,9 +57,16 @@ cargo build --release --bin chamfer --bin chamfer-dreamd
 #   • Talk continuously to Window [1] `main` — `main` executes tasks directly by default, and spins up
 #     `subagent-1`, `subagent-2`, ... (merging their branches via 3-Tier AST merge) only when parallelizable
 #   • Click any subagent or task window with the mouse (or Tab / 1-9) to steer or send prompts directly to it
-#   • Click `[ + New Task ]` (or Ctrl+N / `/new`) to manually open an independent task window, or `/model` to pick models
+#   • Click `[ + New Task ]` (or Ctrl+N / `/new`) to manually open an independent task window
+#   • Type `/model` (or `/vllm start` / `chamfer --vllm mlx-community/Qwen3.5-4B-MLX-4bit`) to switch Ollama,
+#     Cloud, or auto-start Apple Silicon `vllm-mlx` with continuous batching (`/vllm stop` to turn off)
 cd /path/to/your/project
 chamfer
+
+# Manage Apple Silicon `vllm-mlx` directly from the CLI (`list`, `start [hf-model]`, `status`, `stop`)
+chamfer vllm list
+chamfer vllm start mlx-community/Qwen3.5-4B-MLX-4bit   # or mlx-community/Qwen3.5-9B-MLX-4bit (~5.6 GB)
+chamfer vllm stop
 
 # Inspect local Ollama models (VRAM, MLX/GGUF runner, thinking support) & live cloud profiles
 chamfer models

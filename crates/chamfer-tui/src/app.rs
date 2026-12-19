@@ -662,7 +662,7 @@ impl MultiWindowApp {
                         Line::raw(""),
                         Line::styled(
                             if pane.agent_id == "main" {
-                                "  Main Agent Window — talk directly to `main` for repository questions, code edits, and iterative follow-ups.\n  • When a task splits cleanly into parallel independent files/modules (or via `/swarm <goal>`), `main` automatically spins up `subagent-1`, `subagent-2`, ... windows and coordinates/merges their Git worktrees back via 3-Tier AST merge.\n  • Click any subagent or task window with your mouse (or press Tab / 1-9) to steer or enter data directly into it.\n  • Click `[ + New Task ]` in the top bar (or press Ctrl+N / `/new`) to manually open an independent task window.\n  • Click `[ Model: ... ]` (or type `/model`) to pick from live Ollama & Cloud models."
+                                "  Main Agent Window — talk directly to `main` for repository questions, code edits, and iterative follow-ups.\n  • When a task splits cleanly into parallel independent files/modules (or via `/swarm <goal>`), `main` automatically spins up `subagent-1`, `subagent-2`, ... windows and coordinates/merges their Git worktrees back via 3-Tier AST merge.\n  • Click any subagent or task window with your mouse (or press Tab / 1-9) to steer or enter data directly into it.\n  • Click `[ + New Task ]` in the top bar (or press Ctrl+N / `/new`) to manually open an independent task window.\n  • Click `[ Model: ... ]` (or type `/model` or `/vllm <hf-model>`) to switch Ollama, Cloud, or auto-start Apple Silicon `vllm-mlx` (`/vllm stop` to turn off)."
                             } else {
                                 "  Idle Task Window — click this window to select it, then type instructions in the Prompt Bar below."
                             },
@@ -1045,9 +1045,10 @@ async fn handle_keypress(
                     app.should_quit = true;
                     return;
                 }
-                if matches!(submitted.as_str(), "/model" | "/models") {
+                if matches!(submitted.as_str(), "/model" | "/models" | "/vllm") {
                     app.status_toast =
-                        "Querying live Ollama API & configured cloud models...".into();
+                        "Querying live Ollama, vLLM-MLX (cached & recommended), and Cloud models..."
+                            .into();
                     let _ = control_tx.send(ControlCommand::RequestModelsList).await;
                     return;
                 }
@@ -1063,6 +1064,7 @@ async fn handle_keypress(
                     app.focus_next_spawned = true;
                 }
                 let keep_input_focus = submitted.starts_with("/model")
+                    || submitted.starts_with("/vllm")
                     || submitted.starts_with("/autoapply")
                     || submitted.starts_with("/apply")
                     || submitted.starts_with("/dream")

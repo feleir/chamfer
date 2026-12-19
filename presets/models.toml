@@ -96,7 +96,67 @@ input_cost_per_1m_usd = 0.0
 cached_input_cost_per_1m_usd = 0.0
 output_cost_per_1m_usd = 0.0
 
-# --- Local Apple Silicon vLLM-MLX Profiles (16 GB Unified Memory Tier) ---
+# --- Local Apple Silicon vLLM-MLX Profiles (16 GB Unified Memory Tier — Qwen 3.5 Optimized) ---
+
+[models."vllm/mlx-community/Qwen3.5-4B-MLX-4bit"]
+provider = "vllm"
+model_name = "mlx-community/Qwen3.5-4B-MLX-4bit"
+preferred_edit_format = "search_replace"
+default_num_ctx = 16384
+temperature = 0.1
+supports_thinking = true
+default_thinking = false
+input_cost_per_1m_usd = 0.0
+cached_input_cost_per_1m_usd = 0.0
+output_cost_per_1m_usd = 0.0
+
+[models."vllm/mlx-community/Qwen3.5-4B-4bit"]
+provider = "vllm"
+model_name = "mlx-community/Qwen3.5-4B-4bit"
+preferred_edit_format = "search_replace"
+default_num_ctx = 16384
+temperature = 0.1
+supports_thinking = true
+default_thinking = false
+input_cost_per_1m_usd = 0.0
+cached_input_cost_per_1m_usd = 0.0
+output_cost_per_1m_usd = 0.0
+
+[models."vllm/mlx-community/Qwen3.5-9B-MLX-4bit"]
+provider = "vllm"
+model_name = "mlx-community/Qwen3.5-9B-MLX-4bit"
+preferred_edit_format = "search_replace"
+default_num_ctx = 16384
+temperature = 0.1
+supports_thinking = true
+default_thinking = false
+input_cost_per_1m_usd = 0.0
+cached_input_cost_per_1m_usd = 0.0
+output_cost_per_1m_usd = 0.0
+
+[models."vllm/mlx-community/Qwen3.5-9B-4bit"]
+provider = "vllm"
+model_name = "mlx-community/Qwen3.5-9B-4bit"
+preferred_edit_format = "search_replace"
+default_num_ctx = 16384
+temperature = 0.1
+supports_thinking = true
+default_thinking = false
+input_cost_per_1m_usd = 0.0
+cached_input_cost_per_1m_usd = 0.0
+output_cost_per_1m_usd = 0.0
+
+[models."vllm/mlx-community/Qwen3.5-9B-OptiQ-4bit"]
+provider = "vllm"
+model_name = "mlx-community/Qwen3.5-9B-OptiQ-4bit"
+preferred_edit_format = "search_replace"
+default_num_ctx = 16384
+temperature = 0.1
+supports_thinking = true
+default_thinking = false
+input_cost_per_1m_usd = 0.0
+cached_input_cost_per_1m_usd = 0.0
+output_cost_per_1m_usd = 0.0
 
 [models."vllm/mlx-community/Qwen3-8B-4bit"]
 provider = "vllm"
@@ -110,21 +170,11 @@ input_cost_per_1m_usd = 0.0
 cached_input_cost_per_1m_usd = 0.0
 output_cost_per_1m_usd = 0.0
 
-[models."vllm/mlx-community/Qwen2.5-Coder-7B-Instruct-4bit"]
-provider = "vllm"
-model_name = "mlx-community/Qwen2.5-Coder-7B-Instruct-4bit"
-preferred_edit_format = "search_replace"
-default_num_ctx = 16384
-temperature = 0.1
-supports_thinking = false
-default_thinking = false
-input_cost_per_1m_usd = 0.0
-cached_input_cost_per_1m_usd = 0.0
-output_cost_per_1m_usd = 0.0
+# --- Local Apple Silicon vLLM-MLX Profiles (32 GB+ Unified Memory Tier — Qwen 4 MoE) ---
 
-[models."vllm/mlx-community/Qwen3-4B-4bit"]
+[models."vllm/mlx-community/Qwen4-35B-A3B-4bit-text"]
 provider = "vllm"
-model_name = "mlx-community/Qwen3-4B-4bit"
+model_name = "mlx-community/Qwen4-35B-A3B-4bit-text"
 preferred_edit_format = "search_replace"
 default_num_ctx = 16384
 temperature = 0.1

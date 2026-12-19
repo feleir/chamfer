@@ -20,8 +20,8 @@ version = "0.3.0"
 edition = "2024"
 rust-version = "1.87"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/chamfer-rs/chamfer"
-documentation = "https://github.com/chamfer-rs/chamfer/tree/main/docs"
+repository = "https://github.com/feleir/chamfer"
+documentation = "https://github.com/feleir/chamfer/tree/main/docs"
 keywords = ["ai", "codegen", "agent", "llm", "ollama"]
 categories = ["command-line-utilities", "development-tools"]
 

@@ -173,11 +173,17 @@ impl VllmMlxManager {
             .with_context(|| format!("failed creating log {}", log_path.display()))?;
         let log_err = log_file.try_clone()?;
 
-        let child = Command::new(&bin)
-            .args(&args)
+        let mut cmd = Command::new(&bin);
+        cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_file))
-            .stderr(Stdio::from(log_err))
+            .stderr(Stdio::from(log_err));
+        #[cfg(unix)]
+        if detach_daemon {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let child = cmd
             .spawn()
             .with_context(|| format!("failed spawning `{}`", bin.display()))?;
 
@@ -278,12 +284,19 @@ impl VllmMlxManager {
     }
 
     /// Synchronous cleanup invoked on interactive TUI / one-shot CLI exit: terminates ONLY a child
-    /// `vllm-mlx` process that Chamfer itself spawned for this session.
+    /// `vllm-mlx` process that Chamfer itself spawned for this session, waiting until its socket closes.
     pub fn stop_session_child_on_exit(&self) {
         let pid_opt = self.session_child_pid.lock().unwrap().take();
         if let Some(pid) = pid_opt {
             if is_pid_alive(pid) {
                 send_sigterm(pid);
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while Instant::now() < deadline && is_pid_alive(pid) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if is_pid_alive(pid) {
+                    send_sigkill(pid);
+                }
             }
             if self.read_managed_pid() == Some(pid) {
                 let _ = std::fs::remove_file(self.pid_file_path());
@@ -337,6 +350,8 @@ pub fn build_vllm_mlx_serve_args(
     if lower.contains("qwen3") || lower.contains("qwen4") {
         args.push("--reasoning-parser".to_string());
         args.push("qwen3".to_string());
+        args.push("--default-thinking-token-budget".to_string());
+        args.push("448".to_string());
         args.push("--default-chat-template-kwargs".to_string());
         args.push("{\"enable_thinking\": false}".to_string());
     } else if lower.contains("gemma4") || lower.contains("gemma-4") {

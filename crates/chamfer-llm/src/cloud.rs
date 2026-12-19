@@ -99,12 +99,22 @@ impl LlmProvider for OpenAiCompatProvider {
             "stream_options": { "include_usage": true },
         });
         if let Some(max_tok) = req.max_output_tokens {
-            payload["max_tokens"] = serde_json::json!(max_tok);
+            let capped = if self.provider_label == "vllm" {
+                max_tok.min(2560)
+            } else {
+                max_tok
+            };
+            payload["max_tokens"] = serde_json::json!(capped);
+        } else if self.provider_label == "vllm" {
+            payload["max_tokens"] = serde_json::json!(2304);
         }
         if self.provider_label == "vllm" {
             let enable_thinking = matches!(req.thinking, ThinkingMode::On);
             payload["chat_template_kwargs"] =
                 serde_json::json!({ "enable_thinking": enable_thinking });
+            if enable_thinking {
+                payload["thinking_token_budget"] = serde_json::json!(448);
+            }
         }
 
         let request_payload = serde_json::to_string_pretty(&payload)?;

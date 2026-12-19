@@ -271,6 +271,7 @@ async fn execute_macos_seatbelt(
 }
 
 #[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
 async fn execute_linux_landlock(
     cmd: &SandboxedCommand,
     policy: &SandboxPolicy,
@@ -307,6 +308,18 @@ async fn execute_linux_landlock(
     let wt_for_hook = canon_wt.clone();
     let extra_for_hook = policy.extra_writable_dirs.clone();
     let allow_net = policy.allow_network;
+    let mut ro_roots: Vec<PathBuf> = [
+        "/usr", "/bin", "/sbin", "/lib", "/lib64", "/opt", "/etc", "/proc", "/dev",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .collect();
+    if let Ok(home) = std::env::var("HOME") {
+        let home_dir = PathBuf::from(home);
+        for tool_sub in [".cargo", ".rustup", ".local"] {
+            ro_roots.push(home_dir.join(tool_sub));
+        }
+    }
 
     let mut std_cmd = std::process::Command::new(&cmd.program);
     std_cmd.args(&cmd.args).current_dir(&canon_cwd);
@@ -331,22 +344,34 @@ async fn execute_linux_landlock(
                 .create()
                 .map_err(|e| std::io::Error::other(format!("landlock create: {e}")))?;
 
-            for ro_sys in ["/usr", "/bin", "/lib", "/lib64", "/etc", "/proc", "/dev"] {
-                let p = Path::new(ro_sys);
-                if p.exists()
-                    && let Ok(fd) = PathFd::new(p)
+            for ro_path in &ro_roots {
+                if ro_path.exists()
+                    && let Ok(fd) = PathFd::new(ro_path)
+                    && let Ok(next) =
+                        created.add_rule(PathBeneath::new(fd, AccessFs::from_read(abi)))
                 {
-                    let _ = created.add_rule(PathBeneath::new(fd, AccessFs::from_read(abi)));
+                    created = next;
                 }
             }
-            if let Ok(fd) = PathFd::new(&wt_for_hook) {
-                let _ = created.add_rule(PathBeneath::new(fd, AccessFs::from_all(abi)));
+            let dev_null = Path::new("/dev/null");
+            if dev_null.exists()
+                && let Ok(fd) = PathFd::new(dev_null)
+                && let Ok(next) = created.add_rule(PathBeneath::new(fd, AccessFs::from_file(abi)))
+            {
+                created = next;
+            }
+            if let Ok(fd) = PathFd::new(&wt_for_hook)
+                && let Ok(next) = created.add_rule(PathBeneath::new(fd, AccessFs::from_all(abi)))
+            {
+                created = next;
             }
             for extra in &extra_for_hook {
                 if extra.exists()
                     && let Ok(fd) = PathFd::new(extra)
+                    && let Ok(next) =
+                        created.add_rule(PathBeneath::new(fd, AccessFs::from_all(abi)))
                 {
-                    let _ = created.add_rule(PathBeneath::new(fd, AccessFs::from_all(abi)));
+                    created = next;
                 }
             }
             let _ = created.restrict_self();
@@ -717,7 +742,6 @@ mod tests {
     #[tokio::test]
     async fn kernel_sandbox_enforces_worktree_git_and_locked_test_boundaries() {
         let wt = tempdir().unwrap();
-        let outside = tempdir().unwrap();
         std::fs::create_dir_all(wt.path().join("src")).unwrap();
         std::fs::create_dir_all(wt.path().join("tests")).unwrap();
         std::fs::write(
@@ -749,6 +773,7 @@ mod tests {
 
         #[cfg(target_os = "macos")]
         {
+            let outside = tempdir().unwrap();
             // 2. Writing outside worktree MUST BE BLOCKED by Seatbelt kernel sandbox
             let escape_target = outside.path().join("escaped.txt");
             let escape_cmd = SandboxedCommand {

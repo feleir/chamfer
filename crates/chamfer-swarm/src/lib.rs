@@ -1,8 +1,15 @@
+pub mod autonomy;
 pub mod bus;
 pub mod migration;
 pub mod pipeline;
 pub mod swarms;
 
+pub use autonomy::{
+    AutonomousExecutionOutcome, AutonomousSubagentPlan, PlannedSubagentSpec,
+    SubagentExecutionSummary, is_non_production_or_test_path, parse_planner_response,
+    plan_autonomous_subagents, run_autonomous_agent_or_subagents,
+    should_evaluate_autonomous_subagents,
+};
 pub use bus::{CoordinatorBus, ReviewDecision, connect_ipc_client};
 pub use migration::{
     MigrationOutcome, MigrationPlan, MigrationStep, StepTelemetry, auto_discover_migration_steps,
@@ -600,5 +607,124 @@ mod tests {
         assert_eq!(fallback_res.receipt.status, "answered");
         assert_eq!(fallback_res.receipt.exit_code, 0);
         assert_eq!(fallback_res.receipt.retries_used, 0);
+    }
+
+    #[tokio::test]
+    async fn unprompted_multi_module_goal_autonomously_plans_subagents_merges_and_passes_combined_tests()
+     {
+        let dir = tempdir().unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.name", "Test"],
+            vec!["config", "user.email", "test@local"],
+        ] {
+            Command::new("git")
+                .args(&args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+        }
+        std::fs::create_dir_all(dir.path().join("pkg")).unwrap();
+        std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+        std::fs::write(dir.path().join("pkg/__init__.py"), "").unwrap();
+        std::fs::write(
+            dir.path().join("pkg/discounts.py"),
+            "def apply_discount(amount: float) -> float:\n    return amount\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("pkg/shipping.py"),
+            "def shipping_fee(weight: float) -> float:\n    return 0.0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("tests/test_order.py"),
+            "from pkg.discounts import apply_discount\nfrom pkg.shipping import shipping_fee\n\nassert apply_discount(100.0) == 90.0\nassert shipping_fee(3.0) == 15.0\n",
+        )
+        .unwrap();
+        Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+
+        let idx = chamfer_context::RepoIndex::build(dir.path()).unwrap();
+        // Single-symbol prompt must NOT trigger subagent planner
+        assert!(!should_evaluate_autonomous_subagents(
+            "Fix off-by-one rounding in apply_discount",
+            &[],
+            &idx,
+            false
+        ));
+        // Natural multi-module prompt (zero "subagent" keyword, zero `@file` pins) MUST trigger planner!
+        let natural_goal =
+            "Implement 10 percent discount in discounts and 5 per kg shipping fee in shipping";
+        assert!(should_evaluate_autonomous_subagents(
+            natural_goal,
+            &[],
+            &idx,
+            false
+        ));
+
+        let deps = RuntimeDeps {
+            worktrees: WorktreeManager::discover(dir.path(), None).unwrap(),
+            ledger: Arc::new(LedgerStore::open_in_repo(dir.path()).unwrap()),
+            sandbox: Arc::new(NativeOsSandbox::new()),
+            pricing: PricingRegistry::default(),
+            bus: CoordinatorBus::new("sess-auto", None),
+        };
+
+        // Call 0: Architect Planner emits MODE: SUBAGENTS
+        // Call 1: subagent-1 edits `pkg/discounts.py`
+        // Call 2: subagent-2 edits `pkg/shipping.py`
+        let mock = Arc::new(MockLlmProvider::with_outputs(vec![
+            "MODE: SUBAGENTS\nCONTRACT: apply_discount(amount: float) -> float ; shipping_fee(weight: float) -> float\nSUBAGENT: wave=0 | files=pkg/discounts.py | Return amount * 0.9\nSUBAGENT: wave=0 | files=pkg/shipping.py | Return weight * 5.0\n".into(),
+            "FILE: pkg/discounts.py\n```\ndef apply_discount(amount: float) -> float:\n    return amount * 0.9\n```\n".into(),
+            "FILE: pkg/shipping.py\n```\ndef shipping_fee(weight: float) -> float:\n    return weight * 5.0\n```\n".into(),
+        ]));
+
+        let outcome = run_autonomous_agent_or_subagents(
+            &deps,
+            mock,
+            AgentRunRequest {
+                session_id: "sess-auto".into(),
+                agent_id: "main".into(),
+                role: "Main Agent".into(),
+                model_spec: "mock/coder".into(),
+                task_prompt: natural_goal.into(),
+                verify_enabled: true,
+                verify_command_override: Some("PYTHONPATH=. python3 tests/test_order.py".into()),
+                lock_tests: true,
+                max_retries: 1,
+                auto_apply_to_main: true,
+                interactive_chat_enabled: true,
+                auto_dream_threshold: None,
+                ..Default::default()
+            },
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.execution_mode, "subagents");
+        assert_eq!(outcome.subagents.len(), 2);
+        assert_eq!(
+            outcome.receipt.status, "passed",
+            "verification: {:?}",
+            outcome.receipt.verification
+        );
+        assert_eq!(
+            outcome.receipt.files_changed,
+            vec![
+                "pkg/discounts.py".to_string(),
+                "pkg/shipping.py".to_string()
+            ]
+        );
     }
 }

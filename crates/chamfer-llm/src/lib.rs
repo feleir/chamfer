@@ -91,11 +91,16 @@ impl ProviderRouter {
                     self.pricing.clone(),
                 )))
             }
-            "vllm" | "llamacpp" => {
+            "vllm" | "vllm-mlx" | "mlx" | "llamacpp" => {
+                let label = if provider == "llamacpp" {
+                    "llamacpp"
+                } else {
+                    "vllm"
+                };
                 let base = std::env::var("LOCAL_OPENAI_URL")
                     .unwrap_or_else(|_| "http://127.0.0.1:8000/v1".into());
                 Ok(Arc::new(OpenAiCompatProvider::new(
-                    "openai",
+                    label,
                     base,
                     Self::resolve_api_key(&["OPENAI_API_KEY"], "openai_api_key"),
                     self.pricing.clone(),

@@ -1555,11 +1555,35 @@ async fn run_folder_inquiry_pipeline(
     });
 
     let q_lower = clean_question.to_ascii_lowercase();
-    let is_broad_overview = q_lower.contains("repository")
+    let mentions_specific_file_or_symbol = repo_index.files.iter().any(|(rel, info)| {
+        let stem = std::path::Path::new(rel)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        (stem.len() >= 3
+            && !matches!(
+                stem.as_str(),
+                "main" | "index" | "app" | "lib" | "mod" | "code"
+            )
+            && q_lower.contains(&stem))
+            || info.definitions.iter().any(|d| {
+                let dl = d.name.to_ascii_lowercase();
+                dl.len() >= 4 && q_lower.contains(&dl)
+            })
+    });
+    let is_broad_overview = !mentions_specific_file_or_symbol
+        || q_lower.contains("repository")
         || q_lower.contains("repo")
         || q_lower.contains("project")
         || q_lower.contains("folder")
         || q_lower.contains("codebase")
+        || q_lower.contains("this code")
+        || q_lower.contains("the code")
+        || q_lower.contains("this app")
+        || q_lower.contains("this tool")
+        || q_lower.contains("what is this")
+        || q_lower.contains("what does this do")
         || q_lower.contains("overview")
         || q_lower.contains("summarize")
         || q_lower.contains("architecture");
@@ -1567,11 +1591,11 @@ async fn run_folder_inquiry_pipeline(
     // Adaptive token sizing for fast question prefill:
     // - Pinned `@file` questions: ~1,050-token overview + pinned file
     // - Targeted symbol/how/where/why questions: ~1,450-token slice
-    // - Broad repo overview questions: ~2,200-token full folder overview
+    // - Broad repo/code overview questions ("what does this code do?"): ~2,300-token balanced multi-file overview
     let target_slice_budget = if !req.explicit_files.is_empty() {
         1050
     } else if is_broad_overview {
-        2200
+        2300
     } else {
         1450
     };
@@ -1594,9 +1618,16 @@ async fn run_folder_inquiry_pipeline(
         }
     }
 
-    let sys_prompt = "You are Chamfer, a fast local software engineering assistant operating directly inside the user's project folder shown below. \
+    let sys_prompt = if is_broad_overview && req.explicit_files.is_empty() {
+        "You are Chamfer, a fast local software engineering assistant operating across the ENTIRE project folder shown below. \
+The user is asking a project-level question (e.g. 'what does this code / repository do?'). \
+Describe the WHOLE project's purpose, architecture, and key modules/entrypoints synthesized from PROJECT_FILE (README / package manifests), WORKSPACE_FILES, REPO_MAP_SYMBOLS, and ALL provided FILE_EXCERPT blocks. \
+NEVER describe only one single FILE_EXCERPT file (such as a UI helper) as if it were the entire project."
+    } else {
+        "You are Chamfer, a fast local software engineering assistant operating directly inside the user's project folder shown below. \
 Answer the user's question or message helpfully, accurately, and concisely based on the real files, manifests, directories, and source code provided below. \
-Cite actual relative file paths and key modules/functions when relevant. Never say you cannot access external repositories—the local workspace is already loaded below.";
+Cite actual relative file paths and key modules/functions when relevant. Never say you cannot access external repositories—the local workspace is already loaded below."
+    };
 
     let task_block = format!("USER_QUESTION:\n{clean_question}");
     let breakdown = meter_prompt_breakdown(

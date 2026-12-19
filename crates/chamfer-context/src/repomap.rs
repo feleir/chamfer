@@ -421,8 +421,8 @@ impl RepoIndex {
     }
 
     /// Builds a comprehensive, token-bounded local folder overview (`file_tree_and_manifests`, `top_code_excerpts`)
-    /// so repository-level inspection questions ("What does this repository do?", "How does auth work?")
-    /// always operate directly on the user's actual local folder files.
+    /// so repository-level inspection questions ("What does this repository do?", "What does this code do?")
+    /// always operate across the user's entire local folder rather than fixating on a single source file.
     pub fn build_folder_overview_blocks(
         &self,
         root: &Path,
@@ -434,7 +434,7 @@ impl RepoIndex {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("workspace");
-        let file_list_cap = if max_total_tokens <= 1500 { 45 } else { 90 };
+        let file_list_cap = if max_total_tokens <= 1500 { 45 } else { 75 };
         let mut overview = format!(
             "LOCAL_WORKSPACE_ROOT: {} ({} files in folder)\nWORKSPACE_FILES:\n",
             folder_name,
@@ -450,62 +450,152 @@ impl RepoIndex {
             ));
         }
 
-        let mut used_tokens = count_tokens(&overview);
-        let manifest_budget = (max_total_tokens * 2 / 5).clamp(350, 1100);
-
-        for m_rel in self.manifest_files.iter().take(4) {
+        // Dedicated manifest & README allowance (independent of WORKSPACE_FILES length!) so `README.md`
+        // and `package.json` / `Cargo.toml` / `pyproject.toml` are NEVER starved out on 50+ file folders!
+        let dedicated_manifest_budget = (max_total_tokens * 2 / 5).clamp(450, 950);
+        let mut manifest_used = 0u32;
+        for m_rel in self.manifest_files.iter().take(3) {
             if let Ok(raw) = std::fs::read_to_string(root.join(m_rel)) {
-                let max_lines = if max_total_tokens <= 1500 { 45 } else { 80 };
-                let excerpt: String = raw.lines().take(max_lines).collect::<Vec<_>>().join("\n");
+                let max_lines = if max_total_tokens <= 1500 { 35 } else { 55 };
+                let raw_lines: String = raw.lines().take(max_lines).collect::<Vec<_>>().join("\n");
+                let excerpt = truncate_utf8_chars(&raw_lines, 1800);
                 let block = format!("\nPROJECT_FILE: {m_rel}\n```\n{excerpt}\n```\n");
                 let b_tok = count_tokens(&block);
-                if used_tokens.saturating_add(b_tok) <= manifest_budget {
-                    used_tokens += b_tok;
+                if manifest_used.saturating_add(b_tok) <= dedicated_manifest_budget
+                    || manifest_used == 0
+                {
+                    manifest_used += b_tok;
                     overview.push_str(&block);
                 }
             }
         }
 
-        let repomap_budget = (max_total_tokens / 4).clamp(220, 550);
+        let repomap_budget = (max_total_tokens / 4).clamp(240, 520);
         let (ranked, repomap_outline) =
             self.rank_and_render_repomap(query, &[], priors, repomap_budget);
         if !repomap_outline.is_empty() {
             overview.push_str("\nREPO_MAP_SYMBOLS:\n");
             overview.push_str(&repomap_outline);
-            used_tokens = count_tokens(&overview);
+        }
+        let mut used_tokens = count_tokens(&overview);
+
+        // Determine if the user's question names a specific file/symbol in this workspace vs asking broadly ("what does this code do?")
+        let q_lower = query.to_ascii_lowercase();
+        let has_specific_target = self.files.iter().any(|(rel, info)| {
+            let stem = Path::new(rel)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            (stem.len() >= 3
+                && !matches!(
+                    stem.as_str(),
+                    "main" | "index" | "app" | "lib" | "mod" | "code"
+                )
+                && q_lower.contains(&stem))
+                || info.definitions.iter().any(|d| {
+                    let dl = d.name.to_ascii_lowercase();
+                    dl.len() >= 4 && q_lower.contains(&dl)
+                })
+        });
+
+        let mut candidate_files: Vec<String> = Vec::new();
+        if !has_specific_target {
+            // Broad project/code question: put main entrypoints FIRST so a single large UI helper (`src/ui.js`)
+            // never monopolizes the excerpt block!
+            for (rel, _) in &self.workspace_files {
+                let low = rel.to_ascii_lowercase();
+                if matches!(
+                    low.as_str(),
+                    "src/main.js"
+                        | "src/main.ts"
+                        | "src/main.rs"
+                        | "src/main.py"
+                        | "src/index.js"
+                        | "src/index.ts"
+                        | "src/lib.rs"
+                        | "src/app.js"
+                        | "src/app.ts"
+                        | "src/app.py"
+                        | "main.py"
+                        | "main.go"
+                        | "index.js"
+                        | "index.ts"
+                ) {
+                    candidate_files.push(rel.clone());
+                }
+            }
         }
 
-        let mut excerpts = String::new();
-        let candidate_files: Vec<String> = if !ranked.is_empty() {
-            ranked.into_iter().take(4).collect()
-        } else {
-            self.workspace_files
+        for r in ranked {
+            if !is_secondary_or_bundled_path_for_overview(&r) && !candidate_files.contains(&r) {
+                candidate_files.push(r);
+            }
+            if candidate_files.len() >= 5 {
+                break;
+            }
+        }
+        if candidate_files.is_empty() {
+            candidate_files = self
+                .workspace_files
                 .iter()
                 .map(|(p, _)| p.clone())
-                .filter(|p| !self.manifest_files.contains(p))
-                .take(3)
-                .collect()
+                .filter(|p| {
+                    !self.manifest_files.contains(p)
+                        && !is_secondary_or_bundled_path_for_overview(p)
+                })
+                .take(4)
+                .collect();
+        }
+
+        // Sample balanced multi-file excerpts (3-5 modules at ~35 lines each on broad queries) so the LLM
+        // always sees multiple core modules across the folder instead of 105 lines of just 1 file!
+        let (excerpt_line_cap, excerpt_char_cap) = if !has_specific_target {
+            (36usize, 1300usize)
+        } else if max_total_tokens <= 1500 {
+            (60usize, 2000usize)
+        } else {
+            (85usize, 2600usize)
         };
 
-        let excerpt_line_cap = if max_total_tokens <= 1500 { 75 } else { 105 };
-        for rel in candidate_files {
+        let mut excerpts = String::new();
+        let mut excerpt_count = 0usize;
+        for rel in candidate_files.into_iter().take(5) {
             if let Ok(raw) = std::fs::read_to_string(root.join(&rel)) {
-                let snippet: String = raw
+                let raw_lines: String = raw
                     .lines()
                     .take(excerpt_line_cap)
                     .collect::<Vec<_>>()
                     .join("\n");
+                let snippet = truncate_utf8_chars(&raw_lines, excerpt_char_cap);
                 let block = format!("FILE_EXCERPT: {rel}\n```\n{snippet}\n```\n");
                 let b_tok = count_tokens(&block);
-                if used_tokens.saturating_add(b_tok) <= max_total_tokens || excerpts.is_empty() {
+                // Guarantee at least 2 distinct file excerpts on multi-file repos so answers cover the project!
+                if used_tokens.saturating_add(b_tok) <= max_total_tokens || excerpt_count < 2 {
                     used_tokens += b_tok;
                     excerpts.push_str(&block);
+                    excerpt_count += 1;
                 }
             }
         }
 
         (overview, excerpts)
     }
+}
+
+fn is_secondary_or_bundled_path_for_overview(rel: &str) -> bool {
+    let low = rel.to_ascii_lowercase();
+    let fname = low.rsplit('/').next().unwrap_or(&low);
+    low.starts_with("test/")
+        || low.starts_with("tests/")
+        || low.contains("/test/")
+        || low.contains("/tests/")
+        || low.ends_with(".user.js")
+        || low.ends_with(".bundle.js")
+        || fname.ends_with(".test.js")
+        || fname.ends_with(".test.ts")
+        || fname.starts_with("test_")
+        || fname == "highs.mjs"
 }
 
 fn is_ignored_build_or_lock_path(rel: &str) -> bool {

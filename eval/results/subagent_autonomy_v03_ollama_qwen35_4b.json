@@ -1,0 +1,202 @@
+{
+  "benchmark": "chamfer_autonomous_subagent_eval_v1",
+  "model": "ollama/qwen3.5:4b",
+  "scenarios_total": 5,
+  "autonomous_mode_accuracy_pct": 100.0,
+  "end_to_end_pass_rate_pct": 100.0,
+  "avg_tokens": 2248.0,
+  "avg_elapsed_sec": 40.45,
+  "results": [
+    {
+      "scenario_id": "S1_single_bugfix",
+      "expected_mode": "direct",
+      "actual_mode": "direct",
+      "mode_decision_ok": true,
+      "subagents_count": 0,
+      "disjoint_ownership_ok": true,
+      "shared_contract": null,
+      "combine_tier": null,
+      "integration_repaired": false,
+      "passed": true,
+      "files_changed": [
+        "store/pagination.py"
+      ],
+      "tests_passed": 2,
+      "tests_failed": 0,
+      "total_tokens": 943,
+      "elapsed_sec": 13.14,
+      "subagents": []
+    },
+    {
+      "scenario_id": "S2_single_class_extension",
+      "expected_mode": "direct",
+      "actual_mode": "direct",
+      "mode_decision_ok": true,
+      "subagents_count": 0,
+      "disjoint_ownership_ok": true,
+      "shared_contract": null,
+      "combine_tier": null,
+      "integration_repaired": false,
+      "passed": true,
+      "files_changed": [
+        "telemetry/metrics.py"
+      ],
+      "tests_passed": 1,
+      "tests_failed": 0,
+      "total_tokens": 808,
+      "elapsed_sec": 12.99,
+      "subagents": []
+    },
+    {
+      "scenario_id": "M1_two_module_ecommerce",
+      "expected_mode": "subagents",
+      "actual_mode": "subagents",
+      "mode_decision_ok": true,
+      "subagents_count": 2,
+      "disjoint_ownership_ok": true,
+      "shared_contract": null,
+      "combine_tier": "tier1_git_clean",
+      "integration_repaired": false,
+      "passed": true,
+      "files_changed": [
+        "checkout/discounts.py",
+        "checkout/shipping.py"
+      ],
+      "tests_passed": 2,
+      "tests_failed": 0,
+      "total_tokens": 2159,
+      "elapsed_sec": 28.51,
+      "subagents": [
+        {
+          "agent_id": "subagent-1",
+          "wave": 0,
+          "owned_files": [
+            "checkout/shipping.py"
+          ],
+          "files_changed": [
+            "checkout/shipping.py"
+          ],
+          "status": "passed",
+          "tokens": 897
+        },
+        {
+          "agent_id": "subagent-2",
+          "wave": 0,
+          "owned_files": [
+            "checkout/discounts.py"
+          ],
+          "files_changed": [
+            "checkout/discounts.py"
+          ],
+          "status": "passed",
+          "tokens": 781
+        }
+      ]
+    },
+    {
+      "scenario_id": "M2_three_module_data_pipeline",
+      "expected_mode": "subagents",
+      "actual_mode": "subagents",
+      "mode_decision_ok": true,
+      "subagents_count": 3,
+      "disjoint_ownership_ok": true,
+      "shared_contract": null,
+      "combine_tier": "tier1_git_clean",
+      "integration_repaired": false,
+      "passed": true,
+      "files_changed": [
+        "ingest/formatter.py",
+        "ingest/sanitizers.py",
+        "ingest/validators.py"
+      ],
+      "tests_passed": 3,
+      "tests_failed": 0,
+      "total_tokens": 3163,
+      "elapsed_sec": 46.51,
+      "subagents": [
+        {
+          "agent_id": "subagent-1",
+          "wave": 0,
+          "owned_files": [
+            "ingest/validators.py"
+          ],
+          "files_changed": [
+            "ingest/validators.py"
+          ],
+          "status": "passed",
+          "tokens": 988
+        },
+        {
+          "agent_id": "subagent-2",
+          "wave": 0,
+          "owned_files": [
+            "ingest/sanitizers.py"
+          ],
+          "files_changed": [
+            "ingest/sanitizers.py"
+          ],
+          "status": "passed",
+          "tokens": 809
+        },
+        {
+          "agent_id": "subagent-3",
+          "wave": 0,
+          "owned_files": [
+            "ingest/formatter.py"
+          ],
+          "files_changed": [
+            "ingest/formatter.py"
+          ],
+          "status": "passed",
+          "tokens": 828
+        }
+      ]
+    },
+    {
+      "scenario_id": "M3_cross_module_caller_callee",
+      "expected_mode": "subagents",
+      "actual_mode": "subagents",
+      "mode_decision_ok": true,
+      "subagents_count": 2,
+      "disjoint_ownership_ok": true,
+      "shared_contract": null,
+      "combine_tier": "tier1_git_clean",
+      "integration_repaired": true,
+      "passed": true,
+      "files_changed": [
+        "ratelimit/middleware.py",
+        "ratelimit/token_bucket.py"
+      ],
+      "tests_passed": 1,
+      "tests_failed": 0,
+      "total_tokens": 4167,
+      "elapsed_sec": 101.12,
+      "subagents": [
+        {
+          "agent_id": "subagent-1",
+          "wave": 0,
+          "owned_files": [
+            "ratelimit/token_bucket.py"
+          ],
+          "files_changed": [
+            "ratelimit/token_bucket.py"
+          ],
+          "status": "passed",
+          "tokens": 1157
+        },
+        {
+          "agent_id": "subagent-2",
+          "wave": 0,
+          "owned_files": [
+            "ratelimit/middleware.py"
+          ],
+          "files_changed": [
+            "ratelimit/middleware.py"
+          ],
+          "status": "passed",
+          "tokens": 957
+        }
+      ]
+    }
+  ]
+}

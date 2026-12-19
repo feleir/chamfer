@@ -194,6 +194,24 @@ Because Chamfer consumes only **`~120,670` total tokens across all 25 `BigCodeBe
 | **`gemini/gemini-flash-latest` (`gemini-3.8-flash`) / `openai/gpt-4.1-mini`** | `$0.30–$0.40` / `$1.60–$2.50` | **`~$0.07`** *(or `$0.00` Free Tier)* | **`~$0.07`** |
 | **`anthropic/claude-sonnet-4-5`** *(frontier cloud reference)* | `$3.00` / `$15.00` (`$0.30` cached) | **`~$0.59`** | **`~$0.57`** *(vs. `$15–$35` in `Claude Code`!)* |
 
+#### Autonomous Subagent Planning & Execution (`Ollama qwen3.5:4b` vs. `vllm-mlx Qwen3-8B-4bit` on Apple M2 16 GB)
+
+To evaluate whether Chamfer's `main` agent autonomously decides **when to execute directly vs. spin up parallel subagents without being told** (zero `"subagent"`/`"swarm"`/`"parallel"` keywords, zero `;` delimiters, and zero `@file` pins), `eval/run_subagent_autonomy_eval.py` tests 5 blind multi-file repositories (`S1`, `S2` single-scope controls + `M1`, `M2`, `M3` 2-to-3 module features with locked read-only `pytest` suites) across both **Ollama (`ollama/qwen3.5:4b`)** and **Apple-Silicon `vllm-mlx 0.6.0` (`vllm/mlx-community/Qwen3-8B-4bit --continuous-batching --enable-prefix-cache`)**:
+
+| Scenario (Zero `@file` Pins or Subagent Hints) | Expected Mode | `ollama/qwen3.5:4b` (`4.0 GB` MLX) | `vllm-mlx` `Qwen3-8B-4bit` (`4.61 GB` Batched) |
+| :--- | :---: | :---: | :---: |
+| **`S1_single_bugfix`** (`store/pagination.py` in 4-file repo) | `direct` (`0` subagents) | **`direct` · PASS** (`943` tok, `13.1s`) | `direct` · FAIL (`3,688` tok, `144.0s`) |
+| **`S2_single_class_extension`** (3 methods on `MetricsCollector` in 1 file) | `direct` (`0` subagents) | **`direct` · PASS** (`808` tok, `13.0s`) | **`direct` · PASS** (`710` tok, `16.9s`) |
+| **`M1_two_module_ecommerce`** (`discounts.py` + `shipping.py`) | `subagents` (`2` disjoint) | **`2 subagents` · PASS** (`2,159` tok, `28.5s`) | **`2 subagents` · PASS** (`1,992` tok, `44.3s`) |
+| **`M2_three_module_data_pipeline`** (`validators` + `sanitizers` + `formatter`) | `subagents` (`3` disjoint) | **`3 subagents` · PASS** (`3,163` tok, `46.5s`) | `3 subagents` · `2/3` UTs (`3,827` tok, `72.0s`) |
+| **`M3_cross_module_caller_callee`** (`token_bucket.py` + `middleware.py`) | `subagents` (`2` disjoint) | **`2 subagents` · PASS** (`4,167` tok, `101.1s`, post-merge repair) | **`2 subagents` · PASS** (`2,507` tok, **`66.6s`**, first-shot batched!) |
+| **Overall Autonomous Mode & Ownership Accuracy** | `100%` | **`100.0%` (`5/5` mode, `100%` disjoint)** | **`100.0%` (`5/5` mode, `100%` disjoint)** |
+| **Overall End-to-End Locked UT Pass Rate** | — | **`100.0%` (`5/5` passed, `2,248` avg tok, `40.5s` avg)** | **`60.0%` (`3/5` passed, `2,545` avg tok, `68.8s` avg)** |
+
+- **Key Apple M2 (`16 GB`, `100 GB/s`) Takeaways:**
+  1. **100% Unprompted Planning Precision & Recall (`10/10` across both models):** RepoMap signature grounding + disjoint file-ownership validation prevented over-spawning on `S1`/`S2` (even when `S2` listed 3 methods joined by `"and"`) while reliably decomposing 2-module and 3-module tasks (`M1`–`M3`).
+  2. **`Qwen 3.5` (`4B`) vs. Older `Qwen 3.0` (`8B`) on M2 Bandwidth:** On single-stream and 2-to-3 module tasks, newer-generation `ollama/qwen3.5:4b` decoded ~`2×` faster per token (`20.6 tok/s` vs `9.8–11.6 tok/s` for `8.2B` weights) and achieved **`100%` (`5/5`)** accuracy (with `main`'s post-merge Integration Repair healing `M3` automatically). Meanwhile, `vllm-mlx`'s continuous batching + `95.2%` KV prefix cache (`1.2s` TTFT) excelled on `M3_cross_module_caller_callee` (`-34%` faster, `-40%` tokens, single-shot cross-module integration).
+
 ---
 
 ## 4. Reproducing the Zero-Overfitting Fast Dev Cycle & Full `v0.3` Suite
@@ -253,4 +271,9 @@ eval/.venv/bin/python eval/run_dream_ab.py \
 eval/.venv/bin/python eval/run_swarm_race_bench.py \
   --models ollama/qwen3.5:4b,ollama/qwen3.5:9b,ollama/mimo-v2.6:9b,ollama/gemma4:e4b \
   --out-json eval/results/swarm_race_4models.json
+
+# 9. Tier 7: Unprompted Autonomous Subagent Planning & Execution (`Ollama` or `vllm-mlx --continuous-batching`)
+eval/.venv/bin/python eval/run_subagent_autonomy_eval.py \
+  --model ollama/qwen3.5:4b --cascade "" \
+  --out eval/results/subagent_autonomy_v03_ollama_qwen35_4b.json
 ```

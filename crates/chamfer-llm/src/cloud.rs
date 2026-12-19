@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use chamfer_core::{
     GenerateRequest, GenerateResponse, LlmProvider, MessageRole, ModelInfo, RawWireExchange,
-    StreamCallback, StreamChunk, TokenUsage,
+    StreamCallback, StreamChunk, ThinkingMode, TokenUsage,
 };
 use chrono::Utc;
 use futures::StreamExt;
@@ -100,6 +100,11 @@ impl LlmProvider for OpenAiCompatProvider {
         });
         if let Some(max_tok) = req.max_output_tokens {
             payload["max_tokens"] = serde_json::json!(max_tok);
+        }
+        if self.provider_label == "vllm" {
+            let enable_thinking = matches!(req.thinking, ThinkingMode::On);
+            payload["chat_template_kwargs"] =
+                serde_json::json!({ "enable_thinking": enable_thinking });
         }
 
         let request_payload = serde_json::to_string_pretty(&payload)?;

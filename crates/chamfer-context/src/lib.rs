@@ -191,4 +191,55 @@ mod tests {
         assert!(index.files.contains_key("ui.ts"));
         assert!(index.files.contains_key("app.py"));
     }
+
+    #[test]
+    fn broad_what_does_this_code_do_query_includes_readme_manifest_entrypoint_and_multiple_files() {
+        let dir = tempdir().unwrap();
+        // Simulate a 55-file JS repo like `cardmarket` with a large README, package.json, src/main.js, src/optimizer.js, and a huge src/ui.js
+        std::fs::write(
+            dir.path().join("README.md"),
+            "# Cardmarket Optimizer\nBuilds the cheapest cart across sellers including shipping.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            "{\"name\": \"cardmarket-optimizer\", \"description\": \"Wants-list cart optimizer\"}\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/main.js"),
+            "import { optimizeCart } from './optimizer.js';\nimport { renderPanel } from './ui.js';\nexport function boot() { return optimizeCart(); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/optimizer.js"),
+            "export function optimizeCart(wants, offers) { return { total: 0, sellers: [] }; }\n",
+        )
+        .unwrap();
+        let big_ui = (0..120)
+            .map(|i| format!("export function renderWidget{i}() {{ return optimizeCart(); }}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(dir.path().join("src/ui.js"), big_ui).unwrap();
+        for i in 0..45 {
+            std::fs::write(
+                dir.path().join(format!("src/helper_{i}.js")),
+                format!("export const h{i} = {i};\n"),
+            )
+            .unwrap();
+        }
+
+        let index = RepoIndex::build(dir.path()).unwrap();
+        let (overview, excerpts) =
+            index.build_folder_overview_blocks(dir.path(), "what does this code do", &[], 2300);
+
+        // Must never starve README.md or package.json behind the 50-file listing!
+        assert!(overview.contains("PROJECT_FILE: README.md"));
+        assert!(overview.contains("Cardmarket Optimizer"));
+        assert!(overview.contains("PROJECT_FILE: package.json"));
+        // Must prioritize `src/main.js` entrypoint AND include >= 2 distinct `FILE_EXCERPT:` blocks!
+        assert!(excerpts.contains("FILE_EXCERPT: src/main.js"));
+        assert!(excerpts.matches("FILE_EXCERPT:").count() >= 2);
+    }
 }

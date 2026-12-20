@@ -421,5 +421,18 @@ mod tests {
                 .iter()
                 .any(|l| { l.spans.iter().any(|s| s.content.contains("src/lib.rs")) })
         );
+
+        // Per-hunk staging badges `[✓ Stage]` and `[✗ Skip]` render cleanly
+        let two_hunks = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n-a\n+b\n@@ -10,2 +10,2 @@\n-c\n+d\n";
+        assert_eq!(markdown::count_diff_hunks(two_hunks), 2);
+        let staged_lines =
+            markdown::render_diff_lines_with_staging(two_hunks, &[true, false], Some(1), &th);
+        let flat: String = staged_lines
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(flat.contains("[✓ Stage 1/2]"));
+        assert!(flat.contains("[✗ Skip  2/2]"));
     }
 }

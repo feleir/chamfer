@@ -1,23 +1,31 @@
 use crate::bus::CoordinatorBus;
+use crate::funnel::{
+    CandidateScore, decide_turn_portfolio, extract_reproducer_test_source,
+    filter_and_dedup_candidates_in_ram, generate_prefix_cached_portfolio,
+    looks_like_blind_bugfix_prompt, select_adaptive_thinking_budget,
+};
 use anyhow::Result;
 use chamfer_context::{RepoIndex, build_surgical_context, count_tokens, meter_prompt_breakdown};
 use chamfer_core::{
     AgentStage, ChatMessage, DEFAULT_MAX_DREAM_RULE_TOKENS, EditFormatKind, EpisodeRecord,
     ExecutionReceipt, GenerateRequest, HeadlessExitCode, LedgerStore, LlmProvider, SandboxBackend,
     SessionEvent, SpecContract, StreamChunk, ThinkingMode, TokenBreakdown, TokenUsage,
-    VerificationSummary,
+    TurnRewardAnnotation, VerificationSummary,
 };
-use chamfer_llm::PricingRegistry;
+use chamfer_llm::{PricingRegistry, VllmMlxManager};
 use chamfer_patch::{
-    commit_patch_set_to_disk, extract_public_interface_signatures, parse_edits,
-    parse_need_context_directives, stage_operations_on_worktree, system_contract_for_turn,
-    validate_file_syntax, verify_public_signatures_preserved,
+    apply_operation_to_buffer, commit_patch_set_to_disk, compute_static_code_metrics,
+    extract_public_interface_signatures, parse_edits, parse_need_context_directives,
+    stage_operations_on_worktree, system_contract_for_turn,
 };
 use chamfer_sandbox::TestTamperGuard;
 use chamfer_vcs::{WorktreeHandle, WorktreeManager};
-use chamfer_verify::{build_green_coder_prompt, detect_verify_command, run_sandboxed_verification};
+use chamfer_verify::{
+    ReproValidationStatus, build_green_coder_prompt, detect_verify_command,
+    run_sandboxed_verification, validate_reproducer_on_head,
+};
 use chrono::Utc;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -64,6 +72,8 @@ pub struct AgentRunRequest {
     pub interactive_chat_enabled: bool,
     /// Automatically spawns detached `chamfer-dreamd --once` after accumulating N unconsolidated episodes.
     pub auto_dream_threshold: Option<usize>,
+    /// Explicit Best-of-N parallel candidate sampling override (`1` = auto policy, `2..=4` = forced `--boost`).
+    pub boost_samples: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +107,7 @@ impl Default for AgentRunRequest {
             reuse_existing_worktree: false,
             interactive_chat_enabled: false,
             auto_dream_threshold: Some(5),
+            boost_samples: 1,
         }
     }
 }
@@ -201,19 +212,92 @@ pub async fn run_single_agent_pipeline(
     let (mut ranked_files, mut repomap_block) =
         repo_index.rank_and_render_repomap(&query_text, &target_files, &priors, 550);
 
+    // Co-served Apple Silicon `bge-small-en-v1.5-4bit` Semantic Reranking Boost (~95 MB VRAM, <35 ms):
+    // When `vllm-mlx` is active and embeddings are enabled, boost files semantically matching symptom descriptions!
+    let (primary_prov, _) = PricingRegistry::split_model_spec(&req.model_spec);
+    let mut semantic_boosts: Option<HashMap<String, f32>> = None;
+    if target_files.is_empty() && primary_prov == "vllm" && repo_index.files.len() > 12 {
+        let summaries = repo_index.build_file_semantic_summaries(&ranked_files, 42);
+        if !summaries.is_empty() {
+            let mut texts = Vec::with_capacity(1 + summaries.len());
+            texts.push(query_text.chars().take(1200).collect::<String>());
+            for (_, s) in &summaries {
+                texts.push(s.clone());
+            }
+            let vllm_mgr = VllmMlxManager::default();
+            if let Some(vecs) = vllm_mgr.embed_texts(&texts).await
+                && vecs.len() == 1 + summaries.len()
+            {
+                let q_vec = &vecs[0];
+                let mut boosts = HashMap::new();
+                for ((rel, _), f_vec) in summaries.iter().zip(vecs[1..].iter()) {
+                    let cos: f32 = q_vec.iter().zip(f_vec.iter()).map(|(a, b)| a * b).sum();
+                    if cos > 0.35 {
+                        boosts.insert(rel.clone(), cos);
+                    }
+                }
+                if !boosts.is_empty() {
+                    (ranked_files, repomap_block) = repo_index
+                        .rank_and_render_repomap_with_semantic(
+                            &query_text,
+                            &target_files,
+                            &priors,
+                            Some(&boosts),
+                            550,
+                        );
+                    semantic_boosts = Some(boosts);
+                }
+            }
+        }
+    }
+
     let mut cumulative_usage = TokenUsage::default();
+    let episode_id = Uuid::new_v4().to_string();
 
     // Zero-Tool Micro-Localization Pass for Large Unpinned Repositories (>40 indexed files, e.g. SWE-bench):
-    // Picks 1-2 exact production target files from Top-18 PageRank candidates in ~500 tokens (<1s) before slicing!
+    // Uses `llguidance` constrained `json_schema` `enum` on `vllm`/`ollama` so invented file paths are 0.0%!
     if target_files.is_empty() && repo_index.files.len() > 40 {
         let menu = repo_index.render_localization_candidates(&query_text, &ranked_files, 18);
         if !menu.is_empty() {
+            let candidate_enum: Vec<String> = ranked_files.iter().take(18).cloned().collect();
+            let use_schema =
+                matches!(primary_prov.as_str(), "vllm" | "ollama") && !candidate_enum.is_empty();
+            let loc_schema = if use_schema {
+                Some(serde_json::json!({
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "chamfer_fault_localization",
+                        "strict": true,
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["target_files"],
+                            "properties": {
+                                "target_files": {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "maxItems": 2,
+                                    "items": {
+                                        "type": "string",
+                                        "enum": candidate_enum
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }))
+            } else {
+                None
+            };
+            let loc_sys = if use_schema {
+                "You are Chamfer's fault localizer. Pick the 1 to 2 source files most likely needing edits in JSON."
+            } else {
+                "You are Chamfer's fault localizer. Pick the 1 to 2 source files most likely needing edits. Output ONLY: TARGET_FILES: <path1>, <path2>"
+            };
             let loc_req = GenerateRequest {
                 model: req.model_spec.clone(),
                 messages: vec![
-                    ChatMessage::system(
-                        "You are Chamfer's fault localizer. Pick the 1 to 2 source files most likely needing edits. Output ONLY: TARGET_FILES: <path1>, <path2>",
-                    ),
+                    ChatMessage::system(loc_sys),
                     ChatMessage::user(format!(
                         "ISSUE:\n{}\n\nCANDIDATE_FILES:\n{menu}",
                         query_text.chars().take(1800).collect::<String>()
@@ -221,11 +305,12 @@ pub async fn run_single_agent_pipeline(
                 ],
                 temperature: 0.0,
                 num_ctx: profile.default_num_ctx,
-                max_output_tokens: Some(96),
+                max_output_tokens: Some(128),
                 thinking: ThinkingMode::Off,
+                response_format: loc_schema,
             };
             if let Ok(loc_resp) = llm.generate(loc_req).await {
-                let _ = deps.ledger.record_turn(
+                if let Ok(trec) = deps.ledger.record_turn(
                     &req.session_id,
                     &req.agent_id,
                     0,
@@ -233,17 +318,45 @@ pub async fn run_single_agent_pipeline(
                     &TokenBreakdown::default(),
                     &loc_resp.usage,
                     &loc_resp.wire,
-                );
+                ) {
+                    let _ = deps.ledger.annotate_turn_verdict(
+                        &trec.id,
+                        &TurnRewardAnnotation {
+                            episode_id: Some(episode_id.clone()),
+                            assembled_thinking: loc_resp.thinking.clone(),
+                            assembled_content: loc_resp.content.clone(),
+                            verdict: "localize".into(),
+                            ..Default::default()
+                        },
+                    );
+                }
                 cumulative_usage.accumulate(&loc_resp.usage);
-                let picked = repo_index.parse_localized_targets(&loc_resp.content, 2);
+                let mut picked = Vec::new();
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(loc_resp.content.trim())
+                    && let Some(arr) = val.get("target_files").and_then(|v| v.as_array())
+                {
+                    for item in arr.iter().take(2) {
+                        if let Some(p) = item.as_str()
+                            && repo_index.files.contains_key(p)
+                            && !picked.contains(&p.to_string())
+                        {
+                            picked.push(p.to_string());
+                        }
+                    }
+                }
+                if picked.is_empty() {
+                    picked = repo_index.parse_localized_targets(&loc_resp.content, 2);
+                }
                 if !picked.is_empty() {
                     target_files = picked;
-                    (ranked_files, repomap_block) = repo_index.rank_and_render_repomap(
-                        &query_text,
-                        &target_files,
-                        &priors,
-                        550,
-                    );
+                    (ranked_files, repomap_block) = repo_index
+                        .rank_and_render_repomap_with_semantic(
+                            &query_text,
+                            &target_files,
+                            &priors,
+                            semantic_boosts.as_ref(),
+                            550,
+                        );
                 }
             }
         }
@@ -315,6 +428,7 @@ pub async fn run_single_agent_pipeline(
     let mut prev_zero_pass_compile_fp: Option<String> = None;
 
     let mut last_model_spec_used = req.model_spec.clone();
+    let mut verified_reproducer: Option<(String, String, String)> = None; // (rel_path, source, run_cmd)
 
     deps.bus.clear_agent_cancelled(&req.agent_id);
     while func_attempt <= req.max_retries && turn_idx < max_total_turns {
@@ -332,15 +446,15 @@ pub async fn run_single_agent_pipeline(
                 (req.model_spec.clone(), llm.clone())
             };
         last_model_spec_used = turn_model_spec.clone();
+        let (turn_prov_name, _) = PricingRegistry::split_model_spec(&turn_model_spec);
         let mut turn_profile = deps.pricing.profile_for(&turn_model_spec);
         if let Ok(Some(learned)) = deps.ledger.get_learned_model_profile(&turn_model_spec) {
             turn_profile.preferred_edit_format = learned.preferred_edit_format;
             turn_profile.temperature = learned.temperature;
             turn_profile.default_num_ctx = learned.num_ctx;
         }
-        let turn_thinking_default = turn_profile.default_thinking_mode();
 
-        // Re-index & re-slice fresh from current worktree state (Stateless Bounded-Turn O(N) scaling!)
+        // Re-index & re-slice fresh from current worktree state (preserving `repomap_block` for prefix KV-cache stability!)
         let current_index = if turn_idx == 0 && expansions_used == 0 {
             repo_index.clone()
         } else {
@@ -352,12 +466,7 @@ pub async fn run_single_agent_pipeline(
             &query_text,
             &target_files,
             &ranked_files,
-            if turn_idx == 0 {
-                repomap_block.clone()
-            } else {
-                // On stateless repair turns, omit RepoMap completely to save another ~500 tokens!
-                String::new()
-            },
+            repomap_block.clone(),
             3600,
         )?;
         if turn_idx == 0 && expansions_used == 0 {
@@ -365,18 +474,23 @@ pub async fn run_single_agent_pipeline(
             prompt_files_used.extend(bundle.dependency_files.clone());
         }
 
-        // Auto-select WholeFile format ONLY on Turn 0 stubs (<=75 lines) or tiny empty stubs (<=22 lines);
-        // on repair turns (`turn_idx >= 1`) with >22 lines on disk, force surgical `SearchReplace` (~10x fewer output tokens!)
+        // Auto-select WholeFile format on Turn 0 stubs (<=85 lines), OR on Turn >= 1 whenever unmigrated
+        // `unimplemented!()` / `todo!()` skeleton stubs remain on disk (`CRUST-Bench` fix!)
         let active_edit_format = if let Some(explicit_fmt) = req.edit_format_override {
             explicit_fmt
         } else if bundle.editable_files.is_empty() && turn_idx == 0 {
             EditFormatKind::WholeFile
         } else if bundle.editable_files.len() == 1 {
             let single_p = wt.path.join(&bundle.editable_files[0]);
-            let line_cnt = std::fs::read_to_string(&single_p)
-                .map(|s| s.lines().count())
-                .unwrap_or(0);
-            let whole_file_ceiling = if turn_idx == 0 { 75 } else { 22 };
+            let disk_src = std::fs::read_to_string(&single_p).unwrap_or_default();
+            let line_cnt = disk_src.lines().count();
+            let has_unmigrated_stubs =
+                disk_src.contains("unimplemented!(") || disk_src.contains("todo!(");
+            let whole_file_ceiling = if turn_idx == 0 || has_unmigrated_stubs {
+                85
+            } else {
+                24
+            };
             if line_cnt <= whole_file_ceiling {
                 EditFormatKind::WholeFile
             } else {
@@ -386,10 +500,11 @@ pub async fn run_single_agent_pipeline(
             edit_format
         };
 
-        // Fetch path-scoped Dream rules strictly capped at <= 200 tokens
+        // Fetch path-scoped Dream rules (merging SQLite personal rules + git-tracked `.chamfer/rules.toml`) <= 200 tokens
         let (dream_rules, _) = deps
             .ledger
-            .select_scoped_rules_within_budget(
+            .select_scoped_rules_within_budget_in_repo(
+                Some(deps.worktrees.repo_root()),
                 &bundle.editable_files,
                 DEFAULT_MAX_DREAM_RULE_TOKENS,
             )
@@ -549,27 +664,27 @@ pub async fn run_single_agent_pipeline(
             },
         });
 
-        // Selective Functional-Only Thinking: Turn 0 and compiler/syntax/signature repairs run at 1-pass `think: false` speed;
-        // ONLY when code already compiled cleanly and failed a functional unit-test assertion do we enable the <=448-token scratchpad!
-        let is_functional_assertion_repair = turn_idx >= 1
-            && turn_profile.supports_thinking
-            && last_verification.syntax_ok
-            && !is_compile_or_import_failure(&last_verification);
-        let active_thinking = if let Some(explicit) = req.thinking_override {
-            explicit
-        } else if is_functional_assertion_repair {
-            ThinkingMode::On
-        } else {
-            turn_thinking_default
-        };
+        // 6-Tier Adaptive Thinking Budget Controller + Prefix-Cached Continuous-Batched Best-of-N Funnel!
+        let prev_is_compile = is_compile_or_import_failure(&last_verification);
+        let active_thinking = select_adaptive_thinking_budget(
+            turn_profile.supports_thinking,
+            req.thinking_override,
+            turn_idx,
+            &bundle.editable_files,
+            &req.task_prompt,
+            req.spec.is_some(),
+            &last_verification,
+            prev_is_compile,
+        );
         let max_out = if turn_idx >= 1 && active_edit_format == EditFormatKind::SearchReplace {
-            1280
+            1664
         } else {
             2304
         };
         let needed_ctx = breakdown
             .total_estimated_input()
             .saturating_add(max_out)
+            .saturating_add(active_thinking.budget_tokens(512))
             .saturating_add(512);
         let safe_num_ctx = if needed_ctx <= turn_profile.default_num_ctx {
             turn_profile.default_num_ctx
@@ -577,7 +692,7 @@ pub async fn run_single_agent_pipeline(
             needed_ctx.next_power_of_two().clamp(8192, 32768)
         };
         let gen_req = GenerateRequest {
-            model: turn_model_spec,
+            model: turn_model_spec.clone(),
             messages: vec![
                 ChatMessage::system(sys_contract),
                 ChatMessage::user(user_content),
@@ -586,37 +701,76 @@ pub async fn run_single_agent_pipeline(
             num_ctx: safe_num_ctx,
             max_output_tokens: Some(max_out),
             thinking: active_thinking,
+            response_format: None,
         };
+
+        // Co-batch a `VerifiedRedOnHead` reproducer slot (`R0`) on Turn 0 ONLY when tackling a large blind bugfix
+        // without an existing locked test contract (or when `--boost` is active)
+        let repro_lang = if turn_idx == 0
+            && verified_reproducer.is_none()
+            && req.verify_enabled
+            && verify_cmd.is_some()
+            && locked_excerpt.is_none()
+            && spec_locked.is_empty()
+            && (req.boost_samples > 1 || current_index.files.len() >= 100)
+            && looks_like_blind_bugfix_prompt(&req.task_prompt, req.spec.is_some())
+        {
+            if bundle.editable_files.iter().any(|f| f.ends_with(".rs")) {
+                Some("rs")
+            } else if bundle.editable_files.iter().any(|f| f.ends_with(".py")) {
+                Some("py")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let portfolio_slots = decide_turn_portfolio(
+            &turn_prov_name,
+            &turn_model_spec,
+            turn_idx,
+            turn_profile.temperature,
+            active_thinking,
+            turn_profile.supports_thinking,
+            req.boost_samples,
+            repro_lang,
+        );
 
         let bus_for_stream = deps.bus.clone();
         let agent_for_stream = req.agent_id.clone();
-        let gen_resp = turn_llm
-            .stream_generate(
-                gen_req,
-                Box::new(move |chunk| match chunk {
-                    StreamChunk::ThinkingDelta(d) => {
-                        bus_for_stream.publish(SessionEvent::StreamThinking {
-                            agent_id: agent_for_stream.clone(),
-                            delta: d,
-                        });
-                    }
-                    StreamChunk::ContentDelta(d) => {
-                        bus_for_stream.publish(SessionEvent::StreamContent {
-                            agent_id: agent_for_stream.clone(),
-                            delta: d,
-                        });
-                    }
-                    StreamChunk::Finished(_) => {}
-                }),
-            )
-            .await?;
+        let raw_portfolio = generate_prefix_cached_portfolio(
+            turn_llm.clone(),
+            &gen_req,
+            &portfolio_slots,
+            Box::new(move |chunk| match chunk {
+                StreamChunk::ThinkingDelta(d) => {
+                    bus_for_stream.publish(SessionEvent::StreamThinking {
+                        agent_id: agent_for_stream.clone(),
+                        delta: d,
+                    });
+                }
+                StreamChunk::ContentDelta(d) => {
+                    bus_for_stream.publish(SessionEvent::StreamContent {
+                        agent_id: agent_for_stream.clone(),
+                        delta: d,
+                    });
+                }
+                StreamChunk::Finished(_) => {}
+            }),
+        )
+        .await?;
 
-        let mut turn_usage = gen_resp.usage.clone();
+        let lead_resp = raw_portfolio[0].1.clone();
+        let mut turn_usage = TokenUsage::default();
+        for (_, r) in &raw_portfolio {
+            turn_usage.accumulate(&r.usage);
+        }
         let stage_label = if turn_idx == 0 { "generate" } else { "repair" };
 
-        // Check if the model requested on-demand AST/file expansion (`NEED_CONTEXT: <path>`) — strictly capped at 1 expansion!
-        let requested_ctx = parse_need_context_directives(&gen_resp.content);
-        if !requested_ctx.is_empty() {
+        // Check if the lead candidate requested on-demand AST/file expansion (`NEED_CONTEXT: <path>`) — capped at 1!
+        let requested_ctx = parse_need_context_directives(&lead_resp.content);
+        if !requested_ctx.is_empty() && raw_portfolio.len() == 1 {
             if expansions_used < 1 {
                 let mut added_any = false;
                 for req_path in requested_ctx {
@@ -629,22 +783,30 @@ pub async fn run_single_agent_pipeline(
                 }
                 expansions_used += 1;
                 if added_any {
-                    let _ = deps.ledger.record_turn(
+                    if let Ok(trec) = deps.ledger.record_turn(
                         &req.session_id,
                         &req.agent_id,
                         turn_idx,
                         "context-expand",
                         &breakdown,
                         &turn_usage,
-                        &gen_resp.wire,
-                    );
+                        &lead_resp.wire,
+                    ) {
+                        let _ = deps.ledger.annotate_turn_verdict(
+                            &trec.id,
+                            &TurnRewardAnnotation {
+                                episode_id: Some(episode_id.clone()),
+                                assembled_thinking: lead_resp.thinking.clone(),
+                                assembled_content: lead_resp.content.clone(),
+                                verdict: "context_expand".into(),
+                                ..Default::default()
+                            },
+                        );
+                    }
                     cumulative_usage.accumulate(&turn_usage);
-                    // Re-run stateless turn with newly pulled file (and `NEED_CONTEXT` now disabled!) without consuming a retry!
                     continue;
                 }
             }
-            // Model emitted `NEED_CONTEXT` after expansion limit or for an invalid/already-loaded path:
-            // immediately redirect to code generation without burning a functional retry!
             let _ = deps.ledger.record_turn(
                 &req.session_id,
                 &req.agent_id,
@@ -652,7 +814,7 @@ pub async fn run_single_agent_pipeline(
                 stage_label,
                 &breakdown,
                 &turn_usage,
-                &gen_resp.wire,
+                &lead_resp.wire,
             );
             cumulative_usage.accumulate(&turn_usage);
             expansions_used = expansions_used.max(1);
@@ -671,7 +833,7 @@ pub async fn run_single_agent_pipeline(
             continue;
         }
 
-        // Parse plain-text edit blocks
+        // Stages 0-2 of Verifier Funnel (100% in RAM: fuzzy stage + skeleton graft + AST syntax + signature guard + dedup!)
         deps.bus.publish(SessionEvent::AgentStageChanged {
             agent_id: req.agent_id.clone(),
             stage: AgentStage::ApplyingPatch,
@@ -683,175 +845,188 @@ pub async fn run_single_agent_pipeline(
             None
         };
 
-        let staged = match parse_and_stage_with_editable_inference(
+        let (survivors, repro_resp_opt, first_err_opt) = filter_and_dedup_candidates_in_ram(
             &wt.path,
-            &gen_resp.content,
-            active_edit_format,
-            default_file,
-            &bundle.editable_files,
-            &current_index,
-        ) {
-            Ok(s) => s,
-            Err((is_parse_err, err_msg)) => {
-                let turn_rec = deps.ledger.record_turn(
-                    &req.session_id,
-                    &req.agent_id,
-                    turn_idx,
-                    stage_label,
-                    &breakdown,
-                    &turn_usage,
-                    &gen_resp.wire,
-                );
-                cumulative_usage.accumulate(&turn_usage);
+            raw_portfolio,
+            &locked_interface_sigs,
+            |raw_text| {
+                parse_and_stage_with_editable_inference(
+                    &wt.path,
+                    raw_text,
+                    active_edit_format,
+                    default_file,
+                    &bundle.editable_files,
+                    &current_index,
+                )
+            },
+        );
 
-                // Interactive Safety Net: if the user typed an ambiguous/conversational message and on Turn 0
-                // the model responded in clean prose rather than emitting broken patch markers, succeed cleanly
-                // as an answered message instead of failing in red!
-                if req.interactive_chat_enabled
-                    && turn_idx == 0
-                    && is_parse_err
-                    && !gen_resp.content.trim().is_empty()
-                    && !looks_like_attempted_patch(&gen_resp.content)
-                {
-                    if let Ok(rec) = turn_rec {
-                        deps.bus.publish(SessionEvent::WireExchangeRecorded {
-                            agent_id: req.agent_id.clone(),
-                            turn_id: rec.id,
-                            request_preview: gen_resp
-                                .wire
-                                .request_payload
-                                .chars()
-                                .take(1200)
-                                .collect(),
-                            response_preview: gen_resp
-                                .wire
-                                .response_payload
-                                .chars()
-                                .take(1200)
-                                .collect(),
-                            usage: turn_usage,
-                        });
-                    }
-                    let note = "\n\n(No files were modified — describe the concrete code change or @file when you want me to edit code.)";
-                    deps.bus.publish(SessionEvent::StreamContent {
-                        agent_id: req.agent_id.clone(),
-                        delta: note.into(),
-                    });
-                    deps.bus.publish(SessionEvent::AgentStageChanged {
-                        agent_id: req.agent_id.clone(),
-                        stage: AgentStage::Succeeded,
-                    });
-                    deps.bus.publish(SessionEvent::AgentFinished {
-                        agent_id: req.agent_id.clone(),
-                        succeeded: true,
-                        cumulative_usage: cumulative_usage.clone(),
-                        message: "answered".into(),
-                    });
-                    let (provider_name, model_short) =
-                        PricingRegistry::split_model_spec(&last_model_spec_used);
-                    let receipt = ExecutionReceipt {
-                        session_id: req.session_id,
-                        status: "answered".into(),
-                        exit_code: HeadlessExitCode::Green as i32,
-                        worktree_path: wt.path.to_string_lossy().into_owned(),
-                        branch: wt.branch.clone(),
-                        files_changed: Vec::new(),
-                        diff_unified: String::new(),
-                        verification: VerificationSummary {
-                            syntax_ok: true,
-                            command_executed: None,
-                            tests_passed: 0,
-                            tests_failed: 0,
-                            distilled_failure: None,
-                            sandboxed: false,
-                            sandbox_backend: "conversational-reply".into(),
-                        },
-                        preflight_breakdown: breakdown,
-                        cost_usd: cumulative_usage.cost_usd,
-                        cloud_equiv_usd: cumulative_usage.cloud_equiv_usd,
-                        tokens: cumulative_usage,
-                        provider: provider_name,
-                        model: model_short,
-                        retries_used: 0,
-                    };
-                    return Ok(AgentPipelineResult {
-                        receipt,
-                        worktree: wt,
-                        episode_id: Uuid::new_v4().to_string(),
-                        response_text: Some(format!("{}{note}", gen_resp.content)),
-                    });
-                }
-
-                if is_parse_err {
-                    repair_diagnostic = Some(format!(
-                        "Edit format parse error: {err_msg}. Emit valid {active_edit_format} blocks with exact relative file paths."
-                    ));
-                    last_verification.syntax_ok = false;
-                } else {
-                    repair_diagnostic = Some(format!(
-                        "Patch anchor mismatch: {err_msg}. Ensure SEARCH lines match FILE content verbatim (do not include omitted middle lines without matching code)."
-                    ));
-                }
-                last_verification.distilled_failure = repair_diagnostic.clone();
-                advance_repair_counters(
-                    true,
-                    &mut compile_repairs_used,
-                    max_compile_repairs,
-                    &mut func_attempt,
-                    &mut turn_idx,
-                );
-                continue;
-            }
-        };
-
-        // 0-ms Tree-sitter Syntax Gate + Public Interface Signature Guard BEFORE writing or invoking slow compiler tools!
-        deps.bus.publish(SessionEvent::AgentStageChanged {
-            agent_id: req.agent_id.clone(),
-            stage: AgentStage::CheckingSyntax,
-        });
-
-        let mut syntax_diags = Vec::new();
-        let mut sig_violations = Vec::new();
-        for (rel, new_src) in &staged.modified_files {
-            let candidate_diags = validate_file_syntax(rel, new_src);
-            if !candidate_diags.is_empty() {
-                let baseline_err_count = std::fs::read_to_string(wt.path.join(rel))
-                    .map(|orig| validate_file_syntax(rel, &orig).len())
-                    .unwrap_or(0);
-                // If baseline file had 0 errors, strictly enforce 0 errors; if baseline file already had
-                // Tree-sitter grammar quirks (e.g. newer language syntax in untouched regions), reject only regressions.
-                if baseline_err_count == 0 || candidate_diags.len() > baseline_err_count {
-                    syntax_diags.extend(candidate_diags);
-                }
-            }
-            if let Some(expected_sigs) = locked_interface_sigs.get(rel) {
-                sig_violations.extend(verify_public_signatures_preserved(
-                    rel,
-                    expected_sigs,
-                    new_src,
-                ));
+        // Validate co-batched `R0` reproducer on unmodified HEAD before modifying worktree disk!
+        if verified_reproducer.is_none()
+            && let Some(repro_resp) = repro_resp_opt
+            && let Some(lang) = repro_lang
+            && let Some((repro_rel, repro_src)) =
+                extract_reproducer_test_source(&repro_resp.content, lang == "rs")
+        {
+            let shared_cache = if lang == "rs" {
+                Some(
+                    deps.worktrees
+                        .repo_root()
+                        .join(".chamfer/cache/cargo-target"),
+                )
+            } else {
+                None
+            };
+            let mentions_import = req.task_prompt.contains("ImportError")
+                || req.task_prompt.contains("ModuleNotFoundError");
+            if let Ok(ReproValidationStatus::VerifiedRedOnHead {
+                rel_path, run_cmd, ..
+            }) = validate_reproducer_on_head(
+                deps.sandbox.as_ref(),
+                &wt.path,
+                &repro_rel,
+                &repro_src,
+                mentions_import,
+                shared_cache,
+            )
+            .await
+            {
+                verified_reproducer = Some((rel_path, repro_src, run_cmd));
             }
         }
 
-        if !syntax_diags.is_empty() || !sig_violations.is_empty() {
-            syntax_error_count += (syntax_diags.len() + sig_violations.len()) as u32;
-            let _ = deps.ledger.record_turn(
+        if survivors.is_empty() {
+            let (is_parse_err, err_msg, err_resp) = first_err_opt.unwrap_or_else(|| {
+                (
+                    true,
+                    "no valid edit blocks found in model output".into(),
+                    lead_resp.clone(),
+                )
+            });
+            let turn_rec = deps.ledger.record_turn(
                 &req.session_id,
                 &req.agent_id,
                 turn_idx,
                 stage_label,
                 &breakdown,
                 &turn_usage,
-                &gen_resp.wire,
+                &err_resp.wire,
             );
+            if let Ok(ref rec) = turn_rec {
+                let verdict = if is_parse_err {
+                    "format_parse_error"
+                } else if err_msg.contains("syntax error") {
+                    "ast_syntax_error"
+                } else if err_msg.contains("public signature")
+                    || err_msg.contains("required public")
+                {
+                    "signature_violation"
+                } else if err_msg.contains("zero net diff") {
+                    "zero_diff"
+                } else {
+                    "anchor_mismatch"
+                };
+                let _ = deps.ledger.annotate_turn_verdict(
+                    &rec.id,
+                    &TurnRewardAnnotation {
+                        episode_id: Some(episode_id.clone()),
+                        assembled_thinking: err_resp.thinking.clone(),
+                        assembled_content: err_resp.content.clone(),
+                        verdict: verdict.into(),
+                        reward_scalar: -0.8,
+                        ..Default::default()
+                    },
+                );
+            }
             cumulative_usage.accumulate(&turn_usage);
-            // Keep worktree untouched on AST syntax or signature rejection so disk never holds broken code!
-            let mut lines: Vec<String> = syntax_diags.iter().map(|d| d.to_compact_line()).collect();
-            lines.extend(sig_violations);
-            let msg = lines.join("\n");
-            repair_diagnostic = Some(msg.clone());
+
+            // Interactive Safety Net for conversational replies
+            if req.interactive_chat_enabled
+                && turn_idx == 0
+                && is_parse_err
+                && !err_resp.content.trim().is_empty()
+                && !looks_like_attempted_patch(&err_resp.content)
+            {
+                if let Ok(rec) = turn_rec {
+                    deps.bus.publish(SessionEvent::WireExchangeRecorded {
+                        agent_id: req.agent_id.clone(),
+                        turn_id: rec.id,
+                        request_preview: err_resp.wire.request_payload.chars().take(1200).collect(),
+                        response_preview: err_resp
+                            .wire
+                            .response_payload
+                            .chars()
+                            .take(1200)
+                            .collect(),
+                        usage: turn_usage,
+                    });
+                }
+                let note = "\n\n(No files were modified — describe the concrete code change or @file when you want me to edit code.)";
+                deps.bus.publish(SessionEvent::StreamContent {
+                    agent_id: req.agent_id.clone(),
+                    delta: note.into(),
+                });
+                deps.bus.publish(SessionEvent::AgentStageChanged {
+                    agent_id: req.agent_id.clone(),
+                    stage: AgentStage::Succeeded,
+                });
+                deps.bus.publish(SessionEvent::AgentFinished {
+                    agent_id: req.agent_id.clone(),
+                    succeeded: true,
+                    cumulative_usage: cumulative_usage.clone(),
+                    message: "answered".into(),
+                });
+                let (provider_name, model_short) =
+                    PricingRegistry::split_model_spec(&last_model_spec_used);
+                let receipt = ExecutionReceipt {
+                    session_id: req.session_id,
+                    status: "answered".into(),
+                    exit_code: HeadlessExitCode::Green as i32,
+                    worktree_path: wt.path.to_string_lossy().into_owned(),
+                    branch: wt.branch.clone(),
+                    files_changed: Vec::new(),
+                    diff_unified: String::new(),
+                    verification: VerificationSummary {
+                        syntax_ok: true,
+                        command_executed: None,
+                        tests_passed: 0,
+                        tests_failed: 0,
+                        distilled_failure: None,
+                        sandboxed: false,
+                        sandbox_backend: "conversational-reply".into(),
+                    },
+                    preflight_breakdown: breakdown,
+                    cost_usd: cumulative_usage.cost_usd,
+                    cloud_equiv_usd: cumulative_usage.cloud_equiv_usd,
+                    tokens: cumulative_usage,
+                    provider: provider_name,
+                    model: model_short,
+                    retries_used: 0,
+                };
+                return Ok(AgentPipelineResult {
+                    receipt,
+                    worktree: wt,
+                    episode_id,
+                    response_text: Some(format!("{}{note}", err_resp.content)),
+                });
+            }
+
+            if !is_parse_err
+                && (err_msg.contains("syntax error") || err_msg.contains("public signature"))
+            {
+                syntax_error_count += 1;
+                repair_diagnostic = Some(err_msg.clone());
+            } else if is_parse_err {
+                repair_diagnostic = Some(format!(
+                    "Edit format parse error: {err_msg}. Emit valid {active_edit_format} blocks with exact relative file paths."
+                ));
+            } else {
+                repair_diagnostic = Some(format!(
+                    "Patch anchor mismatch: {err_msg}. Copy the exact lines from disk shown above into SEARCH."
+                ));
+            }
             last_verification.syntax_ok = false;
-            last_verification.distilled_failure = Some(msg);
+            last_verification.distilled_failure = repair_diagnostic.clone();
             advance_repair_counters(
                 true,
                 &mut compile_repairs_used,
@@ -862,17 +1037,200 @@ pub async fn run_single_agent_pipeline(
             continue;
         }
 
-        // Record baseline starter contents for any newly touched file before modifying worktree disk
-        for rel in staged.modified_files.keys() {
-            initial_file_states
-                .entry(rel.clone())
-                .or_insert_with(|| std::fs::read_to_string(wt.path.join(rel)).ok());
+        deps.bus.publish(SessionEvent::AgentStageChanged {
+            agent_id: req.agent_id.clone(),
+            stage: AgentStage::CheckingSyntax,
+        });
+
+        // Snapshot baseline starter contents for all files touched by any surviving candidate
+        let turn_entry_snapshot = capture_worktree_snapshot(&wt.path, &initial_file_states);
+        for cand in &survivors {
+            for rel in cand.staged.modified_files.keys() {
+                initial_file_states
+                    .entry(rel.clone())
+                    .or_insert_with(|| std::fs::read_to_string(wt.path.join(rel)).ok());
+            }
         }
 
-        // Syntax & public signatures are valid -> commit patched files to isolated worktree!
-        commit_patch_set_to_disk(&wt.path, &staged)?;
+        // Stage 3-4: Evaluate unique AST survivors against TamperGuard, Sandboxed Tests, & VerifiedReproducer!
+        let mut best_turn_winner: Option<(
+            CandidateScore,
+            chamfer_patch::AppliedPatchSet,
+            VerificationSummary,
+            chamfer_core::GenerateResponse,
+            Option<String>,
+        )> = None;
+
+        for cand in survivors {
+            restore_worktree_snapshot(
+                &wt.path,
+                &initial_file_states,
+                if turn_entry_snapshot.is_empty() {
+                    None
+                } else {
+                    Some(&turn_entry_snapshot)
+                },
+            );
+            commit_patch_set_to_disk(&wt.path, &cand.staged)?;
+
+            if let Some(ref guard) = tamper_guard
+                && let Err(tamper_err) = guard.verify_untampered(&wt.path)
+            {
+                let ver = VerificationSummary {
+                    syntax_ok: true,
+                    command_executed: verify_cmd.clone(),
+                    tests_passed: 0,
+                    tests_failed: 1,
+                    distilled_failure: Some(tamper_err.to_string()),
+                    sandboxed: true,
+                    sandbox_backend: deps.sandbox.backend_name().into(),
+                };
+                let sc = CandidateScore {
+                    reproducer_passed: false,
+                    full_suite_clean: false,
+                    compiled_clean: false,
+                    tests_passed: 0,
+                    neg_tests_failed: -999,
+                    ast_cluster_votes: cand.ast_cluster_votes,
+                    neg_anti_pattern_delta: -cand.static_delta.anti_pattern_delta,
+                    neg_cyclomatic_delta: -cand.static_delta.cyclomatic_delta,
+                    neg_diff_lines: -cand.static_delta.diff_changed_lines,
+                };
+                if best_turn_winner.as_ref().is_none_or(|w| sc > w.0) {
+                    best_turn_winner = Some((
+                        sc,
+                        cand.staged,
+                        ver,
+                        cand.response,
+                        Some(tamper_err.to_string()),
+                    ));
+                }
+                continue;
+            }
+
+            let mut ver = VerificationSummary {
+                syntax_ok: true,
+                command_executed: verify_cmd.clone(),
+                tests_passed: 1,
+                tests_failed: 0,
+                distilled_failure: None,
+                sandboxed: req.verify_enabled,
+                sandbox_backend: deps.sandbox.backend_name().into(),
+            };
+            if req.verify_enabled
+                && let Some(ref cmd_str) = verify_cmd
+            {
+                deps.bus.publish(SessionEvent::AgentStageChanged {
+                    agent_id: req.agent_id.clone(),
+                    stage: AgentStage::RunningSandboxedTests,
+                });
+                let shared_cache: Option<PathBuf> = if cmd_str.contains("cargo ") {
+                    Some(
+                        deps.worktrees
+                            .repo_root()
+                            .join(".chamfer/cache/cargo-target"),
+                    )
+                } else {
+                    None
+                };
+                let pre_verify_untracked = deps.worktrees.list_untracked_files(&wt);
+                ver = run_sandboxed_verification(
+                    deps.sandbox.as_ref(),
+                    &wt.path,
+                    cmd_str,
+                    tamper_guard.as_ref(),
+                    shared_cache,
+                    120,
+                )
+                .await?;
+                for post_rel in deps.worktrees.list_untracked_files(&wt) {
+                    if !pre_verify_untracked.contains(&post_rel) {
+                        let _ = std::fs::remove_file(wt.path.join(&post_rel));
+                    }
+                }
+            }
+
+            let full_clean = ver.tests_failed == 0 && ver.distilled_failure.is_none();
+            let is_comp_err = is_compile_or_import_failure(&ver);
+
+            // Check VerifiedRedOnHead reproducer if full suite passed!
+            let mut repro_ok = false;
+            let mut repro_fail_diag: Option<String> = None;
+            if full_clean && let Some((ref r_rel, ref r_src, ref r_cmd)) = verified_reproducer {
+                let r_full = wt.path.join(r_rel);
+                if let Some(p) = r_full.parent() {
+                    let _ = std::fs::create_dir_all(p);
+                }
+                let _ = std::fs::write(&r_full, r_src);
+                let shared_cache = if r_cmd.contains("cargo ") {
+                    Some(
+                        deps.worktrees
+                            .repo_root()
+                            .join(".chamfer/cache/cargo-target"),
+                    )
+                } else {
+                    None
+                };
+                if let Ok(r_ver) = run_sandboxed_verification(
+                    deps.sandbox.as_ref(),
+                    &wt.path,
+                    r_cmd,
+                    None,
+                    shared_cache,
+                    25,
+                )
+                .await
+                {
+                    if r_ver.tests_failed == 0 && r_ver.distilled_failure.is_none() {
+                        repro_ok = true;
+                    } else {
+                        repro_fail_diag = r_ver.distilled_failure;
+                    }
+                }
+                let _ = std::fs::remove_file(&r_full);
+            } else if full_clean {
+                repro_ok = true;
+            }
+
+            let sc = CandidateScore {
+                reproducer_passed: repro_ok,
+                full_suite_clean: full_clean,
+                compiled_clean: !is_comp_err,
+                tests_passed: ver.tests_passed,
+                neg_tests_failed: -(ver.tests_failed as i64),
+                ast_cluster_votes: cand.ast_cluster_votes,
+                neg_anti_pattern_delta: -cand.static_delta.anti_pattern_delta,
+                neg_cyclomatic_delta: -cand.static_delta.cyclomatic_delta,
+                neg_diff_lines: -cand.static_delta.diff_changed_lines,
+            };
+
+            let early_perfect = repro_ok && full_clean;
+            if best_turn_winner.as_ref().is_none_or(|w| sc > w.0) {
+                best_turn_winner = Some((sc, cand.staged, ver, cand.response, repro_fail_diag));
+            }
+            if early_perfect {
+                break;
+            }
+        }
+
+        let (win_score, win_staged, mut ver, win_resp, repro_fail_diag) =
+            best_turn_winner.expect("survivors was non-empty");
+
+        // Commit winning candidate cleanly onto worktree disk
+        restore_worktree_snapshot(
+            &wt.path,
+            &initial_file_states,
+            if turn_entry_snapshot.is_empty() {
+                None
+            } else {
+                Some(&turn_entry_snapshot)
+            },
+        );
+        commit_patch_set_to_disk(&wt.path, &win_staged)?;
         restored_to_best_on_exit = false;
-        turn_usage.accepted_diff_tokens = count_tokens(&staged.unified_diff);
+
+        let wt_diff = deps.worktrees.diff_worktree(&wt)?;
+        turn_usage.accepted_diff_tokens = count_tokens(&wt_diff.unified_diff);
         let turn_rec = deps.ledger.record_turn(
             &req.session_id,
             &req.agent_id,
@@ -880,56 +1238,118 @@ pub async fn run_single_agent_pipeline(
             stage_label,
             &breakdown,
             &turn_usage,
-            &gen_resp.wire,
+            &win_resp.wire,
         )?;
         cumulative_usage.accumulate(&turn_usage);
 
         deps.bus.publish(SessionEvent::WireExchangeRecorded {
             agent_id: req.agent_id.clone(),
-            turn_id: turn_rec.id,
-            request_preview: gen_resp.wire.request_payload.chars().take(1200).collect(),
-            response_preview: gen_resp.wire.response_payload.chars().take(1200).collect(),
+            turn_id: turn_rec.id.clone(),
+            request_preview: win_resp.wire.request_payload.chars().take(1200).collect(),
+            response_preview: win_resp.wire.response_payload.chars().take(1200).collect(),
             usage: turn_usage,
         });
 
-        let wt_diff = deps.worktrees.diff_worktree(&wt)?;
-        // Non-Empty Diff Gate: prevent false-green 0-diff exits when pre-existing PASS_TO_PASS tests pass on unmodified code!
-        if wt_diff.changed_files.is_empty() || wt_diff.unified_diff.trim().is_empty() {
-            repair_diagnostic = Some(
-                "Edit produced zero net diff against the repository. Emit a concrete source modification resolving the task.".into(),
-            );
-            last_verification.syntax_ok = false;
-            last_verification.distilled_failure = repair_diagnostic.clone();
-            advance_repair_counters(
-                true,
-                &mut compile_repairs_used,
-                max_compile_repairs,
-                &mut func_attempt,
-                &mut turn_idx,
-            );
-            continue;
-        }
         deps.bus.publish(SessionEvent::PatchUpdated {
             agent_id: req.agent_id.clone(),
             files_changed: wt_diff.changed_files.clone(),
             unified_diff: wt_diff.unified_diff.clone(),
         });
 
-        // Verify tamper guard even if external command is disabled; if violated, roll back immediately!
-        if let Some(ref guard) = tamper_guard
-            && let Err(tamper_err) = guard.verify_untampered(&wt.path)
+        // If regression tests passed on HEAD, but the VerifiedRedOnHead bug reproducer still failed,
+        // prevent a false-green exit on Turn 0 and feed the reproducer's stack trace into Turn 1!
+        if win_score.full_suite_clean
+            && !win_score.reproducer_passed
+            && func_attempt < req.max_retries
+            && let Some(r_diag) = repro_fail_diag
         {
-            restore_worktree_snapshot(
-                &wt.path,
-                &initial_file_states,
-                best_snapshot.as_ref().map(|b| &b.files),
+            ver.tests_failed = 1;
+            ver.distilled_failure = Some(format!(
+                "Existing regression tests passed, but bug reproducer test still FAILED:\n{r_diag}"
+            ));
+        }
+
+        last_verification = ver.clone();
+        deps.bus.publish(SessionEvent::VerificationUpdated {
+            agent_id: req.agent_id.clone(),
+            summary: ver.clone(),
+        });
+
+        if ver.tests_failed > 0 || ver.distilled_failure.is_some() {
+            let is_compile_err = is_compile_or_import_failure(&ver);
+            let mut diag_msg = ver.distilled_failure.clone().unwrap_or_default();
+            let cur_compile_fp = if is_compile_err && ver.tests_passed == 0 {
+                Some(compile_error_fingerprint(&diag_msg))
+            } else {
+                None
+            };
+            let _ = deps.ledger.annotate_turn_verdict(
+                &turn_rec.id,
+                &TurnRewardAnnotation {
+                    episode_id: Some(episode_id.clone()),
+                    assembled_thinking: win_resp.thinking,
+                    assembled_content: win_resp.content,
+                    verdict: if is_compile_err {
+                        "compile_error".into()
+                    } else {
+                        "ut_failed".into()
+                    },
+                    tests_passed: ver.tests_passed,
+                    tests_failed: ver.tests_failed,
+                    error_fingerprint: cur_compile_fp.clone(),
+                    reward_scalar: if is_compile_err { -0.3 } else { 0.0 },
+                },
             );
-            restored_to_best_on_exit = best_snapshot.is_some();
-            repair_diagnostic = Some(tamper_err.to_string());
-            last_verification.tests_failed = 1;
-            last_verification.distilled_failure = repair_diagnostic.clone();
+
+            let score = (
+                !is_compile_err,
+                ver.tests_passed,
+                -(ver.tests_failed as i64),
+            );
+            let stalled_on_same_compile_err = cur_compile_fp.is_some()
+                && cur_compile_fp.as_deref() != Some("")
+                && cur_compile_fp == prev_zero_pass_compile_fp;
+            prev_zero_pass_compile_fp = cur_compile_fp;
+
+            match best_snapshot {
+                None => {
+                    let snap = capture_worktree_snapshot(&wt.path, &initial_file_states);
+                    best_snapshot = Some(BestWorktreeSnapshot {
+                        score,
+                        files: snap,
+                        verification: ver,
+                    });
+                }
+                Some(ref best) => {
+                    if score >= best.score {
+                        let snap = capture_worktree_snapshot(&wt.path, &initial_file_states);
+                        best_snapshot = Some(BestWorktreeSnapshot {
+                            score,
+                            files: snap,
+                            verification: ver,
+                        });
+                    } else {
+                        restore_worktree_snapshot(
+                            &wt.path,
+                            &initial_file_states,
+                            Some(&best.files),
+                        );
+                        restored_to_best_on_exit = true;
+                        diag_msg.push_str(&format!(
+                            "\n(Note: candidate regressed vs best snapshot [{} passed, {} failed]; worktree restored to best snapshot.)",
+                            best.score.1,
+                            -best.score.2
+                        ));
+                    }
+                }
+            }
+
+            repair_diagnostic = Some(diag_msg);
+            if stalled_on_same_compile_err {
+                break;
+            }
             advance_repair_counters(
-                true,
+                is_compile_err,
                 &mut compile_repairs_used,
                 max_compile_repairs,
                 &mut func_attempt,
@@ -938,120 +1358,19 @@ pub async fn run_single_agent_pipeline(
             continue;
         }
 
-        // Run Kernel-Sandboxed Unit Tests / Compiler Check!
-        if req.verify_enabled
-            && let Some(ref cmd_str) = verify_cmd
-        {
-            deps.bus.publish(SessionEvent::AgentStageChanged {
-                agent_id: req.agent_id.clone(),
-                stage: AgentStage::RunningSandboxedTests,
-            });
-            let shared_cache: Option<PathBuf> = if cmd_str.contains("cargo ") {
-                Some(
-                    deps.worktrees
-                        .repo_root()
-                        .join(".chamfer")
-                        .join("cache")
-                        .join("cargo-target"),
-                )
-            } else {
-                None
-            };
-            let pre_verify_untracked = deps.worktrees.list_untracked_files(&wt);
-            let ver = run_sandboxed_verification(
-                deps.sandbox.as_ref(),
-                &wt.path,
-                cmd_str,
-                tamper_guard.as_ref(),
-                shared_cache,
-                120,
-            )
-            .await?;
-            // Clean up any ephemeral untracked runtime files created by the test runner itself (e.g. `.sqlite3` test DBs)
-            for post_rel in deps.worktrees.list_untracked_files(&wt) {
-                if !pre_verify_untracked.contains(&post_rel) {
-                    let _ = std::fs::remove_file(wt.path.join(&post_rel));
-                }
-            }
-            last_verification = ver.clone();
-            deps.bus.publish(SessionEvent::VerificationUpdated {
-                agent_id: req.agent_id.clone(),
-                summary: ver.clone(),
-            });
-
-            if ver.tests_failed > 0 || ver.distilled_failure.is_some() {
-                let is_compile_err = is_compile_or_import_failure(&ver);
-                let score = (
-                    !is_compile_err,
-                    ver.tests_passed,
-                    -(ver.tests_failed as i64),
-                );
-                let mut diag_msg = ver.distilled_failure.clone().unwrap_or_default();
-
-                // Early Compiler-Stall Stop: if two consecutive verified turns fail to compile with 0 tests passing
-                // and produce the exact same compiler error fingerprint, stop immediately instead of burning futile decode minutes!
-                let cur_compile_fp = if is_compile_err && ver.tests_passed == 0 {
-                    Some(compile_error_fingerprint(&diag_msg))
-                } else {
-                    None
-                };
-                let stalled_on_same_compile_err = cur_compile_fp.is_some()
-                    && cur_compile_fp.as_deref() != Some("")
-                    && cur_compile_fp == prev_zero_pass_compile_fp;
-                prev_zero_pass_compile_fp = cur_compile_fp;
-
-                match best_snapshot {
-                    None => {
-                        let snap = capture_worktree_snapshot(&wt.path, &initial_file_states);
-                        best_snapshot = Some(BestWorktreeSnapshot {
-                            score,
-                            files: snap,
-                            verification: ver,
-                        });
-                    }
-                    Some(ref best) => {
-                        if score >= best.score {
-                            let snap = capture_worktree_snapshot(&wt.path, &initial_file_states);
-                            best_snapshot = Some(BestWorktreeSnapshot {
-                                score,
-                                files: snap,
-                                verification: ver,
-                            });
-                        } else {
-                            // Candidate regressed vs. earlier snapshot (e.g. 9/10 passed -> broken compile or 6/10 passed):
-                            // restore the best worktree snapshot so the next repair turn starts cleanly without cascading regressions!
-                            restore_worktree_snapshot(
-                                &wt.path,
-                                &initial_file_states,
-                                Some(&best.files),
-                            );
-                            restored_to_best_on_exit = true;
-                            diag_msg.push_str(&format!(
-                                "\n(Note: candidate regressed vs best snapshot [{} passed, {} failed]; worktree restored to best snapshot.)",
-                                best.score.1,
-                                -best.score.2
-                            ));
-                        }
-                    }
-                }
-
-                repair_diagnostic = Some(diag_msg);
-                if stalled_on_same_compile_err {
-                    break;
-                }
-                advance_repair_counters(
-                    is_compile_err,
-                    &mut compile_repairs_used,
-                    max_compile_repairs,
-                    &mut func_attempt,
-                    &mut turn_idx,
-                );
-                continue;
-            }
-        } else {
-            last_verification.syntax_ok = true;
-            last_verification.distilled_failure = None;
-        }
+        let _ = deps.ledger.annotate_turn_verdict(
+            &turn_rec.id,
+            &TurnRewardAnnotation {
+                episode_id: Some(episode_id.clone()),
+                assembled_thinking: win_resp.thinking,
+                assembled_content: win_resp.content,
+                verdict: "ut_passed".into(),
+                tests_passed: ver.tests_passed,
+                tests_failed: 0,
+                error_fingerprint: None,
+                reward_scalar: 1.0,
+            },
+        );
 
         succeeded = true;
         break;
@@ -1068,6 +1387,19 @@ pub async fn run_single_agent_pipeline(
     if succeeded && req.auto_apply_to_main {
         deps.worktrees.apply_worktree_to_repo(&wt)?;
     }
+
+    // Compute static quality score (0..100) for anti-reward-hacking Dream LoRA filtering
+    let mut total_anti = 0i32;
+    let mut total_unsafe = 0i32;
+    for rel in &final_diff.changed_files {
+        if let Ok(src) = std::fs::read_to_string(wt.path.join(rel)) {
+            let m = compute_static_code_metrics(rel, &src);
+            total_anti += m.anti_pattern_count;
+            total_unsafe += m.unsafe_block_count;
+        }
+    }
+    let quality_score =
+        (100.0 - (total_anti as f64 * 4.0) - (total_unsafe as f64 * 25.0)).clamp(0.0, 100.0);
 
     let final_stage = if succeeded {
         AgentStage::Succeeded
@@ -1088,8 +1420,7 @@ pub async fn run_single_agent_pipeline(
         stage: final_stage,
     });
 
-    // Record episodic trace for `chamfer-dreamd` offline consolidation & REM replay!
-    let episode_id = Uuid::new_v4().to_string();
+    // Record episodic trace for `chamfer-dreamd` offline consolidation & Pass-4 LoRA!
     let _ = deps.ledger.record_episode(&EpisodeRecord {
         id: episode_id.clone(),
         session_id: req.session_id.clone(),
@@ -1108,6 +1439,9 @@ pub async fn run_single_agent_pipeline(
         consolidated: false,
         created_at: Utc::now().to_rfc3339(),
     });
+    let _ = deps
+        .ledger
+        .annotate_episode_quality(&episode_id, Some(quality_score), true, false);
 
     maybe_spawn_auto_dream_daemon(deps, req.auto_dream_threshold, &last_model_spec_used);
 
@@ -1675,6 +2009,7 @@ Cite actual relative file paths and key modules/functions when relevant. Never s
         num_ctx: safe_num_ctx,
         max_output_tokens: Some(max_out_tokens),
         thinking: req.thinking_override.unwrap_or(ThinkingMode::Off),
+        response_format: None,
     };
 
     let bus_for_stream = deps.bus.clone();
@@ -1840,16 +2175,20 @@ fn parse_and_stage_with_editable_inference(
                     }
                     if matches.len() == 1 {
                         let resolved = matches[0].clone();
-                        match op {
-                            chamfer_patch::FileEditOperation::SearchReplace {
-                                file_path, ..
+                        set_op_file_path(op, resolved);
+                    } else if matches.len() > 1 {
+                        // Duplicate basename disambiguation (e.g. SymPy's two `normalforms.py` files):
+                        // probe which matching candidate actually satisfies the edit hunk on disk!
+                        let mut matching_cands = Vec::new();
+                        for cand in &matches {
+                            if let Ok(disk_src) = std::fs::read_to_string(worktree_root.join(cand))
+                                && apply_operation_to_buffer(Some(&disk_src), op).is_ok()
+                            {
+                                matching_cands.push((*cand).clone());
                             }
-                            | chamfer_patch::FileEditOperation::UnifiedDiffHunk {
-                                file_path, ..
-                            }
-                            | chamfer_patch::FileEditOperation::WholeFile { file_path, .. } => {
-                                *file_path = resolved;
-                            }
+                        }
+                        if matching_cands.len() == 1 {
+                            set_op_file_path(op, matching_cands.remove(0));
                         }
                     }
                 }
@@ -1876,6 +2215,16 @@ fn parse_and_stage_with_editable_inference(
                 }
             }
             Err((true, parse_err.to_string()))
+        }
+    }
+}
+
+fn set_op_file_path(op: &mut chamfer_patch::FileEditOperation, resolved: String) {
+    match op {
+        chamfer_patch::FileEditOperation::SearchReplace { file_path, .. }
+        | chamfer_patch::FileEditOperation::UnifiedDiffHunk { file_path, .. }
+        | chamfer_patch::FileEditOperation::WholeFile { file_path, .. } => {
+            *file_path = resolved;
         }
     }
 }
@@ -2026,7 +2375,7 @@ pub fn extract_locked_test_contract_summary(
         };
         let all_lines: Vec<&str> = txt.lines().collect();
         out.push_str(&format!("// {rel} (full-file contract summary)\n"));
-        if all_lines.len() <= 105 {
+        if all_lines.len() <= 165 {
             out.push_str(&txt);
             if !txt.ends_with('\n') {
                 out.push('\n');
@@ -2096,6 +2445,7 @@ pub fn extract_locked_test_contract_summary(
                 || trimmed.starts_with("assert")
                 || trimmed.contains("::new(")
                 || trimmed.contains(".with_")
+                || trimmed.contains("+=")
                 || trimmed.starts_with("let expected")
             {
                 tail_contracts.push(*line);

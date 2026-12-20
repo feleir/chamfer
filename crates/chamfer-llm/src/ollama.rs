@@ -146,9 +146,15 @@ impl LlmProvider for OllamaProvider {
             })
             .collect();
 
-        let requested_max_out = req.max_output_tokens.unwrap_or(2048).min(2304);
-        let stage1_max_out = if req.thinking == ThinkingMode::On {
-            requested_max_out.min(MAX_THINKING_STAGE_TOKENS)
+        let requested_max_out = req.max_output_tokens.unwrap_or(2048).min(2560);
+        let think_budget = if req.response_format.is_some() {
+            0
+        } else {
+            req.thinking.budget_tokens(MAX_THINKING_STAGE_TOKENS)
+        };
+        let thinking_active = think_budget > 0;
+        let stage1_max_out = if thinking_active {
+            think_budget.min(1536)
         } else {
             requested_max_out
         };
@@ -165,14 +171,23 @@ impl LlmProvider for OllamaProvider {
             "stream": true,
             "options": options,
         });
-        match req.thinking {
-            ThinkingMode::Off => {
-                body["think"] = serde_json::json!(false);
+        if let Some(ref rf) = req.response_format {
+            if let Some(schema) = rf
+                .get("json_schema")
+                .and_then(|js| js.get("schema"))
+                .or_else(|| rf.get("schema"))
+            {
+                body["format"] = schema.clone();
+            } else if rf.get("type").and_then(|v| v.as_str()) == Some("json_object") {
+                body["format"] = serde_json::json!("json");
             }
-            ThinkingMode::On => {
-                body["think"] = serde_json::json!(true);
-            }
-            ThinkingMode::Auto => {}
+        }
+        if req.response_format.is_some()
+            || matches!(req.thinking, ThinkingMode::Off | ThinkingMode::Budget(0))
+        {
+            body["think"] = serde_json::json!(false);
+        } else if thinking_active && !matches!(req.thinking, ThinkingMode::Auto) {
+            body["think"] = serde_json::json!(true);
         }
 
         let request_payload = serde_json::to_string_pretty(&body)?;
@@ -273,7 +288,7 @@ impl LlmProvider for OllamaProvider {
         }
         drop(byte_stream);
 
-        let needs_code_continuation = req.thinking == ThinkingMode::On
+        let needs_code_continuation = thinking_active
             && (content_acc.trim().is_empty() || done_reason == "length")
             && !thinking_acc.is_empty();
 

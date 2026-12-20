@@ -1,3 +1,4 @@
+use crate::ledger::DreamScorecard;
 use crate::types::{AgentStage, TokenBreakdown, TokenUsage, VerificationSummary};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -96,6 +97,9 @@ pub enum SessionEvent {
         applied: bool,
         files: Vec<String>,
     },
+    DreamScorecardLoaded {
+        scorecard: Box<DreamScorecard>,
+    },
 }
 
 /// Bidirectional user control commands sent from any TUI pane or pop-out OS window to the Coordinator.
@@ -131,6 +135,8 @@ pub enum ControlCommand {
     },
     ApplyAgentWorktree {
         agent_id: String,
+        #[serde(default)]
+        selected_hunk_indices: Option<Vec<usize>>,
     },
     UndoLastApply {
         #[serde(default)]
@@ -140,6 +146,13 @@ pub enum ControlCommand {
         agent_id: String,
     },
     RequestModelsList,
+    RefreshDreamScorecard,
+    DeactivateDreamRule {
+        rule_id: String,
+    },
+    PromoteDreamRuleToRepo {
+        rule_id: String,
+    },
     AbortSession,
 }
 

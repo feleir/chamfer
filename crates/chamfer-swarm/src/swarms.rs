@@ -161,6 +161,7 @@ pub async fn run_dag_swarm(
     let mut total_retries = 0u32;
     let mut current_base_ref = base_sha.clone();
 
+    let num_waves = waves.len();
     for (wave_idx, wave_tasks) in waves.into_iter().enumerate() {
         let mut wave_futs = Vec::new();
         for task in wave_tasks {
@@ -185,13 +186,28 @@ pub async fn run_dag_swarm(
             let mut files_for_slice = task.owned_files.clone();
             files_for_slice.extend(task.readonly_context_files.clone());
 
+            let task_spec =
+                if task.interface_signatures.is_empty() && task.locked_test_files.is_empty() {
+                    None
+                } else {
+                    Some(SpecContract {
+                        id: task.task_id.clone(),
+                        title: task.role.clone(),
+                        intent: task.objective.clone(),
+                        target_files: task.owned_files.clone(),
+                        public_signatures: task.interface_signatures.clone(),
+                        locked_test_files: task.locked_test_files.clone(),
+                        ..Default::default()
+                    })
+                };
+
             let req = AgentRunRequest {
                 session_id: session_id.to_string(),
                 agent_id: task.task_id.clone(),
                 role: task.role.clone(),
                 model_spec,
                 task_prompt: contract_prompt,
-                spec: None,
+                spec: task_spec,
                 explicit_files: files_for_slice,
                 base_ref: Some(current_base_ref.clone()),
                 // Wave workers validate AST syntax immediately; full combined UTs run in Integration gate!
@@ -221,7 +237,7 @@ pub async fn run_dag_swarm(
         }
 
         // If there are downstream waves depending on this wave's types, combine wave branches now!
-        if wave_idx == 0 && !wave_handles.is_empty() {
+        if wave_idx + 1 < num_waves && !wave_handles.is_empty() {
             let interim =
                 combine_agent_worktrees(&deps.worktrees, session_id, &base_sha, &all_handles)?;
             if interim.unresolved_conflicts.is_empty() {

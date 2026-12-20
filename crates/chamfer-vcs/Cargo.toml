@@ -18,6 +18,7 @@ workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 chamfer-core.workspace = true
+chamfer-patch.workspace = true
 gix.workspace = true
 reqwest.workspace = true
 serde.workspace = true

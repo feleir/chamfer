@@ -41,18 +41,10 @@ FILE: <relative_path>\n\
     }
 }
 
-/// Turn-aware system contract: omits `NEED_CONTEXT:` once context expansion has already occurred,
-/// on repair turns, or when target files were explicitly pinned—preventing runaway `NEED_CONTEXT` loops!
-pub fn system_contract_for_turn(format: EditFormatKind, allow_need_context: bool) -> String {
-    let base = system_contract_for(format);
-    if allow_need_context {
-        base.to_string()
-    } else {
-        base.lines()
-            .filter(|l| !l.contains("NEED_CONTEXT:"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
+/// Turn-aware system contract: keeps the `< 85`-word system prompt 100% byte-identical across
+/// repair turns so `vllm-mlx` and `Ollama` preserve prefix KV-cache blocks from token #0!
+pub fn system_contract_for_turn(format: EditFormatKind, _allow_need_context: bool) -> String {
+    system_contract_for(format).to_string()
 }
 
 /// Extracts any `NEED_CONTEXT: <relative_path>` directives requested by the LLM for on-demand AST expansion.
@@ -210,6 +202,24 @@ fn normalize_rel_path(s: &str) -> String {
         .to_string()
 }
 
+fn is_search_open_marker(line: &str) -> bool {
+    let t = line.trim();
+    let hashes = t.chars().take_while(|&c| c == '<').count();
+    hashes >= 4 && (t.len() == hashes || t[hashes..].trim().eq_ignore_ascii_case("SEARCH"))
+}
+
+fn is_divider_marker(line: &str) -> bool {
+    let t = line.trim();
+    let eqs = t.chars().take_while(|&c| c == '=').count();
+    eqs >= 4 && t.len() == eqs
+}
+
+fn is_replace_close_marker(line: &str) -> bool {
+    let t = line.trim();
+    let gt = t.chars().take_while(|&c| c == '>').count();
+    gt >= 4 && (t.len() == gt || t[gt..].trim().eq_ignore_ascii_case("REPLACE"))
+}
+
 pub fn parse_search_replace(
     raw: &str,
     default_file: Option<&str>,
@@ -221,14 +231,14 @@ pub fn parse_search_replace(
 
     while i < lines.len() {
         let line = lines[i];
-        if line.trim_start().starts_with("<<<<<<<") {
+        if is_search_open_marker(line) {
             let file = current_file
                 .clone()
                 .or_else(|| default_file.map(ToString::to_string))
                 .context("<<<<<<< SEARCH block missing preceding file path")?;
             i += 1;
             let mut search_lines = Vec::new();
-            while i < lines.len() && !lines[i].trim_start().starts_with("=======") {
+            while i < lines.len() && !is_divider_marker(lines[i]) {
                 if !lines[i].trim_start().starts_with("```") {
                     search_lines.push(lines[i]);
                 }
@@ -239,17 +249,24 @@ pub fn parse_search_replace(
             }
             i += 1; // skip =======
             let mut replace_lines = Vec::new();
-            while i < lines.len() && !lines[i].trim_start().starts_with(">>>>>>>") {
+            let mut stopped_on_next_hunk = false;
+            while i < lines.len() && !is_replace_close_marker(lines[i]) {
+                // CRITICAL FIX: Never swallow a subsequent `<<<<<<< SEARCH` (or `<path>\n<<<<<<< SEARCH`)
+                // into the previous hunk's replacement body when the model omitted `>>>>>>> REPLACE`!
+                if is_search_open_marker(lines[i])
+                    || (clean_candidate_path(lines[i]).is_some()
+                        && i + 1 < lines.len()
+                        && is_search_open_marker(lines[i + 1]))
+                {
+                    stopped_on_next_hunk = true;
+                    break;
+                }
                 if !lines[i].trim_start().starts_with("```") {
                     replace_lines.push(lines[i]);
                 }
                 i += 1;
             }
-            // Note: local models frequently emit `<|im_end|>` right after the last replacement line of a single
-            // `<<<<<<< SEARCH ... =======` hunk without trailing `>>>>>>> REPLACE`. Because Chamfer's 0-ms Tree-sitter
-            // syntax gate validates the resulting file AST before touching disk, accepting non-empty EOF-closed
-            // replacement blocks is 100% syntax-safe while rescuing valid single-hunk patches!
-            if i >= lines.len() && replace_lines.is_empty() {
+            if i >= lines.len() && !stopped_on_next_hunk && replace_lines.is_empty() {
                 bail!("unterminated ======= block (missing >>>>>>> REPLACE)");
             }
             ops.push(FileEditOperation::SearchReplace {
@@ -257,6 +274,9 @@ pub fn parse_search_replace(
                 search: search_lines.join("\n"),
                 replace: replace_lines.join("\n"),
             });
+            if stopped_on_next_hunk {
+                continue;
+            }
         } else if let Some(candidate) = clean_candidate_path(line) {
             current_file = Some(candidate);
         }
@@ -365,8 +385,7 @@ pub fn parse_whole_file(raw: &str, default_file: Option<&str>) -> Result<Vec<Fil
                     i += 1;
                 }
                 let has_conflict_markers = body.iter().any(|l| {
-                    let t = l.trim_start();
-                    t.starts_with("<<<<<<<") || t == "=======" || t.starts_with(">>>>>>>")
+                    is_search_open_marker(l) || is_divider_marker(l) || is_replace_close_marker(l)
                 });
                 if !has_conflict_markers {
                     let mut content = body.join("\n");
@@ -397,9 +416,9 @@ pub fn parse_whole_file(raw: &str, default_file: Option<&str>) -> Result<Vec<Fil
             || trimmed_raw.starts_with("fn ")
             || trimmed_raw.starts_with("mod ")
             || trimmed_raw.starts_with("#![");
-        let has_conflict_markers = trimmed_raw.contains("<<<<<<<")
-            || trimmed_raw.contains(">>>>>>>")
-            || trimmed_raw.lines().any(|l| l.trim() == "=======");
+        let has_conflict_markers = trimmed_raw.lines().any(|l| {
+            is_search_open_marker(l) || is_divider_marker(l) || is_replace_close_marker(l)
+        });
         if looks_like_raw_code && !has_conflict_markers {
             let mut content = trimmed_raw.to_string();
             content.push('\n');
@@ -453,19 +472,41 @@ fn apply_search_replace_buffer(
     let source = existing
         .with_context(|| format!("target file '{file_path}' does not exist for SEARCH block"))?;
 
-    // Tier 1: Exact substring match (when unique or first exact match)
+    // Strip any accidental `[elided unchanged lines ...]` marker echoed into REPLACE if SEARCH has none!
+    let cleaned_replace_cow: std::borrow::Cow<'_, str> =
+        if !search.lines().any(is_elision_marker_line)
+            && replace
+                .lines()
+                .any(|l| l.contains("[elided unchanged lines"))
+        {
+            std::borrow::Cow::Owned(
+                replace
+                    .lines()
+                    .filter(|l| !l.contains("[elided unchanged lines"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        } else {
+            std::borrow::Cow::Borrowed(replace)
+        };
+    let replace = cleaned_replace_cow.as_ref();
+
+    // Tier 1: Exact substring match (rejecting ambiguous 1-2 line duplicate anchors in giant files)
     if let Some(idx) = source.find(search) {
-        let mut out = String::with_capacity(source.len() + replace.len());
-        out.push_str(&source[..idx]);
-        out.push_str(replace);
-        out.push_str(&source[idx + search.len()..]);
-        return Ok(out);
+        let has_second = source[idx + search.len()..].contains(search);
+        if !has_second || search.lines().count() >= 3 {
+            let mut out = String::with_capacity(source.len() + replace.len());
+            out.push_str(&source[..idx]);
+            out.push_str(replace);
+            out.push_str(&source[idx + search.len()..]);
+            return Ok(out);
+        }
+        bail!(
+            "ambiguous short SEARCH block in '{file_path}' matches multiple locations; include 2-3 surrounding context lines"
+        );
     }
 
     // Tier 1.5: Elision-marker-aware split matching!
-    // When `AstSpanSlicer` elides unchanged sections with `// ... [elided ...]` (or `# ...`),
-    // models sometimes include those markers inside `SEARCH` (and `REPLACE`). Splitting around aligned
-    // elision markers applies each real code hunk cleanly without deleting elided middle lines!
     if search.lines().any(is_elision_marker_line)
         && let Some(patched) = try_apply_elided_search_replace(source, file_path, search, replace)
     {
@@ -477,20 +518,26 @@ fn apply_search_replace_buffer(
     let replace_lines: Vec<&str> = replace.lines().collect();
     let trailing_newline = source.ends_with('\n');
 
-    if search_lines.is_empty() || search_lines.len() > src_lines.len() {
-        bail!("SEARCH block in '{file_path}' exceeds or misses file lines");
+    if search_lines.is_empty() {
+        bail!("empty SEARCH block in '{file_path}'");
     }
 
-    // Tier 2: Trailing-whitespace-normalized line match
-    for start in 0..=(src_lines.len() - search_lines.len()) {
-        let matches = src_lines[start..start + search_lines.len()]
-            .iter()
-            .zip(search_lines.iter())
-            .all(|(a, b)| a.trim_end() == b.trim_end());
-        if matches {
+    if search_lines.len() <= src_lines.len() {
+        // Tier 2: Trailing-whitespace-normalized line match (unique or >= 3 lines)
+        let mut tier2_hits = Vec::new();
+        for start in 0..=(src_lines.len() - search_lines.len()) {
+            let matches = src_lines[start..start + search_lines.len()]
+                .iter()
+                .zip(search_lines.iter())
+                .all(|(a, b)| a.trim_end() == b.trim_end());
+            if matches {
+                tier2_hits.push(start);
+            }
+        }
+        if tier2_hits.len() == 1 || (!tier2_hits.is_empty() && search_lines.len() >= 3) {
             return Ok(splice_lines(
                 &src_lines,
-                start,
+                tier2_hits[0],
                 search_lines.len(),
                 &replace_lines
                     .iter()
@@ -499,22 +546,23 @@ fn apply_search_replace_buffer(
                 trailing_newline,
             ));
         }
-    }
 
-    // Tier 3: Indentation-relative match (preserves actual base indentation delta!)
-    for start in 0..=(src_lines.len() - search_lines.len()) {
-        let window = &src_lines[start..start + search_lines.len()];
-        let trimmed_match = window
-            .iter()
-            .zip(search_lines.iter())
-            .all(|(a, b)| a.trim() == b.trim());
-        if trimmed_match {
-            let delta = first_non_empty_indent(window) as isize
-                - first_non_empty_indent(&search_lines) as isize;
-            let adjusted: Vec<String> = replace_lines
+        // Tier 3: Indentation-relative match (tab- and space-aware)
+        let mut tier3_hits = Vec::new();
+        for start in 0..=(src_lines.len() - search_lines.len()) {
+            let window = &src_lines[start..start + search_lines.len()];
+            let trimmed_match = window
                 .iter()
-                .map(|line| shift_indent(line, delta))
-                .collect();
+                .zip(search_lines.iter())
+                .all(|(a, b)| a.trim() == b.trim());
+            if trimmed_match {
+                tier3_hits.push(start);
+            }
+        }
+        if tier3_hits.len() == 1 || (!tier3_hits.is_empty() && search_lines.len() >= 3) {
+            let start = tier3_hits[0];
+            let window = &src_lines[start..start + search_lines.len()];
+            let adjusted = reindent_replace_lines(window, &search_lines, &replace_lines);
             return Ok(splice_lines(
                 &src_lines,
                 start,
@@ -525,8 +573,30 @@ fn apply_search_replace_buffer(
         }
     }
 
-    // Tier 4: Small-file complete-module replacement fallback (when existing file <= 90 lines
-    // and REPLACE is a complete syntactically valid module replacing a starter stub)
+    // Tier 3.5: Unique Blank-Line & Pure-Comment-Insensitive Projection Match!
+    // Rescues 4B/9B models that omit or add a blank line or `#`/`//` comment inside a multi-line SEARCH block.
+    if let Some(patched) = try_apply_blank_comment_insensitive(
+        &src_lines,
+        &search_lines,
+        &replace_lines,
+        file_path,
+        trailing_newline,
+    ) {
+        return Ok(patched);
+    }
+
+    // Tier 3.8: Unique Outer-Anchor (>=0.88) + Mean (>=0.82) Levenshtein Fuzzy Match + 0-ms AST Syntax Gate!
+    if let Some(patched) = try_apply_fuzzy_anchored_match(
+        &src_lines,
+        &search_lines,
+        &replace_lines,
+        file_path,
+        trailing_newline,
+    ) {
+        return Ok(patched);
+    }
+
+    // Tier 4: Small-file complete-module replacement fallback
     if src_lines.len() <= 90
         && replace_lines.len() >= 3
         && (replace.contains("pub fn ")
@@ -542,16 +612,237 @@ fn apply_search_replace_buffer(
         return Ok(out);
     }
 
+    // Emit closest verbatim lines on disk so Turn 1 never guesses blind!
+    if let Some((best_start, best_end, snippet)) =
+        find_closest_anchor_window(&src_lines, &search_lines)
+    {
+        bail!(
+            "failed to match SEARCH block in '{file_path}'. Closest verbatim lines on disk (L{}-L{}):\n{}",
+            best_start + 1,
+            best_end,
+            snippet
+        );
+    }
+
     bail!("failed to match SEARCH block in '{file_path}'")
+}
+
+fn is_pure_comment_or_blank(line: &str, file_path: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if file_path.ends_with(".py") || file_path.ends_with(".pyi") || file_path.ends_with(".sh") {
+        t.starts_with('#')
+    } else {
+        t.starts_with("//")
+    }
+}
+
+fn try_apply_blank_comment_insensitive(
+    src_lines: &[&str],
+    search_lines: &[&str],
+    replace_lines: &[&str],
+    file_path: &str,
+    trailing_newline: bool,
+) -> Option<String> {
+    let proj_search: Vec<&str> = search_lines
+        .iter()
+        .filter(|l| !is_pure_comment_or_blank(l, file_path))
+        .map(|l| l.trim())
+        .collect();
+    if proj_search.len() < 2 {
+        return None;
+    }
+    let proj_src: Vec<(usize, &str)> = src_lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| !is_pure_comment_or_blank(l, file_path))
+        .map(|(idx, l)| (idx, l.trim()))
+        .collect();
+    if proj_search.len() > proj_src.len() {
+        return None;
+    }
+
+    let mut matches = Vec::new();
+    for p_start in 0..=(proj_src.len() - proj_search.len()) {
+        let ok = proj_src[p_start..p_start + proj_search.len()]
+            .iter()
+            .zip(proj_search.iter())
+            .all(|((_, a), b)| a == b);
+        if ok {
+            let orig_start = proj_src[p_start].0;
+            let orig_end = proj_src[p_start + proj_search.len() - 1].0;
+            matches.push((orig_start, orig_end));
+        }
+    }
+    // Require strict uniqueness so we never mutate an unintended duplicate block!
+    if matches.len() != 1 {
+        return None;
+    }
+    let (orig_start, orig_end) = matches[0];
+    let remove_len = orig_end + 1 - orig_start;
+    let window = &src_lines[orig_start..orig_start + remove_len];
+    let adjusted = reindent_replace_lines(window, search_lines, replace_lines);
+    let candidate = splice_lines(
+        src_lines,
+        orig_start,
+        remove_len,
+        &adjusted,
+        trailing_newline,
+    );
+    if crate::syntax::validate_file_syntax(file_path, &candidate).is_empty() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn normalized_line_similarity(a: &str, b: &str) -> f64 {
+    let at = a.trim();
+    let bt = b.trim();
+    if at == bt {
+        return 1.0;
+    }
+    if at.is_empty() || bt.is_empty() {
+        return 0.0;
+    }
+    let ac: Vec<char> = at.chars().collect();
+    let bc: Vec<char> = bt.chars().collect();
+    let max_len = ac.len().max(bc.len());
+    if max_len > 220 {
+        return 0.0;
+    }
+    let mut prev: Vec<usize> = (0..=bc.len()).collect();
+    let mut curr = vec![0usize; bc.len() + 1];
+    for (i, &ca) in ac.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in bc.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    1.0 - (prev[bc.len()] as f64 / max_len as f64)
+}
+
+fn try_apply_fuzzy_anchored_match(
+    src_lines: &[&str],
+    search_lines: &[&str],
+    replace_lines: &[&str],
+    file_path: &str,
+    trailing_newline: bool,
+) -> Option<String> {
+    let s_nonempty: Vec<&str> = search_lines
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if s_nonempty.len() < 3 || search_lines.len() > src_lines.len() {
+        return None;
+    }
+    let first_s = s_nonempty[0];
+    let last_s = *s_nonempty.last()?;
+    let w_len = search_lines.len();
+
+    let mut best_score = 0.0f64;
+    let mut second_best = 0.0f64;
+    let mut best_start = None;
+
+    for start in 0..=(src_lines.len() - w_len) {
+        let win = &src_lines[start..start + w_len];
+        let first_win = win.iter().map(|l| l.trim()).find(|l| !l.is_empty())?;
+        if normalized_line_similarity(first_win, first_s) < 0.88 {
+            continue;
+        }
+        let Some(last_win) = win.iter().rev().map(|l| l.trim()).find(|l| !l.is_empty()) else {
+            continue;
+        };
+        if normalized_line_similarity(last_win, last_s) < 0.88 {
+            continue;
+        }
+        let mut sum = 0.0;
+        for (a, b) in win.iter().zip(search_lines.iter()) {
+            if a.trim().is_empty() && b.trim().is_empty() {
+                sum += 1.0;
+            } else {
+                sum += normalized_line_similarity(a, b);
+            }
+        }
+        let mean = sum / (w_len as f64);
+        if mean > best_score {
+            second_best = best_score;
+            best_score = mean;
+            best_start = Some(start);
+        } else if mean > second_best {
+            second_best = mean;
+        }
+    }
+
+    let start = best_start?;
+    if best_score < 0.84 || (best_score - second_best) < 0.08 {
+        return None;
+    }
+    let window = &src_lines[start..start + w_len];
+    let adjusted = reindent_replace_lines(window, search_lines, replace_lines);
+    let candidate = splice_lines(src_lines, start, w_len, &adjusted, trailing_newline);
+    if crate::syntax::validate_file_syntax(file_path, &candidate).is_empty() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn find_closest_anchor_window(
+    src_lines: &[&str],
+    search_lines: &[&str],
+) -> Option<(usize, usize, String)> {
+    if src_lines.is_empty() || search_lines.is_empty() {
+        return None;
+    }
+    let search_tokens: std::collections::HashSet<&str> = search_lines
+        .iter()
+        .flat_map(|l| l.split(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
+        .filter(|t| t.len() >= 3)
+        .collect();
+    if search_tokens.is_empty() {
+        return None;
+    }
+    let win_len = search_lines.len().clamp(4, 10).min(src_lines.len());
+    let mut best_hits = 0usize;
+    let mut best_start = 0usize;
+    for start in 0..=(src_lines.len() - win_len) {
+        let mut hits = 0usize;
+        for line in &src_lines[start..start + win_len] {
+            for tok in line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                if search_tokens.contains(tok) {
+                    hits += 1;
+                }
+            }
+        }
+        if hits > best_hits {
+            best_hits = hits;
+            best_start = start;
+        }
+    }
+    if best_hits == 0 {
+        return None;
+    }
+    let end = (best_start + win_len).min(src_lines.len());
+    let snippet = src_lines[best_start..end].join("\n");
+    Some((best_start, end, snippet))
 }
 
 fn is_elision_marker_line(line: &str) -> bool {
     let t = line.trim();
     t.starts_with("// ... [elided")
         || t.starts_with("# ... [elided")
+        || t.starts_with("// ... existing")
+        || t.starts_with("# ... existing")
         || t == "// ..."
         || t == "# ..."
         || t == "/* ... */"
+        || t == "..."
 }
 
 fn split_on_elision_markers(block: &str) -> (Vec<String>, usize) {
@@ -681,12 +972,46 @@ fn apply_udiff_hunk_buffer(source: &str, file_path: &str, hunk: &[DiffLine]) -> 
     bail!("could not locate unified diff anchor lines in '{file_path}'")
 }
 
-fn first_non_empty_indent(lines: &[&str]) -> usize {
+fn leading_indent_str<'a>(lines: &[&'a str]) -> &'a str {
     lines
         .iter()
         .find(|l| !l.trim().is_empty())
-        .map(|l| l.len() - l.trim_start_matches(' ').len())
-        .unwrap_or(0)
+        .map(|l| {
+            let non_ws = l.trim_start_matches([' ', '\t']);
+            &l[..l.len() - non_ws.len()]
+        })
+        .unwrap_or("")
+}
+
+fn reindent_replace_lines(
+    src_window: &[&str],
+    search_lines: &[&str],
+    replace_lines: &[&str],
+) -> Vec<String> {
+    let target_prefix = leading_indent_str(src_window);
+    let search_prefix = leading_indent_str(search_lines);
+    if target_prefix == search_prefix {
+        return replace_lines.iter().map(|s| (*s).to_string()).collect();
+    }
+    if target_prefix.contains('\t') || search_prefix.contains('\t') {
+        return replace_lines
+            .iter()
+            .map(|line| {
+                if line.trim().is_empty() {
+                    String::new()
+                } else if let Some(rest) = line.strip_prefix(search_prefix) {
+                    format!("{target_prefix}{rest}")
+                } else {
+                    format!("{target_prefix}{}", line.trim_start_matches([' ', '\t']))
+                }
+            })
+            .collect();
+    }
+    let delta = target_prefix.len() as isize - search_prefix.len() as isize;
+    replace_lines
+        .iter()
+        .map(|line| shift_indent(line, delta))
+        .collect()
 }
 
 fn shift_indent(line: &str, delta: isize) -> String {
@@ -792,4 +1117,119 @@ pub fn commit_patch_set_to_disk(worktree_root: &Path, patch: &AppliedPatchSet) -
             .with_context(|| format!("failed writing patched file {}", dest.display()))?;
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnifiedPatchHunk {
+    pub index: usize,
+    pub file_path: String,
+    pub header: String,
+    pub raw_text: String,
+    pub lines: Vec<DiffLine>,
+    pub staged: bool,
+}
+
+/// Parses a multi-file unified diff string into addressable `UnifiedPatchHunk` entries for per-hunk TUI staging.
+pub fn parse_unified_diff_hunks(unified_diff: &str) -> Vec<UnifiedPatchHunk> {
+    let lines: Vec<&str> = unified_diff.lines().collect();
+    let mut hunks = Vec::new();
+    let mut current_file = String::new();
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let line = lines[i];
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            let path = rest.split_whitespace().next().unwrap_or("");
+            if path != "/dev/null" {
+                current_file = normalize_rel_path(path);
+            }
+            i += 1;
+            continue;
+        }
+        if line.starts_with("--- ") {
+            i += 1;
+            continue;
+        }
+        if line.starts_with("@@") {
+            let header = line.to_string();
+            let mut raw_lines = vec![line];
+            let mut diff_lines = Vec::new();
+            i += 1;
+            while i < lines.len() {
+                let hl = lines[i];
+                if hl.starts_with("@@") || hl.starts_with("--- ") || hl.starts_with("+++ ") {
+                    break;
+                }
+                if hl.starts_with("\\ No newline") {
+                    i += 1;
+                    continue;
+                }
+                raw_lines.push(hl);
+                if let Some(added) = hl.strip_prefix('+') {
+                    diff_lines.push(DiffLine::Add(added.to_string()));
+                } else if let Some(removed) = hl.strip_prefix('-') {
+                    diff_lines.push(DiffLine::Remove(removed.to_string()));
+                } else if let Some(ctx) = hl.strip_prefix(' ') {
+                    diff_lines.push(DiffLine::Context(ctx.to_string()));
+                } else if hl.is_empty() {
+                    diff_lines.push(DiffLine::Context(String::new()));
+                }
+                i += 1;
+            }
+            if !current_file.is_empty() && !diff_lines.is_empty() {
+                let idx = hunks.len();
+                hunks.push(UnifiedPatchHunk {
+                    index: idx,
+                    file_path: current_file.clone(),
+                    header,
+                    raw_text: raw_lines.join("\n"),
+                    lines: diff_lines,
+                    staged: true,
+                });
+            }
+            continue;
+        }
+        i += 1;
+    }
+    hunks
+}
+
+/// Applies only the selected subset of `UnifiedPatchHunk`s onto `repo_root` buffers, returning
+/// `(patched_files, rejected_hunks_diff)` so unchecked hunks become negative Dream training diffs!
+pub fn stage_selected_unified_hunks(
+    repo_root: &Path,
+    all_hunks: &[UnifiedPatchHunk],
+    selected_indices: &[usize],
+) -> Result<(BTreeMap<String, String>, String)> {
+    let selected_set: std::collections::HashSet<usize> = selected_indices.iter().copied().collect();
+    let mut buffers: BTreeMap<String, String> = BTreeMap::new();
+    let mut rejected_diff = String::new();
+
+    for hunk in all_hunks {
+        if !selected_set.contains(&hunk.index) {
+            rejected_diff.push_str(&format!(
+                "--- a/{0}\n+++ b/{0}\n{1}\n",
+                hunk.file_path, hunk.raw_text
+            ));
+            continue;
+        }
+        let rel = &hunk.file_path;
+        if rel.contains("..") || Path::new(rel).is_absolute() {
+            bail!("unsafe hunk path: {rel}");
+        }
+        if !buffers.contains_key(rel) {
+            let full = repo_root.join(rel);
+            let existing = if full.exists() {
+                std::fs::read_to_string(&full)?
+            } else {
+                String::new()
+            };
+            buffers.insert(rel.clone(), existing);
+        }
+        let cur = buffers.get(rel).map(String::as_str).unwrap_or("");
+        let updated = apply_udiff_hunk_buffer(cur, rel, &hunk.lines)?;
+        buffers.insert(rel.clone(), updated);
+    }
+
+    Ok((buffers, rejected_diff))
 }

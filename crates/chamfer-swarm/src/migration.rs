@@ -343,23 +343,41 @@ pub async fn run_checkpointed_migration(
             }
         }
 
-        // Extract ONLY public signatures from already-migrated upstream modules (0 body bloat!)
+        // Extract ONLY public signatures from `src/lib.rs` AND all sibling crate modules (completed or starter!)
+        // so downstream waves (`encrypt.rs`) always know exact `use crate::<mod>::<item>` paths (`E0425` fix)!
         let mut upstream_sigs = String::new();
-        if !completed_targets.is_empty()
-            && let Ok(idx_now) = RepoIndex::build(repo_root)
-        {
+        if let Ok(idx_now) = RepoIndex::build(repo_root) {
+            let mut sig_files: Vec<String> = Vec::new();
+            if repo_root.join("src/lib.rs").is_file() && target_file != "src/lib.rs" {
+                sig_files.push("src/lib.rs".into());
+            }
+            for s in &plan.steps {
+                if s.target_file != target_file && !sig_files.contains(&s.target_file) {
+                    sig_files.push(s.target_file.clone());
+                }
+            }
             for done_rel in &completed_targets {
-                if let Some(info) = idx_now.files.get(done_rel)
+                if done_rel != &target_file && !sig_files.contains(done_rel) {
+                    sig_files.push(done_rel.clone());
+                }
+            }
+            for sib_rel in sig_files.into_iter().take(8) {
+                if let Some(info) = idx_now.files.get(&sib_rel)
                     && !info.definitions.is_empty()
                 {
-                    let mod_stem = Path::new(done_rel)
+                    let mod_stem = Path::new(&sib_rel)
                         .file_stem()
                         .unwrap_or_default()
                         .to_string_lossy();
+                    let mod_path = if sib_rel == "src/lib.rs" {
+                        "crate".to_string()
+                    } else {
+                        format!("crate::{mod_stem}")
+                    };
                     upstream_sigs.push_str(&format!(
-                        "// MIGRATED UPSTREAM MODULE `crate::{mod_stem}` ({done_rel}):\n"
+                        "// CRATE MODULE INTERFACE `{mod_path}` ({sib_rel}):\n"
                     ));
-                    for d in &info.definitions {
+                    for d in info.definitions.iter().take(20) {
                         upstream_sigs.push_str(&format!("{};\n", d.signature));
                     }
                 }
@@ -463,6 +481,30 @@ Implement the complete `{target_file}` module cleanly.",
         peak_single_step_input_tokens = peak_single_step_input_tokens.max(step_in);
         cumulative_tokens.accumulate(&res.receipt.tokens);
         last_verification = res.receipt.verification.clone();
+
+        // If the agent produced a syntax-clean, `0-unsafe`, stub-free implementation in its worktree
+        // that compiled cleanly (only failing a runtime test assertion, like `leftpad`), copy it onto `repo_root`
+        // so `compile_pass` isn't wiped back to `unimplemented!()` when the worktree is removed!
+        if res.receipt.status != "passed" {
+            let wt_target = res.worktree.path.join(&target_file);
+            if let Ok(wt_src) = std::fs::read_to_string(&wt_target) {
+                let wt_unsafe = plan.forbid_unsafe && contains_rust_unsafe_keyword(&wt_src);
+                let wt_has_stub = wt_src.contains("unimplemented!(");
+                let compiled_ok = res
+                    .receipt
+                    .verification
+                    .distilled_failure
+                    .as_deref()
+                    .is_none_or(|d| !d.contains("error[E") && !d.contains("could not compile"));
+                if !wt_unsafe
+                    && !wt_has_stub
+                    && compiled_ok
+                    && chamfer_patch::validate_file_syntax(&target_file, &wt_src).is_empty()
+                {
+                    let _ = std::fs::write(repo_root.join(&target_file), wt_src);
+                }
+            }
+        }
 
         // Check `0 unsafe` invariant on the written target file
         let target_src = std::fs::read_to_string(repo_root.join(&target_file)).unwrap_or_default();

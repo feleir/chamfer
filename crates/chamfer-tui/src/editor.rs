@@ -106,7 +106,22 @@ pub const SLASH_COMMANDS: &[(&str, &str, bool)] = &[
     ),
     (
         "/dream",
-        "Run background NREM Dream rule consolidation pass",
+        "Run background Dream consolidation & refresh Repo Intelligence Scorecard ([d])",
+        false,
+    ),
+    (
+        "/boost",
+        "Toggle Best-of-N parallel candidate sampling on continuous-batching local AI",
+        false,
+    ),
+    (
+        "/review",
+        "Run $0 air-gapped local AI + AST pre-commit bug/invariant review on working diff",
+        false,
+    ),
+    (
+        "/doctor",
+        "Run 6-point hardware, Metal/VRAM, sandbox, embedder, and Dream health probe",
         false,
     ),
     (

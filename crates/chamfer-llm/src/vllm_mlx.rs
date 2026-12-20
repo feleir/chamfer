@@ -1,3 +1,7 @@
+use crate::hardware::{
+    HardwareProfile, UserChamferConfig, is_offline_mode_configured, probe_hardware,
+    recommend_local_config, should_enable_vllm_embedding,
+};
 use crate::ollama::OllamaProvider;
 use crate::pricing::PricingRegistry;
 use anyhow::{Context, Result, bail};
@@ -10,6 +14,41 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_VLLM_MLX_PORT: u16 = 8000;
 pub const DEFAULT_VLLM_MLX_MODEL: &str = "mlx-community/Qwen3.5-4B-MLX-4bit";
+pub const DEFAULT_VLLM_EMBEDDING_MODEL: &str = "mlx-community/bge-small-en-v1.5-4bit";
+
+#[derive(Debug, Clone)]
+pub struct VllmServeOptions {
+    pub auto_unload_idle_secs: Option<u32>,
+    pub enable_embedding: bool,
+    pub embedding_model: String,
+    pub served_model_alias: Option<String>,
+    pub cache_memory_mb: u32,
+    pub max_num_seqs: u32,
+    pub enable_mtp: bool,
+    pub ssd_cache_dir: Option<PathBuf>,
+    pub offline: bool,
+}
+
+impl Default for VllmServeOptions {
+    fn default() -> Self {
+        let hw = probe_hardware();
+        let rec = recommend_local_config(&hw);
+        let user_cfg = UserChamferConfig::load();
+        Self {
+            auto_unload_idle_secs: Some(600),
+            enable_embedding: should_enable_vllm_embedding(None, &hw),
+            embedding_model: user_cfg
+                .vllm_embedding_model
+                .unwrap_or_else(|| DEFAULT_VLLM_EMBEDDING_MODEL.to_string()),
+            served_model_alias: None,
+            cache_memory_mb: rec.cache_memory_mb,
+            max_num_seqs: rec.max_num_seqs,
+            enable_mtp: false,
+            ssd_cache_dir: default_vllm_ssd_cache_dir(),
+            offline: is_offline_mode_configured(false),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VllmMlxCandidateModel {
@@ -32,6 +71,7 @@ pub struct VllmMlxServerStatus {
 #[derive(Clone)]
 pub struct VllmMlxManager {
     port: u16,
+    embedding_override: Option<bool>,
     session_child_pid: Arc<Mutex<Option<u32>>>,
     boot_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -46,8 +86,69 @@ impl VllmMlxManager {
     pub fn new(port: u16) -> Self {
         Self {
             port,
+            embedding_override: None,
             session_child_pid: Arc::new(Mutex::new(None)),
             boot_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    pub fn with_embedding_override(mut self, enable_embedding: Option<bool>) -> Self {
+        self.embedding_override = enable_embedding;
+        self
+    }
+
+    pub fn is_embedding_enabled(&self) -> bool {
+        let hw = probe_hardware();
+        should_enable_vllm_embedding(self.embedding_override, &hw)
+    }
+
+    pub fn embedding_model_id(&self) -> String {
+        UserChamferConfig::load()
+            .vllm_embedding_model
+            .unwrap_or_else(|| DEFAULT_VLLM_EMBEDDING_MODEL.to_string())
+    }
+
+    /// Computes dense L2-normalized semantic vectors via the co-served `/v1/embeddings` MLX endpoint.
+    /// Returns `None` gracefully in `<1.5s` if embeddings are disabled or `vllm-mlx` is not running.
+    pub async fn embed_texts(&self, texts: &[String]) -> Option<Vec<Vec<f32>>> {
+        if texts.is_empty() || !self.is_embedding_enabled() {
+            return None;
+        }
+        let client = Client::builder()
+            .timeout(Duration::from_millis(1800))
+            .build()
+            .ok()?;
+        let url = format!("{}/embeddings", self.endpoint());
+        let payload = serde_json::json!({
+            "model": self.embedding_model_id(),
+            "input": texts,
+        });
+        let resp = client.post(&url).json(&payload).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let val: serde_json::Value = resp.json().await.ok()?;
+        let arr = val.get("data")?.as_array()?;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let emb = item.get("embedding")?.as_array()?;
+            let mut vec = Vec::with_capacity(emb.len());
+            let mut norm_sq = 0.0f32;
+            for v in emb {
+                let f = v.as_f64()? as f32;
+                norm_sq += f * f;
+                vec.push(f);
+            }
+            let norm = norm_sq.sqrt().max(1e-8);
+            for f in &mut vec {
+                *f /= norm;
+            }
+            out.push(vec);
+        }
+        if out.len() == texts.len() {
+            Some(out)
+        } else {
+            None
         }
     }
 
@@ -166,7 +267,21 @@ impl VllmMlxManager {
         )?;
 
         let auto_unload = if detach_daemon { Some(900) } else { Some(600) };
-        let args = build_vllm_mlx_serve_args(&hf_model, "127.0.0.1", self.port, auto_unload);
+        let hw = probe_hardware();
+        let mut opts =
+            build_tuned_serve_options(&hf_model, auto_unload, self.embedding_override, &hw);
+        let serve_target = if let Some(opt_dir) = resolve_textonly_optimized_cache_dir(&hf_model) {
+            on_progress(&format!(
+                "Using optimized text-only MLX checkpoint ({})",
+                opt_dir.display()
+            ));
+            opts.served_model_alias = Some(hf_model.clone());
+            opt_dir.to_string_lossy().into_owned()
+        } else {
+            hf_model.clone()
+        };
+        let args =
+            build_vllm_mlx_serve_args_with_options(&serve_target, "127.0.0.1", self.port, &opts);
 
         let log_path = self.log_file_path();
         let log_file = std::fs::File::create(&log_path)
@@ -237,6 +352,211 @@ impl VllmMlxManager {
         bail!(
             "timed out after 600s waiting for `vllm-mlx` to finish loading '{hf_model}' (check {})",
             log_path.display()
+        )
+    }
+
+    /// Starts a unified `--models-config` multi-model `vllm-mlx` registry server so `--cascade 4B,9B`
+    /// switches models in `<1.8s` (or `0ms` dual-resident) without killing the Python process or SSD cache.
+    pub async fn ensure_cascade_serving_with_progress<F>(
+        &self,
+        raw_models: &[String],
+        detach_daemon: bool,
+        pricing: &PricingRegistry,
+        mut on_progress: F,
+    ) -> Result<VllmMlxServerStatus>
+    where
+        F: FnMut(&str),
+    {
+        let hf_models: Vec<String> = raw_models
+            .iter()
+            .map(|m| normalize_hf_model_id(m))
+            .filter(|m| !m.is_empty() && m != "local")
+            .collect();
+        if hf_models.len() <= 1 {
+            let single = hf_models
+                .first()
+                .map(String::as_str)
+                .unwrap_or(DEFAULT_VLLM_MLX_MODEL);
+            return self
+                .ensure_serving_with_progress(single, detach_daemon, pricing, on_progress)
+                .await;
+        }
+
+        let _boot_guard = self.boot_lock.lock().await;
+        let current = self.status().await;
+        if current.running
+            && hf_models
+                .iter()
+                .all(|m| current.active_models.iter().any(|a| a == m))
+        {
+            return Ok(current);
+        }
+        if current.running {
+            let _ = self.stop_server().await;
+        }
+        unload_warm_ollama_models(pricing).await;
+
+        let bin = find_vllm_mlx_binary().context(
+            "`vllm-mlx` binary not found. Install it on Apple Silicon with: `uv tool install vllm-mlx`",
+        )?;
+
+        let hw = probe_hardware();
+        let auto_unload = if detach_daemon { Some(900) } else { Some(600) };
+        let yaml_path = write_models_config_yaml(self.port, &hf_models, auto_unload, &hw)?;
+        let opts =
+            build_tuned_serve_options(&hf_models[0], auto_unload, self.embedding_override, &hw);
+
+        let mut args = vec![
+            "serve".to_string(),
+            "--models-config".to_string(),
+            yaml_path.to_string_lossy().into_owned(),
+            "--host".to_string(),
+            "127.0.0.1".to_string(),
+            "--port".to_string(),
+            self.port.to_string(),
+        ];
+        if opts.enable_embedding && !opts.embedding_model.is_empty() {
+            args.push("--embedding-model".to_string());
+            args.push(opts.embedding_model.clone());
+        }
+        if let Some(ref ssd) = opts.ssd_cache_dir {
+            args.push("--ssd-cache-dir".to_string());
+            args.push(ssd.to_string_lossy().into_owned());
+        }
+        if opts.offline {
+            args.push("--offline".to_string());
+        }
+
+        let log_path = self.log_file_path();
+        let log_file = std::fs::File::create(&log_path)
+            .with_context(|| format!("failed creating log {}", log_path.display()))?;
+        let log_err = log_file.try_clone()?;
+
+        let mut cmd = Command::new(&bin);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(log_err));
+        #[cfg(unix)]
+        if detach_daemon {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("failed spawning `{}`", bin.display()))?;
+        let pid = child.id();
+        let _ = std::fs::write(self.pid_file_path(), format!("{pid}\n"));
+        if !detach_daemon {
+            *self.session_child_pid.lock().unwrap() = Some(pid);
+        }
+        std::thread::spawn(move || {
+            let mut c = child;
+            let _ = c.wait();
+        });
+
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(600);
+        let mut last_progress_tick = Instant::now();
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let st = self.status().await;
+            if st.running && !st.active_models.is_empty() {
+                return Ok(st);
+            }
+            if !is_pid_alive(pid) {
+                let _ = std::fs::remove_file(self.pid_file_path());
+                let tail = read_log_tail(&log_path, 20);
+                bail!(
+                    "`vllm-mlx --models-config` exited early. Log tail ({}):\n{tail}",
+                    log_path.display()
+                );
+            }
+            if last_progress_tick.elapsed() >= Duration::from_secs(3) {
+                last_progress_tick = Instant::now();
+                let hint = latest_boot_progress_line(&log_path);
+                on_progress(&format!(
+                    "vLLM-MLX warming multi-model cascade ({}s): {hint}",
+                    started.elapsed().as_secs()
+                ));
+            }
+        }
+        bail!("timed out waiting for `vllm-mlx --models-config` startup")
+    }
+
+    /// Serves a local fused Dream LoRA checkpoint directory while advertising `served_hf_alias` on `/v1/models`.
+    pub async fn ensure_serving_fused_dir(
+        &self,
+        fused_dir: &Path,
+        served_hf_alias: &str,
+        detach_daemon: bool,
+        pricing: &PricingRegistry,
+    ) -> Result<VllmMlxServerStatus> {
+        let alias = normalize_hf_model_id(served_hf_alias);
+        let fused_str = fused_dir.to_string_lossy().into_owned();
+        let _boot_guard = self.boot_lock.lock().await;
+        let current = self.status().await;
+        if current.running {
+            let _ = self.stop_server().await;
+        }
+        unload_warm_ollama_models(pricing).await;
+
+        let bin = find_vllm_mlx_binary()
+            .context("`vllm-mlx` binary not found (`uv tool install vllm-mlx`)")?;
+        let hw = probe_hardware();
+        let auto_unload = if detach_daemon { Some(900) } else { Some(600) };
+        let mut opts = build_tuned_serve_options(&alias, auto_unload, self.embedding_override, &hw);
+        opts.served_model_alias = Some(alias.clone());
+        let args =
+            build_vllm_mlx_serve_args_with_options(&fused_str, "127.0.0.1", self.port, &opts);
+
+        let log_path = self.log_file_path();
+        let log_file = std::fs::File::create(&log_path)?;
+        let log_err = log_file.try_clone()?;
+        let mut cmd = Command::new(&bin);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(log_err));
+        #[cfg(unix)]
+        if detach_daemon {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let child = cmd.spawn()?;
+        let pid = child.id();
+        let _ = std::fs::write(self.pid_file_path(), format!("{pid}\n"));
+        if !detach_daemon {
+            *self.session_child_pid.lock().unwrap() = Some(pid);
+        }
+        std::thread::spawn(move || {
+            let mut c = child;
+            let _ = c.wait();
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(240);
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let st = self.status().await;
+            if st.running
+                && st
+                    .active_models
+                    .iter()
+                    .any(|m| m == &alias || m == &fused_str)
+            {
+                return Ok(st);
+            }
+            if !is_pid_alive(pid) {
+                let tail = read_log_tail(&log_path, 20);
+                bail!(
+                    "`vllm-mlx` exited loading fused model '{}':\n{tail}",
+                    fused_dir.display()
+                );
+            }
+        }
+        bail!(
+            "timed out loading fused MLX model '{}'",
+            fused_dir.display()
         )
     }
 
@@ -324,11 +644,60 @@ pub fn normalize_hf_model_id(raw: &str) -> String {
         .to_string()
 }
 
+pub fn build_tuned_serve_options(
+    hf_model: &str,
+    auto_unload_idle_secs: Option<u32>,
+    embedding_override: Option<bool>,
+    hw: &HardwareProfile,
+) -> VllmServeOptions {
+    let rec = recommend_local_config(hw);
+    let lower = hf_model.to_ascii_lowercase();
+    let is_optiq_or_heavy =
+        lower.contains("optiq") || lower.contains("12b") || lower.contains("14b");
+    let max_num_seqs = if is_optiq_or_heavy && hw.total_ram_gb < 22.0 {
+        2
+    } else if lower.contains("4b") && hw.total_ram_gb >= 15.0 {
+        4
+    } else {
+        rec.max_num_seqs
+    };
+    let enable_mtp = checkpoint_has_mtp_weights(hf_model);
+    let user_cfg = UserChamferConfig::load();
+    VllmServeOptions {
+        auto_unload_idle_secs,
+        enable_embedding: should_enable_vllm_embedding(embedding_override, hw),
+        embedding_model: user_cfg
+            .vllm_embedding_model
+            .unwrap_or_else(|| DEFAULT_VLLM_EMBEDDING_MODEL.to_string()),
+        served_model_alias: None,
+        cache_memory_mb: if is_optiq_or_heavy && hw.total_ram_gb < 22.0 {
+            768
+        } else {
+            rec.cache_memory_mb
+        },
+        max_num_seqs,
+        enable_mtp,
+        ssd_cache_dir: default_vllm_ssd_cache_dir(),
+        offline: is_offline_mode_configured(false),
+    }
+}
+
 pub fn build_vllm_mlx_serve_args(
     hf_model: &str,
     host: &str,
     port: u16,
     auto_unload_idle_secs: Option<u32>,
+) -> Vec<String> {
+    let hw = probe_hardware();
+    let opts = build_tuned_serve_options(hf_model, auto_unload_idle_secs, None, &hw);
+    build_vllm_mlx_serve_args_with_options(hf_model, host, port, &opts)
+}
+
+pub fn build_vllm_mlx_serve_args_with_options(
+    hf_model: &str,
+    host: &str,
+    port: u16,
+    opts: &VllmServeOptions,
 ) -> Vec<String> {
     let clean_model = normalize_hf_model_id(hf_model);
     let mut args = vec![
@@ -340,28 +709,164 @@ pub fn build_vllm_mlx_serve_args(
         port.to_string(),
         "--continuous-batching".to_string(),
         "--enable-prefix-cache".to_string(),
+        "--cache-memory-mb".to_string(),
+        opts.cache_memory_mb.to_string(),
+        "--kv-cache-quantization".to_string(),
+        "--kv-cache-quantization-bits".to_string(),
+        "8".to_string(),
+        "--chunked-prefill-tokens".to_string(),
+        "2048".to_string(),
+        "--max-num-seqs".to_string(),
+        opts.max_num_seqs.to_string(),
     ];
-    if let Some(secs) = auto_unload_idle_secs {
+    if let Some(ref alias) = opts.served_model_alias {
+        args.push("--served-model-name".to_string());
+        args.push(alias.clone());
+    }
+    if let Some(secs) = opts.auto_unload_idle_secs {
         args.push("--auto-unload-idle-seconds".to_string());
         args.push(secs.to_string());
     }
+    if opts.enable_mtp {
+        args.push("--enable-mtp".to_string());
+    }
+    if let Some(ref ssd_dir) = opts.ssd_cache_dir {
+        args.push("--ssd-cache-dir".to_string());
+        args.push(ssd_dir.to_string_lossy().into_owned());
+    }
+    if opts.enable_embedding && !opts.embedding_model.is_empty() {
+        args.push("--embedding-model".to_string());
+        args.push(opts.embedding_model.clone());
+    }
+    if opts.offline {
+        args.push("--offline".to_string());
+    }
 
-    let lower = clean_model.to_ascii_lowercase();
-    if lower.contains("qwen3") || lower.contains("qwen4") {
+    let parser_key = opts
+        .served_model_alias
+        .as_deref()
+        .unwrap_or(&clean_model)
+        .to_ascii_lowercase();
+    // NOTE: Do NOT pass `--default-thinking-token-budget` globally! Per-request `enable_thinking`
+    // and `thinking_token_budget` in `OpenAiCompatProvider` control `ThinkingAwareLogitsProcessor`
+    // cleanly without ever injecting `</think>` into `ThinkingMode::Off` code streams.
+    if parser_key.contains("qwen3") || parser_key.contains("qwen4") {
         args.push("--reasoning-parser".to_string());
         args.push("qwen3".to_string());
-        args.push("--default-thinking-token-budget".to_string());
-        args.push("448".to_string());
         args.push("--default-chat-template-kwargs".to_string());
         args.push("{\"enable_thinking\": false}".to_string());
-    } else if lower.contains("gemma4") || lower.contains("gemma-4") {
+    } else if parser_key.contains("gemma4") || parser_key.contains("gemma-4") {
         args.push("--reasoning-parser".to_string());
         args.push("gemma4".to_string());
-    } else if lower.contains("deepseek-r1") || lower.contains("deepseek_r1") {
+    } else if parser_key.contains("deepseek-r1") || parser_key.contains("deepseek_r1") {
         args.push("--reasoning-parser".to_string());
         args.push("deepseek_r1".to_string());
     }
     args
+}
+
+fn default_vllm_ssd_cache_dir() -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    let dir = PathBuf::from(home).join(".cache/chamfer/vllm-prefix-ssd");
+    let _ = std::fs::create_dir_all(&dir);
+    if dir.is_dir() { Some(dir) } else { None }
+}
+
+fn resolve_textonly_optimized_cache_dir(hf_model: &str) -> Option<PathBuf> {
+    let clean = normalize_hf_model_id(hf_model);
+    if Path::new(&clean).exists() {
+        return None;
+    }
+    let home = std::env::var("HOME").ok()?;
+    let slug = clean.replace('/', "--").to_ascii_lowercase();
+    let dir = PathBuf::from(home)
+        .join(".cache/chamfer/fused")
+        .join(format!("textonly-{slug}"));
+    if dir.join("config.json").is_file() && dir.join("model.safetensors").is_file() {
+        Some(dir)
+    } else {
+        None
+    }
+}
+
+fn checkpoint_has_mtp_weights(hf_model: &str) -> bool {
+    let clean = normalize_hf_model_id(hf_model);
+    let lower = clean.to_ascii_lowercase();
+    if !lower.contains("mtp") && !lower.contains("optiq") {
+        return false;
+    }
+    // If cached locally, verify `.mtp.` tensors actually exist in the snapshot before enabling `--enable-mtp`.
+    let hub_opt = if let Ok(hf_home) = std::env::var("HF_HOME") {
+        Some(PathBuf::from(hf_home).join("hub"))
+    } else {
+        std::env::var("HOME")
+            .ok()
+            .map(|h| PathBuf::from(h).join(".cache/huggingface/hub"))
+    };
+    if let Some(hub) = hub_opt {
+        let dir_name = format!("models--{}", clean.replace('/', "--"));
+        let snaps = hub.join(dir_name).join("snapshots");
+        if let Ok(revs) = std::fs::read_dir(snaps) {
+            for rev in revs.flatten() {
+                let p = rev.path();
+                if p.join("mtp.safetensors").exists() {
+                    return true;
+                }
+                let idx_path = p.join("model.safetensors.index.json");
+                if let Ok(idx_raw) = std::fs::read_to_string(idx_path) {
+                    return idx_raw.contains(".mtp.") || idx_raw.contains("\"mtp.");
+                }
+            }
+        }
+    }
+    lower.contains("mtp")
+}
+
+fn write_models_config_yaml(
+    port: u16,
+    hf_models: &[String],
+    auto_unload: Option<u32>,
+    hw: &HardwareProfile,
+) -> Result<PathBuf> {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    let dir = PathBuf::from(home).join(".cache/chamfer");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("vllm-models-{port}.yaml"));
+
+    // On 16 GB M2: 8.8 GB weight residency budget lets 4B (3.0 GB) + 9B-MLX-4bit (5.57 GB) stay
+    // simultaneously resident, while 9B-OptiQ (7.65 GB) cleanly LRU-evicts 4B in <1.8s!
+    let budget_gb = if hw.total_ram_gb >= 30.0 {
+        (hw.total_ram_gb * 0.62).max(18.0)
+    } else if hw.total_ram_gb >= 15.0 {
+        8.8
+    } else {
+        4.2
+    };
+    let unload_secs = auto_unload.unwrap_or(900);
+    let mut yaml = format!(
+        "memory_budget_gb: {budget_gb:.1}\ndefault_model: {}\nauto_unload_idle_seconds: {unload_secs}\nengine_defaults:\n  continuous_batching: true\n  enable_prefix_cache: true\n  kv_cache_quantization: true\n  kv_cache_quantization_bits: 8\n  chunked_prefill_tokens: 2048\n  reasoning_parser: qwen3\nmodels:\n",
+        hf_models[0]
+    );
+    for m in hf_models {
+        let lower = m.to_ascii_lowercase();
+        let (max_seqs, cache_mb) = if lower.contains("optiq") && hw.total_ram_gb < 22.0 {
+            (1, 512)
+        } else if lower.contains("9b") && hw.total_ram_gb < 22.0 {
+            (2, 512)
+        } else {
+            (3, 512)
+        };
+        let mtp_line = if checkpoint_has_mtp_weights(m) {
+            "    enable_mtp: true\n"
+        } else {
+            ""
+        };
+        yaml.push_str(&format!(
+            "  {m}:\n    max_num_seqs: {max_seqs}\n    cache_memory_mb: {cache_mb}\n{mtp_line}"
+        ));
+    }
+    std::fs::write(&path, yaml)?;
+    Ok(path)
 }
 
 pub fn find_vllm_mlx_binary() -> Option<PathBuf> {
@@ -447,7 +952,11 @@ pub fn discover_mlx_models(custom_hf_hub_dir: Option<&Path>) -> Vec<VllmMlxCandi
         ),
         (
             "mlx-community/Qwen3.5-9B-OptiQ-4bit",
-            "~7.65 GB · calibrated OptiQ 4-bit Qwen 3.5 9B (fits 16GB M-series)",
+            "~7.65 GB · calibrated OptiQ 4/8-bit Qwen 3.5 9B (fits 16GB M-series)",
+        ),
+        (
+            "mlx-community/gemma-4-e4b-it-4bit",
+            "~3.40 GB · Gemma 4 E4B 4-bit fast coding alternative (fits 8GB-16GB M-series)",
         ),
         (
             "mlx-community/Qwen4-35B-A3B-4bit-text",

@@ -1,3 +1,11 @@
+pub mod lora;
+
+pub use lora::{
+    LoraPassOutcome, LoraTrainingPair, MIN_AUTO_LORA_CONTRASTIVE_PAIRS, MIN_AUTO_LORA_EPISODES,
+    export_verifiable_training_dataset, find_mlx_python_binary, fuse_text_only_mlx_checkpoint,
+    is_idle_ac_safe_for_background_lora, run_mlx_lora_post_training_pass,
+};
+
 use anyhow::Result;
 use chamfer_context::count_tokens;
 use chamfer_core::{
@@ -21,6 +29,12 @@ pub struct DreamConfig {
     pub max_rule_tokens_per_scope: u32,
     pub enable_rem_sandbox_replay: bool,
     pub max_rem_replays_per_cycle: usize,
+    #[serde(default = "default_true_bool")]
+    pub enable_pass4_lora_consolidation: bool,
+}
+
+fn default_true_bool() -> bool {
+    true
 }
 
 impl Default for DreamConfig {
@@ -30,6 +44,7 @@ impl Default for DreamConfig {
             max_rule_tokens_per_scope: DEFAULT_MAX_DREAM_RULE_TOKENS,
             enable_rem_sandbox_replay: true,
             max_rem_replays_per_cycle: 2,
+            enable_pass4_lora_consolidation: true,
         }
     }
 }
@@ -42,6 +57,7 @@ pub struct DreamCycleReport {
     pub repomap_priors_updated: usize,
     pub rem_replays_attempted: usize,
     pub model_profiles_upgraded: usize,
+    pub lora_adapter_promoted: Option<String>,
     pub estimated_future_token_delta: i32,
     pub journal_ids: Vec<String>,
 }
@@ -92,6 +108,27 @@ pub async fn run_dream_cycle(
 
     let ids: Vec<String> = episodes.iter().map(|e| e.id.clone()).collect();
     ledger.mark_episodes_consolidated(&ids)?;
+
+    // Pass 4: Idle AC-Gated Apple Silicon MLX Chunked-GatedDelta QLoRA + ORPO Weight Consolidation
+    // Fires automatically once >= 60 verified green episodes (or >= 30 contrastive pairs / rule saturation) accumulate!
+    if cfg.enable_pass4_lora_consolidation
+        && cfg.dreamer_model.starts_with("vllm/")
+        && let Ok(lora_out) = lora::run_mlx_lora_post_training_pass(
+            worktrees.repo_root(),
+            &ledger,
+            &cfg.dreamer_model,
+            8,
+            16,
+            160,
+            false,
+            None,
+            None,
+        )
+        .await
+        && lora_out.promoted
+    {
+        report.lora_adapter_promoted = lora_out.adapter_id;
+    }
 
     Ok(report)
 }
@@ -157,6 +194,7 @@ No markdown fences, no commentary.";
         num_ctx: 4096,
         max_output_tokens: Some(256),
         thinking: ThinkingMode::Off,
+        response_format: None,
     };
 
     let resp = llm.generate(req).await?;

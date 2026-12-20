@@ -11,10 +11,15 @@ use chamfer_core::{
     LedgerStore, LlmProvider, ModelPickerItem, SandboxBackend, SessionEvent, SpecContract,
     SwarmManifest, ThinkingMode, encode_ndjson,
 };
-use chamfer_dream::{DreamConfig, run_dream_cycle};
+use chamfer_dream::{
+    DreamConfig, export_verifiable_training_dataset, find_mlx_python_binary,
+    fuse_text_only_mlx_checkpoint, run_dream_cycle, run_mlx_lora_post_training_pass,
+};
 use chamfer_llm::{
-    DEFAULT_VLLM_MLX_MODEL, OllamaProvider, PricingRegistry, ProviderRouter, VllmMlxManager,
-    discover_mlx_models, find_vllm_mlx_binary, normalize_hf_model_id,
+    DEFAULT_VLLM_EMBEDDING_MODEL, DEFAULT_VLLM_MLX_MODEL, OllamaProvider, PricingRegistry,
+    ProviderRouter, UserChamferConfig, VllmMlxManager, discover_mlx_models, find_vllm_mlx_binary,
+    is_offline_mode_configured, normalize_hf_model_id, probe_hardware, recommend_local_config,
+    should_enable_vllm_embedding,
 };
 use chamfer_sandbox::{ContainerSandbox, NativeOsSandbox};
 use chamfer_swarm::{
@@ -71,6 +76,18 @@ struct Cli {
     #[arg(long)]
     no_auto_apply: bool,
 
+    /// Air-gapped compliance lock: block all non-loopback cloud LLM connections
+    #[arg(long, global = true)]
+    offline: bool,
+
+    /// Disable co-served local semantic embedding model (`bge-small-en-v1.5-4bit`) on `vllm-mlx`
+    #[arg(long, global = true)]
+    no_embedding_model: bool,
+
+    /// Enable Best-of-N parallel candidate sampling (`N=3`) on continuous-batching local AI
+    #[arg(long, global = true)]
+    boost: bool,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -94,7 +111,32 @@ enum Commands {
     /// Discover installed local Ollama models, cached Apple Silicon vLLM-MLX models, and configured cloud profiles
     Models,
 
-    /// Manage local Apple Silicon `vllm-mlx` continuous-batching server (`start <model>`, `stop`, `status`, `list`)
+    /// Auto-profile hardware (RAM/Metal/VRAM) and write tuned `~/.config/chamfer/config.toml`
+    Setup {
+        /// Apply recommended local configuration non-interactively
+        #[arg(long)]
+        auto: bool,
+        /// Disable co-served `vllm-mlx` semantic embedder in saved config
+        #[arg(long)]
+        disable_embedding: bool,
+    },
+
+    /// Run 6-point hardware, Metal/VRAM, kernel sandbox, co-served embedder, and Dream LoRA health scorecard
+    Doctor {
+        #[arg(long, value_enum, default_value_t = OutputFormat::Human)]
+        output: OutputFormat,
+    },
+
+    /// Run $0 air-gapped AST + local AI pre-commit bug & Dream-rule review on staged or working git diff
+    Review {
+        /// Review `git diff --cached` (staged changes) instead of unstaged working tree changes
+        #[arg(long)]
+        staged: bool,
+        #[arg(short, long)]
+        model: Option<String>,
+    },
+
+    /// Manage local Apple Silicon `vllm-mlx` continuous-batching server (`start <model>`, `stop`, `status`, `list`, `optimize`)
     Vllm {
         #[command(subcommand)]
         action: VllmAction,
@@ -307,6 +349,11 @@ enum VllmAction {
     Status,
     /// List locally cached Hugging Face MLX models and recommended 4-bit Apple Silicon coding models
     List,
+    /// Strip ~630-850 MB of unused BF16 vision weights from a Qwen3.5 MLX checkpoint into a fast text-only cache
+    Optimize {
+        #[arg(default_value = DEFAULT_VLLM_MLX_MODEL)]
+        model: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -441,6 +488,42 @@ enum DreamAction {
         #[arg(long, value_delimiter = ',')]
         files: Vec<String>,
     },
+    /// Show the longitudinal Repo Intelligence Growth Scorecard (`Pass@1` delta, rules, priors, LoRA weights)
+    Scorecard {
+        #[arg(long, value_enum, default_value_t = OutputFormat::Human)]
+        output: OutputFormat,
+    },
+    /// Export canonical same-prompt SFT + ORPO `SEARCH/REPLACE` preference pairs from verified ledger episodes
+    ExportDataset {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Run Apple Silicon Chunked-`GatedDeltaNet` MLX QLoRA + ORPO post-training (~5.0 GB RAM) & fuse 4-bit weights
+    TrainLora {
+        #[arg(short, long, default_value = DEFAULT_VLLM_MLX_MODEL)]
+        model: String,
+        /// Optional external JSONL dataset (defaults to exporting verified repo episodes from SQLite ledger)
+        #[arg(long)]
+        dataset: Option<PathBuf>,
+        #[arg(long, default_value_t = 8)]
+        rank: u32,
+        #[arg(long, default_value_t = 16)]
+        layers: u32,
+        #[arg(long, default_value_t = 160)]
+        iters: u32,
+        /// Optional Hugging Face repo ID (`feleir/chamfer-qwen3.5-4b-lora`) to package as a Tier-A open-source adapter
+        #[arg(long)]
+        tier_a_repo: Option<String>,
+    },
+    /// Fuse a Chamfer LoRA adapter (or strip dead vision weights) into a 4-bit text-only MLX checkpoint
+    FuseAdapter {
+        #[arg(short, long, default_value = DEFAULT_VLLM_MLX_MODEL)]
+        model: String,
+        #[arg(long)]
+        adapter: Option<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -566,13 +649,36 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let user_cfg = UserChamferConfig::load();
+    let offline_active = is_offline_mode_configured(cli.offline);
+    let emb_override = if cli.no_embedding_model {
+        Some(false)
+    } else {
+        None
+    };
 
     let Some(command) = cli.command else {
         let init_model = match cli.vllm {
             Some(ref m) => format!("vllm/{}", normalize_hf_model_id(m)),
-            None => cli.model.clone(),
+            None => {
+                if cli.model == "ollama/qwen3.5:4b"
+                    && let Some(ref saved_default) = user_cfg.default_model
+                {
+                    saved_default.clone()
+                } else {
+                    cli.model.clone()
+                }
+            }
         };
-        return cmd_interactive_workspace(&cli.repo, &init_model, !cli.no_auto_apply).await;
+        return cmd_interactive_workspace(
+            &cli.repo,
+            &init_model,
+            !cli.no_auto_apply,
+            offline_active,
+            emb_override,
+            cli.boost,
+        )
+        .await;
     };
 
     match command {
@@ -585,10 +691,28 @@ async fn main() -> Result<()> {
                 Some(ref m) => format!("vllm/{}", normalize_hf_model_id(m)),
                 None => model,
             };
-            cmd_interactive_workspace(&cli.repo, &init_model, !no_auto_apply).await?;
+            cmd_interactive_workspace(
+                &cli.repo,
+                &init_model,
+                !no_auto_apply,
+                offline_active,
+                emb_override,
+                cli.boost,
+            )
+            .await?;
         }
         Commands::Models => cmd_models(&cli.repo).await?,
-        Commands::Vllm { action } => cmd_vllm(&cli.repo, action).await?,
+        Commands::Setup {
+            auto: _,
+            disable_embedding,
+        } => cmd_setup(disable_embedding)?,
+        Commands::Doctor { output } => {
+            cmd_doctor(&cli.repo, emb_override, offline_active, output).await?
+        }
+        Commands::Review { staged, model } => {
+            cmd_review(&cli.repo, staged, model, offline_active, emb_override).await?
+        }
+        Commands::Vllm { action } => cmd_vllm(&cli.repo, action, emb_override).await?,
         Commands::Watch { socket, agent } => {
             let (rx, tx) = connect_ipc_client(&socket).await?;
             let app = MultiWindowApp::new(agent, Some(socket));
@@ -620,7 +744,7 @@ async fn main() -> Result<()> {
             think,
         } => {
             let pricing = PricingRegistry::load_with_repo_overrides(Some(&cli.repo))?;
-            let router = ProviderRouter::new(pricing, None);
+            let router = ProviderRouter::new(pricing, None).with_offline(offline_active);
             let ledger = WorktreeManager::discover(&cli.repo, None)
                 .ok()
                 .and_then(|m| LedgerStore::open_in_repo(m.repo_root()).ok())
@@ -662,6 +786,14 @@ async fn main() -> Result<()> {
                 markdown_out,
                 json_out,
             } => {
+                if is_vllm_model_spec(&model) {
+                    let pricing = PricingRegistry::load_with_repo_overrides(Some(&cli.repo))?;
+                    let vm = VllmMlxManager::default().with_embedding_override(emb_override);
+                    vm.ensure_serving_with_progress(&model, false, &pricing, |msg| {
+                        eprintln!("[vLLM-MLX] {msg}")
+                    })
+                    .await?;
+                }
                 let ds = dataset_dir
                     .unwrap_or_else(|| cli.repo.join("eval/datasets/polyglot-benchmark"));
                 let scorecard = run_polyglot_benchmark(&PolyglotBenchConfig {
@@ -699,6 +831,14 @@ async fn main() -> Result<()> {
                 markdown_out,
                 json_out,
             } => {
+                if is_vllm_model_spec(&model) {
+                    let pricing = PricingRegistry::load_with_repo_overrides(Some(&cli.repo))?;
+                    let vm = VllmMlxManager::default().with_embedding_override(emb_override);
+                    vm.ensure_serving_with_progress(&model, false, &pricing, |msg| {
+                        eprintln!("[vLLM-MLX] {msg}")
+                    })
+                    .await?;
+                }
                 let ds = dataset_dir.unwrap_or_else(|| cli.repo.join("eval/datasets/CRUST-bench"));
                 let scorecard = run_crust_benchmark(&CrustBenchConfig {
                     chamfer_repo_root: cli.repo.clone(),
@@ -726,7 +866,9 @@ async fn main() -> Result<()> {
                 println!("{md_str}\n{json_str}");
             }
         },
-        other => run_repo_command(&cli.repo, other).await?,
+        other => {
+            run_repo_command(&cli.repo, other, offline_active, emb_override, cli.boost).await?
+        }
     }
 
     Ok(())
@@ -928,13 +1070,16 @@ async fn cmd_interactive_workspace(
     repo_dir: &Path,
     initial_model: &str,
     initial_auto_apply: bool,
+    offline_active: bool,
+    emb_override: Option<bool>,
+    initial_boost: bool,
 ) -> Result<()> {
     let worktrees = ensure_interactive_git_repo(repo_dir)?;
     let repo_root = worktrees.repo_root().to_path_buf();
     let ledger = Arc::new(LedgerStore::open_in_repo(&repo_root)?);
     let pricing = PricingRegistry::load_with_repo_overrides(Some(&repo_root))?;
-    let router = ProviderRouter::new(pricing.clone(), None);
-    let vllm_mgr = VllmMlxManager::default();
+    let router = ProviderRouter::new(pricing.clone(), None).with_offline(offline_active);
+    let vllm_mgr = VllmMlxManager::default().with_embedding_override(emb_override);
 
     let session_id = format!("ws-{}", &Uuid::new_v4().to_string()[..6]);
     let sock = repo_root
@@ -967,12 +1112,20 @@ async fn cmd_interactive_workspace(
     });
 
     let (rx, tx) = connect_ipc_client(&sock).await?;
-    let app = MultiWindowApp::new_interactive(
+    let mut app = MultiWindowApp::new_interactive(
         repo_root.display().to_string(),
         initial_model.to_string(),
         initial_auto_apply,
         Some(sock.clone()),
     );
+    app.airgapped_offline = offline_active;
+
+    // Hydrate DB-backed Dream Intelligence Scorecard immediately on TUI boot!
+    if let Ok(sc) = ledger.compute_dream_scorecard(Some(&repo_root)) {
+        bus.publish(SessionEvent::DreamScorecardLoaded {
+            scorecard: Box::new(sc),
+        });
+    }
 
     // Background interactive supervisor processing prompts, races, applies, and Dream consolidation
     let mut ctrl_rx = bus.subscribe_controls();
@@ -981,6 +1134,7 @@ async fn cmd_interactive_workspace(
     let sid_sup = session_id.clone();
     let mut active_model = initial_model.to_string();
     let mut auto_apply = initial_auto_apply;
+    let mut boost_enabled = initial_boost;
     let mut task_counter = 0u32;
     let subagent_counter = Arc::new(Mutex::new(0u32));
     let mut last_agent_id: Option<String> = Some("main".into());
@@ -1118,7 +1272,64 @@ async fn cmd_interactive_workspace(
                         }
                     }
                 }
-                ControlCommand::ApplyAgentWorktree { agent_id } => {
+                ControlCommand::RefreshDreamScorecard => {
+                    if let Ok(sc) = deps_sup
+                        .ledger
+                        .compute_dream_scorecard(Some(deps_sup.worktrees.repo_root()))
+                    {
+                        deps_sup.bus.publish(SessionEvent::DreamScorecardLoaded {
+                            scorecard: Box::new(sc),
+                        });
+                    }
+                }
+                ControlCommand::DeactivateDreamRule { rule_id } => {
+                    let ok = deps_sup
+                        .ledger
+                        .deactivate_dream_rule(&rule_id)
+                        .unwrap_or(false);
+                    if let Ok(sc) = deps_sup
+                        .ledger
+                        .compute_dream_scorecard(Some(deps_sup.worktrees.repo_root()))
+                    {
+                        deps_sup.bus.publish(SessionEvent::DreamScorecardLoaded {
+                            scorecard: Box::new(sc),
+                        });
+                    }
+                    deps_sup.bus.publish(SessionEvent::StatusMessage {
+                        message: if ok {
+                            format!("Deactivated Dream rule '{rule_id}'")
+                        } else {
+                            format!("Rule '{rule_id}' not found")
+                        },
+                    });
+                }
+                ControlCommand::PromoteDreamRuleToRepo { rule_id } => {
+                    let ok = deps_sup
+                        .ledger
+                        .promote_rule_to_repo_toml(deps_sup.worktrees.repo_root(), &rule_id)
+                        .unwrap_or(false);
+                    if let Ok(sc) = deps_sup
+                        .ledger
+                        .compute_dream_scorecard(Some(deps_sup.worktrees.repo_root()))
+                    {
+                        deps_sup.bus.publish(SessionEvent::DreamScorecardLoaded {
+                            scorecard: Box::new(sc),
+                        });
+                    }
+                    deps_sup.bus.publish(SessionEvent::StatusMessage {
+                        message: if ok {
+                            format!(
+                                "Promoted rule '{rule_id}' into git-tracked `.chamfer/rules.toml`"
+                            )
+                        } else {
+                            format!("Could not promote rule '{rule_id}'")
+                        },
+                    });
+                }
+                ControlCommand::ApplyAgentWorktree {
+                    agent_id,
+                    selected_hunk_indices,
+                } => {
                     let candidate_path = deps_sup
                         .worktrees
                         .worktrees_base()
@@ -1153,15 +1364,24 @@ async fn cmd_interactive_workspace(
                         path: wt_path,
                         base_commit: base,
                     };
-                    match deps_sup.worktrees.apply_worktree_with_backup(&handle) {
-                        Ok((files, _)) if files.is_empty() => {
+                    let apply_outcome = match selected_hunk_indices {
+                        Some(ref indices) => deps_sup
+                            .worktrees
+                            .apply_selected_hunks_with_backup(&handle, indices),
+                        None => deps_sup
+                            .worktrees
+                            .apply_worktree_with_backup(&handle)
+                            .map(|(f, b)| (f, b, None)),
+                    };
+                    match apply_outcome {
+                        Ok((files, _, _)) if files.is_empty() => {
                             deps_sup.bus.publish(SessionEvent::StatusMessage {
                                 message: format!(
                                     "No modified files to apply from '{effective_id}' (already applied or empty diff)"
                                 ),
                             });
                         }
-                        Ok((files, backups)) => {
+                        Ok((files, backups, rejected_diff_opt)) => {
                             {
                                 let mut u_guard = undo_stack.lock().unwrap();
                                 if u_guard.len() >= 25 {
@@ -1169,6 +1389,12 @@ async fn cmd_interactive_workspace(
                                 }
                                 u_guard.push((effective_id.clone(), backups));
                             }
+                            record_latest_episode_apply_and_negative_hunks(
+                                &deps_sup.ledger,
+                                deps_sup.worktrees.repo_root(),
+                                &files,
+                                rejected_diff_opt.as_deref(),
+                            );
                             deps_sup.bus.publish(SessionEvent::PatchApplyStateChanged {
                                 agent_id: effective_id.clone(),
                                 applied: true,
@@ -1494,6 +1720,7 @@ async fn cmd_interactive_workspace(
                                 .bus
                                 .apply_control(ControlCommand::ApplyAgentWorktree {
                                     agent_id: aid,
+                                    selected_hunk_indices: None,
                                 });
                         } else {
                             deps_sup.bus.publish(SessionEvent::StatusMessage {
@@ -1530,6 +1757,7 @@ async fn cmd_interactive_workspace(
                                         max_rule_tokens_per_scope: DEFAULT_MAX_DREAM_RULE_TOKENS,
                                         enable_rem_sandbox_replay: false,
                                         max_rem_replays_per_cycle: 0,
+                                        enable_pass4_lora_consolidation: false,
                                     },
                                 )
                                 .await
@@ -1550,6 +1778,15 @@ async fn cmd_interactive_workspace(
                                         deps_d
                                             .bus
                                             .publish(SessionEvent::StatusMessage { message: msg });
+                                        if let Ok(sc) = deps_d.ledger.compute_dream_scorecard(Some(
+                                            deps_d.worktrees.repo_root(),
+                                        )) {
+                                            deps_d.bus.publish(
+                                                SessionEvent::DreamScorecardLoaded {
+                                                    scorecard: Box::new(sc),
+                                                },
+                                            );
+                                        }
                                     }
                                     Err(e) => {
                                         deps_d.bus.publish(SessionEvent::StatusMessage {
@@ -1566,6 +1803,63 @@ async fn cmd_interactive_workspace(
                         });
                         continue;
                     }
+
+                    if trimmed == "/boost" || trimmed.starts_with("/boost ") {
+                        let arg = trimmed.strip_prefix("/boost").unwrap_or("").trim();
+                        boost_enabled = match arg {
+                            "on" | "true" | "1" => true,
+                            "off" | "false" | "0" => false,
+                            _ => !boost_enabled,
+                        };
+                        deps_sup.bus.publish(SessionEvent::StatusMessage {
+                            message: format!(
+                                "Best-of-N Continuous-Batched Sampling (`/boost`) is now {}",
+                                if boost_enabled {
+                                    "ON (N=3 candidates)"
+                                } else {
+                                    "AUTO"
+                                }
+                            ),
+                        });
+                        continue;
+                    }
+
+                    if trimmed == "/doctor" {
+                        let hw = probe_hardware();
+                        let emb_on = should_enable_vllm_embedding(emb_override, &hw);
+                        let sc_eps = deps_sup
+                            .ledger
+                            .aggregate_stats()
+                            .map(|s| s.total_episodes)
+                            .unwrap_or(0);
+                        deps_sup.bus.publish(SessionEvent::StatusMessage {
+                            message: format!(
+                                "Doctor: {} ({:.1} GB RAM, {}) │ vllm-mlx={} (embedder={}) │ ollama={} │ episodes={sc_eps}",
+                                hw.cpu_brand,
+                                hw.total_ram_gb,
+                                hw.tier.label(),
+                                hw.has_vllm_mlx,
+                                if emb_on { "ON" } else { "OFF" },
+                                hw.has_ollama
+                            ),
+                        });
+                        continue;
+                    }
+
+                    if trimmed == "/review" || trimmed == "/review --staged" {
+                        let staged = trimmed.contains("--staged");
+                        let root_r = deps_sup.worktrees.repo_root().to_path_buf();
+                        let summary = run_deterministic_diff_guard(&root_r, staged);
+                        deps_sup
+                            .bus
+                            .publish(SessionEvent::StatusMessage { message: summary });
+                        continue;
+                    }
+
+                    // Implicit Zero-Ceremony Human Post-Edit Capture before starting the next turn!
+                    let _ = deps_sup
+                        .worktrees
+                        .capture_implicit_human_corrections(&deps_sup.ledger);
 
                     if let Some(race_rest) = trimmed.strip_prefix("/race") {
                         let race_prompt = race_rest.trim();
@@ -1722,20 +2016,23 @@ async fn cmd_interactive_workspace(
                         },
                     });
 
+                    let boost_t = if boost_enabled { 3u8 } else { 1u8 };
                     let jh = tokio::spawn(async move {
                         if is_vllm_model_spec(&primary_model)
-                            && let Err(e) = vm_t
-                                .ensure_serving_with_progress(
-                                    &primary_model,
-                                    false,
-                                    &deps_t.pricing,
-                                    |prog| {
-                                        deps_t.bus.publish(SessionEvent::StatusMessage {
-                                            message: prog.to_string(),
-                                        });
-                                    },
-                                )
-                                .await
+                            && let Err(e) = ensure_vllm_serving_with_active_lora(
+                                &vm_t,
+                                &deps_t.ledger,
+                                &primary_model,
+                                &cascade_chain,
+                                false,
+                                &deps_t.pricing,
+                                |prog| {
+                                    deps_t.bus.publish(SessionEvent::StatusMessage {
+                                        message: prog.to_string(),
+                                    });
+                                },
+                            )
+                            .await
                         {
                             running_t.lock().unwrap().remove(&exec_agent_id);
                             deps_t.bus.publish(SessionEvent::StatusMessage {
@@ -1759,11 +2056,11 @@ async fn cmd_interactive_workspace(
                             verify_enabled: true,
                             verify_command_override: None,
                             lock_tests: true,
-                            // Capture backups centrally below so every applied patch is reversible with `/undo` or `[u]`!
                             auto_apply_to_main: false,
                             reuse_existing_worktree,
                             interactive_chat_enabled: true,
                             thinking_override: None,
+                            boost_samples: boost_t,
                             ..Default::default()
                         };
 
@@ -1801,6 +2098,12 @@ async fn cmd_interactive_workspace(
                                             }
                                             ug.push((exec_agent_id.clone(), backups));
                                             did_apply_files = applied.clone();
+                                            record_latest_episode_apply_and_negative_hunks(
+                                                &deps_t.ledger,
+                                                deps_t.worktrees.repo_root(),
+                                                &did_apply_files,
+                                                None,
+                                            );
                                             deps_t.bus.publish(
                                                 SessionEvent::PatchApplyStateChanged {
                                                     agent_id: exec_agent_id.clone(),
@@ -1863,6 +2166,12 @@ async fn cmd_interactive_workspace(
                                     }
                                     ug.push((exec_agent_id.clone(), backups));
                                     did_apply_files = applied.clone();
+                                    record_latest_episode_apply_and_negative_hunks(
+                                        &deps_t.ledger,
+                                        deps_t.worktrees.repo_root(),
+                                        &did_apply_files,
+                                        None,
+                                    );
                                     deps_t.bus.publish(SessionEvent::PatchApplyStateChanged {
                                         agent_id: exec_agent_id.clone(),
                                         applied: true,
@@ -1908,6 +2217,8 @@ async fn cmd_interactive_workspace(
     });
 
     let tui_res = run_interactive_tui(app, rx, tx).await;
+    // Capture any final human post-edits made before exiting TUI!
+    let _ = worktrees.capture_implicit_human_corrections(&ledger);
     bus.apply_control(ControlCommand::AbortSession);
     supervisor.abort();
     vllm_mgr.stop_session_child_on_exit();
@@ -1968,9 +2279,9 @@ fn is_vllm_model_spec(spec: &str) -> bool {
     trimmed.starts_with("vllm/") || trimmed.starts_with("vllm-mlx/") || trimmed.starts_with("mlx/")
 }
 
-async fn cmd_vllm(repo_dir: &Path, action: VllmAction) -> Result<()> {
+async fn cmd_vllm(repo_dir: &Path, action: VllmAction, emb_override: Option<bool>) -> Result<()> {
     let pricing = PricingRegistry::load_with_repo_overrides(Some(repo_dir))?;
-    let mgr = VllmMlxManager::default();
+    let mgr = VllmMlxManager::default().with_embedding_override(emb_override);
     match action {
         VllmAction::Start { model } => {
             let hf_id = normalize_hf_model_id(&model);
@@ -2029,6 +2340,22 @@ async fn cmd_vllm(repo_dir: &Path, action: VllmAction) -> Result<()> {
                     .unwrap_or_default();
                 println!("  vllm/{:<44} {cache}{note}{live}", cand.hf_id);
             }
+        }
+        VllmAction::Optimize { model } => {
+            let hf_id = normalize_hf_model_id(&model);
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+            let out_dir = PathBuf::from(home)
+                .join(".cache/chamfer/fused")
+                .join(format!(
+                    "textonly-{}",
+                    hf_id.replace('/', "--").to_ascii_lowercase()
+                ));
+            println!(
+                "Stripping unused BF16 vision tower from '{hf_id}' into {} ...",
+                out_dir.display()
+            );
+            let res = fuse_text_only_mlx_checkpoint(&hf_id, None, &out_dir, false)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
         }
     }
     Ok(())
@@ -2200,11 +2527,17 @@ async fn discover_interactive_model_catalog(
     items
 }
 
-async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
+async fn run_repo_command(
+    repo_dir: &Path,
+    command: Commands,
+    offline_active: bool,
+    emb_override: Option<bool>,
+    boost_flag: bool,
+) -> Result<()> {
     let worktrees = ensure_interactive_git_repo(repo_dir)?;
     let ledger = Arc::new(LedgerStore::open_in_repo(worktrees.repo_root())?);
     let pricing = PricingRegistry::load_with_repo_overrides(Some(worktrees.repo_root()))?;
-    let router = ProviderRouter::new(pricing.clone(), None);
+    let router = ProviderRouter::new(pricing.clone(), None).with_offline(offline_active);
 
     match command {
         Commands::Run {
@@ -2246,13 +2579,21 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
                 pricing: pricing.clone(),
                 bus: bus.clone(),
             });
-            let vllm_mgr = VllmMlxManager::default();
+            let vllm_mgr = VllmMlxManager::default().with_embedding_override(emb_override);
+            let router = router.with_offline(offline_active);
             let (primary_model, llm, cascade_chain) =
                 resolve_model_or_cascade(&router, &model, &cascade)?;
             if is_vllm_model_spec(&primary_model) {
-                vllm_mgr
-                    .ensure_serving(&primary_model, false, &pricing)
-                    .await?;
+                ensure_vllm_serving_with_active_lora(
+                    &vllm_mgr,
+                    &ledger,
+                    &primary_model,
+                    &cascade_chain,
+                    false,
+                    &pricing,
+                    |_| {},
+                )
+                .await?;
             }
             let req = AgentRunRequest {
                 session_id: session_id.clone(),
@@ -2266,13 +2607,10 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
                 verify_command_override: verify_cmd,
                 max_retries,
                 max_input_token_budget: budget,
-                thinking_override: Some(if think {
-                    ThinkingMode::On
-                } else {
-                    ThinkingMode::Off
-                }),
+                thinking_override: if think { Some(ThinkingMode::On) } else { None },
                 auto_apply_to_main: apply,
                 interactive_chat_enabled: true,
+                boost_samples: if boost_flag { 3 } else { 1 },
                 ..Default::default()
             };
 
@@ -2446,13 +2784,21 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
                 pricing,
                 bus,
             };
-            let vllm_mgr = VllmMlxManager::default();
+            let vllm_mgr = VllmMlxManager::default().with_embedding_override(emb_override);
+            let router = router.with_offline(offline_active);
             let (primary_model, llm, cascade_chain) =
                 resolve_model_or_cascade(&router, &model, &cascade)?;
             if is_vllm_model_spec(&primary_model) {
-                vllm_mgr
-                    .ensure_serving(&primary_model, false, &deps.pricing)
-                    .await?;
+                ensure_vllm_serving_with_active_lora(
+                    &vllm_mgr,
+                    &deps.ledger,
+                    &primary_model,
+                    &cascade_chain,
+                    false,
+                    &deps.pricing,
+                    |_| {},
+                )
+                .await?;
             }
             let run_req = AgentRunRequest {
                 session_id,
@@ -2478,6 +2824,7 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
                 edit_format_override: fmt_override,
                 thinking_override: if think { Some(ThinkingMode::On) } else { None },
                 auto_apply_to_main: apply,
+                boost_samples: if boost_flag { 3 } else { 1 },
                 ..Default::default()
             };
 
@@ -2794,6 +3141,7 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
                         max_rule_tokens_per_scope: budget_tokens,
                         enable_rem_sandbox_replay: !no_rem_replay,
                         max_rem_replays_per_cycle: 2,
+                        enable_pass4_lora_consolidation: true,
                     },
                 )
                 .await?;
@@ -2886,6 +3234,75 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
                 } else {
                     println!("No divergence between agent worktree and user working files.");
                 }
+            }
+            DreamAction::Scorecard { output } => {
+                let _ = worktrees.capture_implicit_human_corrections(&ledger);
+                let sc = ledger.compute_dream_scorecard(Some(worktrees.repo_root()))?;
+                if output == OutputFormat::Human {
+                    println!(
+                        "=== Chamfer Repo Intelligence Scorecard ===\nEpisodes: {} | Pass@1: {:.1}% -> {:.1}% | Avg Retries: {:.2} -> {:.2} | Human Edits Captured: {} | Cloud-$ Saved: ${:.2}\nActive Rules: {}/{} tok ({} shared in .chamfer/rules.toml) | Active LoRA Adapter: {}",
+                        sc.total_episodes,
+                        sc.early_first_shot_pct,
+                        sc.recent_first_shot_pct,
+                        sc.early_avg_retries,
+                        sc.recent_avg_retries,
+                        sc.human_corrections_captured,
+                        sc.cloud_saved_usd,
+                        sc.active_rule_tokens,
+                        sc.max_rule_tokens,
+                        sc.shared_repo_rules_count,
+                        sc.active_adapter
+                            .as_ref()
+                            .map_or("none (standby)", |a| a.adapter_id.as_str())
+                    );
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&sc)?);
+                }
+            }
+            DreamAction::ExportDataset { out } => {
+                let _ = worktrees.capture_implicit_human_corrections(&ledger);
+                let (samples, pairs) = export_verifiable_training_dataset(
+                    worktrees.repo_root(),
+                    &ledger,
+                    &out,
+                    &[],
+                    500,
+                )?;
+                println!(
+                    "Exported {samples} verifiable SEARCH/REPLACE training samples ({pairs} contrastive ORPO pairs) to {}",
+                    out.display()
+                );
+            }
+            DreamAction::TrainLora {
+                model,
+                dataset,
+                rank,
+                layers,
+                iters,
+                tier_a_repo,
+            } => {
+                let _ = worktrees.capture_implicit_human_corrections(&ledger);
+                let res = run_mlx_lora_post_training_pass(
+                    worktrees.repo_root(),
+                    &ledger,
+                    &model,
+                    rank,
+                    layers,
+                    iters,
+                    true,
+                    dataset.as_deref(),
+                    tier_a_repo.as_deref(),
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            }
+            DreamAction::FuseAdapter {
+                model,
+                adapter,
+                out,
+            } => {
+                let res = fuse_text_only_mlx_checkpoint(&model, adapter.as_deref(), &out, false)?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
             }
         },
 
@@ -3265,6 +3682,355 @@ fn resolve_model_or_cascade(
         }
     }
     Ok((primary, primary_llm, chain))
+}
+
+fn record_latest_episode_apply_and_negative_hunks(
+    ledger: &LedgerStore,
+    repo_root: &Path,
+    applied_files: &[String],
+    rejected_diff_opt: Option<&str>,
+) {
+    let Ok(episodes) = ledger.list_all_episodes(500) else {
+        return;
+    };
+    let Some(latest_ep) = episodes.last() else {
+        return;
+    };
+    let mut snapshots = Vec::new();
+    for rel in applied_files {
+        if let Ok(content) = std::fs::read_to_string(repo_root.join(rel)) {
+            snapshots.push((rel.clone(), content));
+        }
+    }
+    if !snapshots.is_empty() {
+        let _ = ledger.record_applied_episode_snapshot(&latest_ep.id, &snapshots);
+    }
+    if let Some(neg_diff) = rejected_diff_opt
+        && !neg_diff.trim().is_empty()
+    {
+        let _ = ledger.record_user_correction(&latest_ep.id, neg_diff);
+    }
+}
+
+async fn ensure_vllm_serving_with_active_lora<F>(
+    vllm_mgr: &VllmMlxManager,
+    ledger: &LedgerStore,
+    primary_model: &str,
+    cascade_chain: &[chamfer_swarm::CascadeTier],
+    detach_daemon: bool,
+    pricing: &PricingRegistry,
+    on_progress: F,
+) -> Result<()>
+where
+    F: FnMut(&str),
+{
+    let vllm_cascade: Vec<String> = cascade_chain
+        .iter()
+        .filter(|c| is_vllm_model_spec(&c.model_spec))
+        .map(|c| c.model_spec.clone())
+        .collect();
+    if vllm_cascade.len() >= 2 {
+        vllm_mgr
+            .ensure_cascade_serving_with_progress(
+                &vllm_cascade,
+                detach_daemon,
+                pricing,
+                on_progress,
+            )
+            .await?;
+        return Ok(());
+    }
+
+    let clean_hf = normalize_hf_model_id(primary_model);
+    if let Ok(Some(active_ad)) = ledger.get_active_learned_adapter(Some(&clean_hf))
+        && let Some(ref fused_str) = active_ad.fused_cache_dir
+    {
+        let fused_path = PathBuf::from(fused_str);
+        if fused_path.join("config.json").is_file() {
+            vllm_mgr
+                .ensure_serving_fused_dir(&fused_path, &clean_hf, detach_daemon, pricing)
+                .await?;
+            return Ok(());
+        }
+    }
+
+    vllm_mgr
+        .ensure_serving_with_progress(&clean_hf, detach_daemon, pricing, on_progress)
+        .await?;
+    Ok(())
+}
+
+fn cmd_setup(disable_embedding: bool) -> Result<()> {
+    let hw = probe_hardware();
+    let rec = recommend_local_config(&hw);
+    let enable_emb = if disable_embedding {
+        false
+    } else {
+        rec.enable_vllm_embedding
+    };
+    let mut cfg = UserChamferConfig::load();
+    cfg.default_model = Some(rec.primary_model.clone());
+    cfg.cascade = rec.cascade.clone();
+    cfg.default_num_ctx = Some(rec.default_num_ctx);
+    cfg.enable_vllm_embedding = Some(enable_emb);
+    cfg.vllm_embedding_model = Some(DEFAULT_VLLM_EMBEDDING_MODEL.to_string());
+    let saved_path = cfg.save()?;
+
+    println!("=== Chamfer Hardware Auto-Profiler & Local AI Setup ===");
+    println!(
+        "  Host:       {} ({}/{}, {} cores, {:.1} GB RAM)",
+        hw.cpu_brand, hw.os, hw.arch, hw.physical_cores, hw.total_ram_gb
+    );
+    println!(
+        "  Tier:       {} (accelerator={}, budget={:.1} GB)",
+        hw.tier.label(),
+        hw.gpu_backend,
+        hw.vram_or_metal_budget_gb
+    );
+    println!("  Engine:     {}", rec.engine);
+    println!("  Model:      {}", rec.primary_model);
+    if let Some(ref casc) = rec.cascade {
+        println!("  Cascade:    {}", casc.join(" -> "));
+    }
+    println!(
+        "  KV & Ctx:   num_ctx={} · kv_bits={} · prefix_cache={} MB · max_seqs={}",
+        rec.default_num_ctx, rec.kv_cache_bits, rec.cache_memory_mb, rec.max_num_seqs
+    );
+    println!(
+        "  Embedder:   {} ({})",
+        if enable_emb { "ENABLED" } else { "DISABLED" },
+        DEFAULT_VLLM_EMBEDDING_MODEL
+    );
+    println!("  Saved:      {}", saved_path.display());
+    Ok(())
+}
+
+async fn cmd_doctor(
+    repo_dir: &Path,
+    emb_override: Option<bool>,
+    offline_active: bool,
+    output: OutputFormat,
+) -> Result<()> {
+    let hw = probe_hardware();
+    let rec = recommend_local_config(&hw);
+    let emb_enabled = should_enable_vllm_embedding(emb_override, &hw);
+    let vllm_mgr = VllmMlxManager::default().with_embedding_override(emb_override);
+    let vllm_status = vllm_mgr.status().await;
+    let mlx_py = find_mlx_python_binary();
+
+    let sandbox = NativeOsSandbox::new();
+    let sb_name = sandbox.backend_name().to_string();
+
+    let scorecard_opt = WorktreeManager::discover(repo_dir, None)
+        .ok()
+        .and_then(|wm| {
+            LedgerStore::open_in_repo(wm.repo_root())
+                .ok()
+                .and_then(|l| l.compute_dream_scorecard(Some(wm.repo_root())).ok())
+        });
+
+    let report_json = serde_json::json!({
+        "hardware": hw,
+        "recommended": rec,
+        "airgapped_offline": offline_active,
+        "vllm_embedding_enabled": emb_enabled,
+        "vllm_embedding_model": vllm_mgr.embedding_model_id(),
+        "vllm_status": vllm_status,
+        "mlx_lora_python": mlx_py,
+        "sandbox_backend": sb_name,
+        "dream_scorecard": scorecard_opt,
+    });
+
+    if output != OutputFormat::Human {
+        println!("{}", serde_json::to_string_pretty(&report_json)?);
+        return Ok(());
+    }
+
+    println!("=== Chamfer Doctor (6-Point Local AI Health Scorecard) ===");
+    println!(
+        "  [1/6] Hardware:       {} · {:.1} GB RAM · {}",
+        hw.cpu_brand,
+        hw.total_ram_gb,
+        hw.tier.label()
+    );
+    println!(
+        "  [2/6] Local Engines:  vllm-mlx={} (running={}) · ollama={} · llama-server={}",
+        hw.has_vllm_mlx, vllm_status.running, hw.has_ollama, hw.has_llama_server
+    );
+    println!(
+        "  [3/6] Co-Embedder:    {} ({} — disable with `--no-embedding-model` or `CHAMFER_VLLM_EMBEDDING=0`)",
+        if emb_enabled {
+            "ENABLED (default)"
+        } else {
+            "DISABLED"
+        },
+        vllm_mgr.embedding_model_id()
+    );
+    println!(
+        "  [4/6] Kernel Sandbox: {} · Air-Gapped Lock: {}",
+        sb_name,
+        if offline_active {
+            "ACTIVE (--offline)"
+        } else {
+            "off"
+        }
+    );
+    println!(
+        "  [5/6] MLX LoRA Stack: {}",
+        mlx_py
+            .as_ref()
+            .map_or("not found".into(), |p| format!("READY ({})", p.display()))
+    );
+    if let Some(sc) = scorecard_opt {
+        println!(
+            "  [6/6] Repo Ledger:    {} episodes · {}/{} tok Dream rules · Cloud-$ saved: ${:.2} · Active LoRA: {}",
+            sc.total_episodes,
+            sc.active_rule_tokens,
+            sc.max_rule_tokens,
+            sc.cloud_saved_usd,
+            sc.active_adapter
+                .as_ref()
+                .map_or("standby", |a| a.adapter_id.as_str())
+        );
+    } else {
+        println!("  [6/6] Repo Ledger:    (not initialized in current folder yet)");
+    }
+    Ok(())
+}
+
+fn run_deterministic_diff_guard(repo_root: &Path, staged: bool) -> String {
+    let mut args = vec!["diff", "--unified=1"];
+    if staged {
+        args.push("--cached");
+    }
+    let Ok(out) = std::process::Command::new("git")
+        .args(&args)
+        .current_dir(repo_root)
+        .output()
+    else {
+        return "Review: failed running `git diff`".into();
+    };
+    let diff = String::from_utf8_lossy(&out.stdout);
+    if diff.trim().is_empty() {
+        return format!(
+            "Review ({}): clean — 0 modified hunks.",
+            if staged { "staged" } else { "working tree" }
+        );
+    }
+    let mut warnings = Vec::new();
+    let mut cur_file = String::new();
+    for line in diff.lines() {
+        if let Some(p) = line.strip_prefix("+++ b/") {
+            cur_file = p.to_string();
+            continue;
+        }
+        if let Some(added) = line.strip_prefix('+') {
+            let tr = added.trim();
+            if (tr.contains("AIza") || tr.contains("sk-proj-") || tr.contains("ghp_"))
+                && !cur_file.contains("test")
+            {
+                warnings.push(format!(
+                    "[SECRET?] {cur_file}: potential credential literal"
+                ));
+            }
+            if cur_file.ends_with(".rs") && !cur_file.contains("test") {
+                if tr.contains("unsafe {") || tr.starts_with("unsafe ") {
+                    warnings.push(format!("[UNSAFE] {cur_file}: added `unsafe` block"));
+                }
+                if tr.contains("todo!(") || tr.contains("unimplemented!(") {
+                    warnings.push(format!(
+                        "[STUB] {cur_file}: leftover `todo!/unimplemented!`"
+                    ));
+                }
+            }
+        }
+    }
+    if warnings.is_empty() {
+        format!(
+            "Review ({}): ✓ 0 AST/security/stub hazards across {} diff lines.",
+            if staged { "staged" } else { "working tree" },
+            diff.lines().count()
+        )
+    } else {
+        warnings.truncate(5);
+        format!("Review findings: {}", warnings.join(" | "))
+    }
+}
+
+async fn cmd_review(
+    repo_dir: &Path,
+    staged: bool,
+    model_opt: Option<String>,
+    offline_active: bool,
+    emb_override: Option<bool>,
+) -> Result<()> {
+    let wm = WorktreeManager::discover(repo_dir, None)?;
+    let root = wm.repo_root();
+    let ast_guard = run_deterministic_diff_guard(root, staged);
+    println!("{ast_guard}");
+
+    let mut args = vec!["diff", "--unified=2"];
+    if staged {
+        args.push("--cached");
+    }
+    let out = std::process::Command::new("git")
+        .args(&args)
+        .current_dir(root)
+        .output()?;
+    let diff = String::from_utf8_lossy(&out.stdout);
+    if diff.trim().is_empty() {
+        return Ok(());
+    }
+
+    let Some(model) = model_opt.or_else(|| UserChamferConfig::load().default_model) else {
+        return Ok(());
+    };
+    let pricing = PricingRegistry::load_with_repo_overrides(Some(root))?;
+    let router = ProviderRouter::new(pricing.clone(), None).with_offline(offline_active);
+    let ledger = LedgerStore::open_in_repo(root)?;
+    let vllm_mgr = VllmMlxManager::default().with_embedding_override(emb_override);
+    if is_vllm_model_spec(&model) {
+        ensure_vllm_serving_with_active_lora(
+            &vllm_mgr,
+            &ledger,
+            &model,
+            &[],
+            false,
+            &pricing,
+            |_| {},
+        )
+        .await?;
+    }
+    let llm = router.resolve(&model)?;
+    let rules = ledger.list_active_dream_rules().unwrap_or_default();
+    let mut rules_txt = String::new();
+    for r in rules.iter().take(6) {
+        rules_txt.push_str(&format!("- ({}) {}\n", r.scope_glob, r.rule_text));
+    }
+    let capped_diff: String = diff.chars().take(6000).collect();
+    let resp = llm
+        .generate(chamfer_core::GenerateRequest {
+            model,
+            messages: vec![
+                chamfer_core::ChatMessage::system(
+                    "You are Chamfer's local pre-commit code reviewer. List ONLY concrete bugs, edge-case regressions, or violated repo rules in <= 6 bullet lines, or output `LGTM — no defects found.`",
+                ),
+                chamfer_core::ChatMessage::user(format!(
+                    "REPO_RULES:\n{rules_txt}\nGIT_DIFF:\n{capped_diff}"
+                )),
+            ],
+            temperature: 0.1,
+            num_ctx: 8192,
+            max_output_tokens: Some(384),
+            thinking: ThinkingMode::Off,
+            response_format: None,
+        })
+        .await;
+    vllm_mgr.stop_session_child_on_exit();
+    if let Ok(r) = resp {
+        println!("\n=== Local AI Review ($0.00) ===\n{}", r.content.trim());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

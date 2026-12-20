@@ -3,6 +3,25 @@
 All notable changes to **Chamfer** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-20
+
+### Added
+- **6-Tier Adaptive `<think>` Budget Controller & Continuous-Batched Verifier Funnel (`chamfer-swarm`, `chamfer-llm`):**
+  - Replaced `vllm-mlx`'s global `--default-thinking-token-budget 448` (which previously injected `\n</think>` into source code at token 448 even on `ThinkingMode::Off` turns) with explicit top-level `"enable_thinking": bool`, additive `max_tokens = code_max + think_budget`, and dynamic per-turn budgets (`0` / `64` / `256` / `384` / `1024` / `1536` tokens).
+  - Added Prefix-Lead TTFT-staggered continuous-batched Best-of-$N$ candidate generation (`--boost` / `/boost` and automatic Turn-1 escalation on `vllm/`), 5-stage in-RAM candidate filtering (AST-normalized SHA-256 deduplication, `0-ms` Tree-sitter syntax + signature gates, static quality delta scoring), and co-batched `VerifiedRedOnHead` bug-reproducer synthesis (`R0`).
+- **Default Co-Served Local Embedding Reranker (`bge-small-en-v1.5-4bit`) & Zero-Restart `--models-config` Cascade (`chamfer-llm`, `chamfer-context`):**
+  - Enabled co-served `--embedding-model mlx-community/bge-small-en-v1.5-4bit` (`~95 MB` VRAM) by default on `>= 16 GB` Apple Silicon hosts to blend cosine semantic similarity with Personalized PageRank `RepoMap` scores (user-disableable via `--no-embedding-model`, `CHAMFER_VLLM_EMBEDDING=0`, or `enable_vllm_embedding = false` in `~/.config/chamfer/config.toml`).
+  - Added Q8 KV-cache quantization (`--kv-cache-quantization-bits 8`), `--chunked-prefill-tokens 2048`, `--ssd-cache-dir`, and `--models-config` hot-cached multi-model local cascading without server restarts.
+- **Pass-4 Apple Silicon MLX `GatedDeltaNet`-Chunked QLoRA + ORPO Weight Consolidation & Tier-A Open-Source Adapter Pipeline (`chamfer-dream`, `presets/chamfer_mlx_tuner.py`):**
+  - Added idle AC-power-gated Pass-4 on-device post-training (`chamfer dream train-lora`, `export-dataset`, `fuse-adapter`, `chamfer vllm optimize`) with 256-token `GatedDeltaNet` sequence checkpointing, 512-token chunked 248k-vocab cross-entropy, frozen bottom-layer `.eval()`, reference-free ORPO contrastive updates on human post-edit diffs & unchecked diff hunks, 30% anchor replay, Frobenius (`<= 0.08`) & anchor KL (`<= 0.15` nats) promotion gates (`~4.42 GB` peak Metal RAM on 16 GB M2), `-630 MB` text-only vision-tower stripping, Context Distillation rule graduation, `< 5s` `chamfer dream revert` rollback, and `--tier-a-repo` Hugging Face open-source adapter packaging.
+- **Per-Hunk `[Space]` Diff Staging, DB-Backed `[d]` Repo Intelligence Scorecard, & Local-First Developer CLI (`chamfer-tui`, `chamfer-cli`):**
+  - Added interactive per-hunk `[✓ Stage]` / `[✗ Skip]` toggles (`[Space]`, `[n]/[p]` hunk jump, partial `[a]` apply feeding skipped hunks into negative Dream diffs), `[t]` Verify output view, `[d]` DB-backed Repo Intelligence Scorecard (`[x]` deactivate rule, `[p]` promote rule to git-shareable `.chamfer/rules.toml`), implicit post-apply human edit capture, strict `--offline` loopback-only air-gapped enforcement (`[🔒 AIR-GAPPED]`), `chamfer setup`, `chamfer doctor`, and `chamfer review [--staged]`.
+- **Zero-Token External Dependency Stub Slicing & Recursive `impl`/`class` Member 3-Way AST Merge (`chamfer-context`, `chamfer-patch`, `chamfer-vcs`):**
+  - Added `< 15ms` installed external library signature extraction (`Cargo.lock`, `.venv` `site-packages`, `node_modules/**/*.d.ts`), persistent Zstd incremental `RepoMap` caching (`.chamfer/cache/repomap_v2.zst`), Tier 3.5 blank/comment-insensitive & Tier 3.8 fuzzy `SEARCH/REPLACE` matching, `CRUST-Bench` missing-skeleton AST grafting, and recursive member-level 3-way AST merging when parallel subagents edit the same `impl` or `class` block.
+
+### Fixed
+- Fixed nested Python `def` / closure AST slicing truncation at line 14, folded `> 16`-line Python docstrings, fixed multi-hunk unclosed `=======` swallow edge cases, preserved `rustc` `help:` suggestions in failure distillation, and hardened `llguidance` JSON + numbered-list autonomous subagent planner parsing.
+
 ## [0.3.0] - 2026-12-18
 
 ### Added

@@ -217,6 +217,7 @@ pub async fn run_longitudinal_dream_benchmark(
             max_rule_tokens_per_scope: 200,
             enable_rem_sandbox_replay: false,
             max_rem_replays_per_cycle: 0,
+            enable_pass4_lora_consolidation: false,
         },
     )
     .await?;

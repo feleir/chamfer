@@ -1,4 +1,4 @@
-# Chamfer (`v0.3.0`): Pure Code-Generation Agentic Harness in Rust — System Architecture
+# Chamfer (`v0.4.0`): Pure Code-Generation Agentic Harness in Rust — System Architecture
 
 > [!IMPORTANT]
 > **Core Thesis:** Most agentic coding harnesses treat the LLM as an operating system—stuffing 15k–31k tokens of JSON tool schemas, skill catalogs, MCP definitions, and append-only bash transcripts into every turn. **Chamfer** inverts this: **the compiled Rust harness owns all deterministic mechanics** (Tree-sitter AST indexing, specificity-ranked context slicing, OS kernel-sandboxed test execution, elision-safe diff parsing, git worktree isolation & AST merging, speculative local→cloud model cascading, and forge sync), while **the LLM only ever sees surgical code context + compact specs (`63–96` token preamble) and emits plain-text code/diffs**. Externally, Chamfer ships an optimized **Skills pack (`SKILL.md`) and headless JSON CLI protocol** so both human developers and outer agentic orchestrators can drive the harness at peak token efficiency.

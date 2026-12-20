@@ -103,7 +103,10 @@ impl CoordinatorBus {
             | ControlCommand::CreateTaskWindow { .. }
             | ControlCommand::ApplyAgentWorktree { .. }
             | ControlCommand::UndoLastApply { .. }
-            | ControlCommand::RequestModelsList => {}
+            | ControlCommand::RequestModelsList
+            | ControlCommand::RefreshDreamScorecard
+            | ControlCommand::DeactivateDreamRule { .. }
+            | ControlCommand::PromoteDreamRuleToRepo { .. } => {}
             ControlCommand::CancelAgent { agent_id } => {
                 let mut map = self.controls.lock().unwrap();
                 let slot = map.entry(agent_id).or_default();

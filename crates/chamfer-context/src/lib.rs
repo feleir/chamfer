@@ -1,7 +1,9 @@
+pub mod grounding;
 pub mod repomap;
 pub mod slicer;
 pub mod tokenizer;
 
+pub use grounding::extract_external_dependency_stubs;
 pub use repomap::{IndexedFile, RepoIndex, SymbolDef};
 pub use slicer::{LARGE_FILE_LINE_THRESHOLD, SlicedContextBundle, build_surgical_context};
 pub use tokenizer::{count_tokens, meter_prompt_breakdown};
@@ -241,5 +243,79 @@ mod tests {
         // Must prioritize `src/main.js` entrypoint AND include >= 2 distinct `FILE_EXCERPT:` blocks!
         assert!(excerpts.contains("FILE_EXCERPT: src/main.js"));
         assert!(excerpts.matches("FILE_EXCERPT:").count() >= 2);
+    }
+
+    #[test]
+    fn nested_python_def_is_never_truncated_at_line_14_and_zstd_repomap_cache_persists() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".chamfer")).unwrap();
+        std::fs::create_dir_all(dir.path().join("pkg")).unwrap();
+
+        // Build a >200-line Python file where `target_outer` (>45 lines) contains a nested `def helper_closure():`
+        let mut py = String::new();
+        for i in 0..35 {
+            py.push_str(&format!(
+                "def unrelated_{i}(x):\n    y = x + {i}\n    z = y * 2\n    w = z - 1\n    return w\n\n"
+            ));
+        }
+        py.push_str("def target_outer(items):\n");
+        py.push_str("    \"\"\"Docstring line 1\n");
+        for d in 2..=22 {
+            py.push_str(&format!("    Docstring verbose example line {d}\n"));
+        }
+        py.push_str("    \"\"\"\n");
+        py.push_str("    acc = []\n");
+        py.push_str("    def helper_closure(v):\n");
+        py.push_str("        return v * 3\n");
+        for k in 0..20 {
+            py.push_str(&format!("    acc.append(helper_closure({k}))\n"));
+        }
+        py.push_str("    final_tail_marker = sum(acc)\n");
+        py.push_str("    return final_tail_marker\n");
+
+        std::fs::write(dir.path().join("pkg/algo.py"), &py).unwrap();
+
+        let idx1 = RepoIndex::build(dir.path()).unwrap();
+        assert!(
+            dir.path().join(".chamfer/cache/repomap_v2.zst").is_file(),
+            "Zstd incremental repomap cache written"
+        );
+        // Second build hits `(mtime_secs, byte_len)` cache cleanly
+        let idx2 = RepoIndex::build(dir.path()).unwrap();
+        assert_eq!(idx1.files.len(), idx2.files.len());
+
+        let bundle = build_surgical_context(
+            dir.path(),
+            &idx2,
+            "fix final_tail_marker bug in target_outer",
+            &["pkg/algo.py".into()],
+            &[],
+            String::new(),
+            1000,
+        )
+        .unwrap();
+
+        // Nested `def helper_closure` MUST NOT cause `target_outer` to chop at 14 lines — `final_tail_marker` must survive!
+        assert!(
+            bundle
+                .editable_slices_block
+                .contains("def target_outer(items):")
+        );
+        assert!(
+            bundle
+                .editable_slices_block
+                .contains("final_tail_marker = sum(acc)")
+        );
+        // Long 22-line docstring is folded with Python `# ... [elided unchanged lines` comment syntax!
+        assert!(
+            bundle
+                .editable_slices_block
+                .contains("# ... [elided unchanged lines L")
+        );
+        assert!(
+            !bundle
+                .editable_slices_block
+                .contains("Docstring verbose example line 15")
+        );
     }
 }

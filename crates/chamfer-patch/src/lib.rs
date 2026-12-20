@@ -2,13 +2,14 @@ pub mod formats;
 pub mod syntax;
 
 pub use formats::{
-    AppliedPatchSet, DiffLine, FileEditOperation, apply_operation_to_buffer,
+    AppliedPatchSet, DiffLine, FileEditOperation, UnifiedPatchHunk, apply_operation_to_buffer,
     commit_patch_set_to_disk, parse_anchored_udiff, parse_edits, parse_need_context_directives,
-    parse_search_replace, parse_whole_file, stage_operations_on_worktree, system_contract_for,
-    system_contract_for_turn,
+    parse_search_replace, parse_unified_diff_hunks, parse_whole_file, stage_operations_on_worktree,
+    stage_selected_unified_hunks, system_contract_for, system_contract_for_turn,
 };
 pub use syntax::{
-    SyntaxDiagnostic, extract_public_interface_signatures, validate_file_syntax,
+    StaticCodeMetrics, SyntaxDiagnostic, ast_normalized_fingerprint, compute_static_code_metrics,
+    extract_public_interface_signatures, graft_missing_rust_skeleton_methods, validate_file_syntax,
     verify_public_signatures_preserved,
 };
 
@@ -152,6 +153,51 @@ class BigService:
         let ops_eof = parse_edits(eof_closed, EditFormatKind::SearchReplace, None).unwrap();
         let patched_eof = apply_operation_to_buffer(Some(full_file), &ops_eof[0]).unwrap();
         assert!(patched_eof.contains("return x * 10"));
+    }
+
+    #[test]
+    fn blank_comment_fuzzy_matching_per_hunk_staging_and_crust_skeleton_grafting() {
+        // 1) Tier 3.5 blank/comment-insensitive projection & 4-char markers
+        let src = "pub fn compute_total(items: &[i64]) -> i64 {\n    // original comment skipped by model\n    let mut sum = 0;\n\n    for x in items {\n        sum += *x;\n    }\n    sum\n}\n";
+        let llm_patch = "src/math.rs\n<<<< SEARCH\npub fn compute_total(items: &[i64]) -> i64 {\n    let mut sum = 0;\n    for x in items {\n        sum += *x;\n    }\n    sum\n}\n====\npub fn compute_total(items: &[i64]) -> i64 {\n    items.iter().copied().sum()\n}\n>>>> REPLACE\n";
+        let ops = parse_edits(llm_patch, EditFormatKind::SearchReplace, None).unwrap();
+        let out = apply_operation_to_buffer(Some(src), &ops[0]).unwrap();
+        assert!(out.contains("items.iter().copied().sum()"));
+
+        // 2) Per-hunk unified diff parsing and selective staging (`[Space]` partial hunk apply)
+        let dir = tempfile::tempdir().unwrap();
+        let orig_multi = "fn alpha() -> i32 {\n    1\n}\n\nfn middle() {\n    let _ = 0;\n    let _ = 1;\n    let _ = 2;\n    let _ = 3;\n    let _ = 4;\n}\n\nfn beta() -> i32 {\n    2\n}\n";
+        std::fs::write(dir.path().join("lib.rs"), orig_multi).unwrap();
+        let full_ops = vec![
+            FileEditOperation::SearchReplace {
+                file_path: "lib.rs".into(),
+                search: "fn alpha() -> i32 {\n    1\n}".into(),
+                replace: "fn alpha() -> i32 {\n    10\n}".into(),
+            },
+            FileEditOperation::SearchReplace {
+                file_path: "lib.rs".into(),
+                search: "fn beta() -> i32 {\n    2\n}".into(),
+                replace: "fn beta() -> i32 {\n    20\n}".into(),
+            },
+        ];
+        let staged = stage_operations_on_worktree(dir.path(), &full_ops).unwrap();
+        let hunks = parse_unified_diff_hunks(&staged.unified_diff);
+        assert_eq!(hunks.len(), 2);
+        // Stage ONLY hunk 1 (`beta` -> 20), skipping hunk 0 (`alpha` stays 1)!
+        let (partial, unselected_diff) =
+            stage_selected_unified_hunks(dir.path(), &hunks, &[1]).unwrap();
+        let updated_lib = &partial["lib.rs"];
+        assert!(updated_lib.contains("fn alpha() -> i32 {\n    1\n}"));
+        assert!(updated_lib.contains("fn beta() -> i32 {\n    20\n}"));
+        assert!(unselected_diff.contains("+    10"));
+
+        // 3) CRUST-Bench missing skeleton method AST grafting
+        let skeleton = "pub fn a() -> i32 {\n    unimplemented!()\n}\n\npub fn b() -> i32 {\n    unimplemented!()\n}\n";
+        let partial_cand = "pub fn a() -> i32 {\n    42\n}\n";
+        let grafted = graft_missing_rust_skeleton_methods("src/lib.rs", skeleton, partial_cand)
+            .expect("missing skeleton fn b grafted");
+        assert!(grafted.contains("pub fn a() -> i32 {\n    42\n}"));
+        assert!(grafted.contains("pub fn b() -> i32"));
     }
 
     proptest! {

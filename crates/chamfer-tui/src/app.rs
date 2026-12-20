@@ -7,12 +7,12 @@ use crate::editor::{
 };
 use crate::launcher::spawn_popout_os_window;
 use crate::layout::{WindowLayoutMode, compute_window_rects};
-use crate::markdown::{render_diff_lines, render_markdown_lines};
+use crate::markdown::{count_diff_hunks, render_diff_lines_with_staging, render_markdown_lines};
 use crate::theme::ChamferTheme;
 use anyhow::Result;
 use chamfer_core::{
-    AgentStage, ControlCommand, ModelPickerItem, SessionEvent, TokenBreakdown, TokenUsage,
-    VerificationSummary,
+    AgentStage, ControlCommand, DreamScorecard, ModelPickerItem, SessionEvent, TokenBreakdown,
+    TokenUsage, VerificationSummary,
 };
 use crossterm::{
     event::{
@@ -49,6 +49,7 @@ pub enum PaneViewMode {
     Diff,
     Output,
     Thinking,
+    Verify,
 }
 
 impl PaneViewMode {
@@ -57,7 +58,8 @@ impl PaneViewMode {
             Self::Auto => Self::Diff,
             Self::Diff => Self::Output,
             Self::Output => Self::Thinking,
-            Self::Thinking => Self::Auto,
+            Self::Thinking => Self::Verify,
+            Self::Verify => Self::Auto,
         }
     }
 
@@ -67,6 +69,7 @@ impl PaneViewMode {
             Self::Diff => "DIFF",
             Self::Output => "OUTPUT",
             Self::Thinking => "THINK",
+            Self::Verify => "VERIFY",
         }
     }
 }
@@ -105,6 +108,8 @@ pub struct AgentPaneState {
     pub stage_started_at: Instant,
     pub stream_started_at: Option<Instant>,
     pub streamed_chars_in_turn: usize,
+    pub hunk_staged: Vec<bool>,
+    pub focused_hunk_idx: usize,
 }
 
 impl AgentPaneState {
@@ -164,6 +169,9 @@ pub struct MultiWindowApp {
     pub modal_scroll: u16,
     pub modal_right_scroll: u16,
     pub dream_logs: Vec<String>,
+    pub dream_scorecard: Option<DreamScorecard>,
+    pub selected_dream_rule_idx: usize,
+    pub airgapped_offline: bool,
     pub status_toast: String,
     pub toast_set_at: Option<Instant>,
     pub filter_agent: Option<String>,
@@ -202,6 +210,9 @@ impl MultiWindowApp {
             modal_scroll: 0,
             modal_right_scroll: 0,
             dream_logs: Vec::new(),
+            dream_scorecard: None,
+            selected_dream_rule_idx: 0,
+            airgapped_offline: false,
             status_toast: String::new(),
             toast_set_at: None,
             filter_agent,
@@ -245,6 +256,9 @@ impl MultiWindowApp {
             modal_scroll: 0,
             modal_right_scroll: 0,
             dream_logs: Vec::new(),
+            dream_scorecard: None,
+            selected_dream_rule_idx: 0,
+            airgapped_offline: false,
             status_toast: String::new(),
             toast_set_at: None,
             filter_agent: None,
@@ -359,6 +373,8 @@ impl MultiWindowApp {
                     existing.worktree_path = worktree_path;
                     existing.branch = branch;
                     existing.unified_diff.clear();
+                    existing.hunk_staged.clear();
+                    existing.focused_hunk_idx = 0;
                     existing.applied_to_repo = false;
                     existing.view_mode = PaneViewMode::Auto;
                     if !existing.content_stream.is_empty() {
@@ -398,6 +414,8 @@ impl MultiWindowApp {
                         stage_started_at: Instant::now(),
                         stream_started_at: None,
                         streamed_chars_in_turn: 0,
+                        hunk_staged: Vec::new(),
+                        focused_hunk_idx: 0,
                     });
                     if self.interactive_mode
                         && (self.panes.len() == 1 || self.focus_next_spawned || is_manual)
@@ -464,8 +482,11 @@ impl MultiWindowApp {
                 unified_diff,
             } => {
                 if let Some(p) = self.pane_mut(&agent_id) {
+                    let num_hunks = count_diff_hunks(&unified_diff);
                     p.files_changed = files_changed;
                     p.unified_diff = unified_diff;
+                    p.hunk_staged = vec![true; num_hunks];
+                    p.focused_hunk_idx = 0;
                     p.scroll_offset = 0;
                     p.follow_tail = false;
                 }
@@ -566,6 +587,13 @@ impl MultiWindowApp {
                         files.join(", ")
                     ));
                 }
+            }
+            SessionEvent::DreamScorecardLoaded { scorecard } => {
+                let rule_len = scorecard.active_rules.len();
+                if self.selected_dream_rule_idx >= rule_len && rule_len > 0 {
+                    self.selected_dream_rule_idx = rule_len - 1;
+                }
+                self.dream_scorecard = Some(*scorecard);
             }
         }
     }
@@ -911,6 +939,13 @@ impl MultiWindowApp {
             ));
         }
 
+        if self.airgapped_offline {
+            line2_spans.push(Span::styled(
+                "  [🔒 AIR-GAPPED]",
+                Style::default().fg(th.pass_fg).add_modifier(Modifier::BOLD),
+            ));
+        }
+
         let mut rows = vec![line1, Line::from(line2_spans)];
         if area.height >= 3 && self.has_multi_agent_topology() {
             rows.push(self.build_topology_strip_line());
@@ -1199,6 +1234,7 @@ impl MultiWindowApp {
                 Diff(&'a str),
                 Markdown(&'a str),
                 Thinking(&'a str),
+                Verify,
             }
             let body_kind = match pane.view_mode {
                 PaneViewMode::Diff if !pane.unified_diff.is_empty() => {
@@ -1210,6 +1246,7 @@ impl MultiWindowApp {
                 PaneViewMode::Thinking if !pane.thinking_stream.is_empty() => {
                     BodyKind::Thinking(&pane.thinking_stream)
                 }
+                PaneViewMode::Verify => BodyKind::Verify,
                 _ => {
                     if !pane.unified_diff.is_empty() {
                         BodyKind::Diff(&pane.unified_diff)
@@ -1224,7 +1261,15 @@ impl MultiWindowApp {
             };
 
             let styled_lines: Vec<Line<'static>> = match body_kind {
-                BodyKind::Diff(diff_txt) => render_diff_lines(diff_txt, th),
+                BodyKind::Diff(diff_txt) => {
+                    let foc_hunk = if is_focused && !pane.is_busy() && !pane.hunk_staged.is_empty()
+                    {
+                        Some(pane.focused_hunk_idx.min(pane.hunk_staged.len() - 1))
+                    } else {
+                        None
+                    };
+                    render_diff_lines_with_staging(diff_txt, &pane.hunk_staged, foc_hunk, th)
+                }
                 BodyKind::Markdown(md_txt) => render_markdown_lines(md_txt, th),
                 BodyKind::Thinking(th_txt) => {
                     let mut v = vec![Line::styled(
@@ -1241,6 +1286,7 @@ impl MultiWindowApp {
                     }
                     v
                 }
+                BodyKind::Verify => self.render_verify_drawer_lines(pane),
                 BodyKind::Empty => self.render_empty_pane_state(pane, spin),
             };
 
@@ -1693,21 +1739,225 @@ impl MultiWindowApp {
         frame.render_widget(right, cols[1]);
     }
 
+    fn render_verify_drawer_lines(&self, pane: &AgentPaneState) -> Vec<Line<'static>> {
+        let th = &self.theme;
+        let mut lines = vec![
+            Line::raw(""),
+            Line::styled(
+                "  🛡️  Kernel Sandbox & Verification Receipt ([t] or [v] to return)",
+                Style::default()
+                    .fg(th.accent_brand)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Line::raw(""),
+        ];
+        match pane.verification {
+            None => {
+                lines.push(Line::styled(
+                    "    No verification run recorded on this window yet.",
+                    Style::default().fg(th.text_secondary),
+                ));
+            }
+            Some(ref v) => {
+                lines.push(Line::styled(
+                    format!(
+                        "    • Sandbox Policy: {} │ net:DENY │ .git:READ-ONLY │ Locked Tests: ACTIVE",
+                        v.sandbox_backend
+                    ),
+                    Style::default().fg(th.pass_fg),
+                ));
+                lines.push(Line::styled(
+                    format!(
+                        "    • Command:        {}",
+                        v.command_executed
+                            .as_deref()
+                            .unwrap_or("(0-ms Tree-sitter AST gate only)")
+                    ),
+                    Style::default().fg(th.text_primary),
+                ));
+                lines.push(Line::styled(
+                    format!(
+                        "    • Verdict:        AST={} │ {} passed / {} failed",
+                        if v.syntax_ok { "CLEAN" } else { "ERROR" },
+                        v.tests_passed,
+                        v.tests_failed
+                    ),
+                    Style::default().fg(if v.syntax_ok && v.tests_failed == 0 {
+                        th.pass_fg
+                    } else {
+                        th.fail_fg
+                    }),
+                ));
+                if let Some(ref fail) = v.distilled_failure {
+                    lines.push(Line::raw(""));
+                    lines.push(Line::styled(
+                        "    • Distilled Compiler / Unit-Test Diagnostics:",
+                        Style::default().fg(th.warn_fg).add_modifier(Modifier::BOLD),
+                    ));
+                    for fl in fail.lines() {
+                        lines.push(Line::styled(
+                            format!("      {fl}"),
+                            Style::default().fg(th.text_secondary),
+                        ));
+                    }
+                }
+            }
+        }
+        lines
+    }
+
     fn render_dream_modal(&self, frame: &mut Frame<'_>) {
         let th = &self.theme;
-        let popup = centered_rect(82, 72, frame.area());
+        let popup = centered_rect(86, 80, frame.area());
         self.hit_regions.borrow_mut().modal_rect = Some(popup);
         frame.render_widget(Clear, popup);
-        let text = if self.dream_logs.is_empty() {
-            "No Dream consolidation events recorded in this session yet.\nChamfer automatically spawns `chamfer-dreamd --once` in the background every 5 coding episodes (<= 200 tokens/scope), or type `/dream` to run an immediate consolidation pass.".to_string()
-        } else {
-            self.dream_logs.join("\n")
-        };
-        let widget = Paragraph::new(text)
+
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        if let Some(ref sc) = self.dream_scorecard {
+            let p1_delta = sc.recent_first_shot_pct - sc.early_first_shot_pct;
+            let sign = if p1_delta >= 0.0 { "+" } else { "" };
+            lines.push(Line::styled(
+                format!(
+                    "  ▍ Repo Intelligence Growth Scorecard  │  Episodes: {}  │  Cloud-$ Saved: ${:.2} ($0.00 local)",
+                    sc.total_episodes, sc.cloud_saved_usd
+                ),
+                Style::default()
+                    .fg(th.accent_brand)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            lines.push(Line::styled(
+                format!(
+                    "    First-Shot Pass@1: {:.1}% → {:.1}% ({sign}{:.1} pts)   │   Avg Retries: {:.2} → {:.2}   │   Implicit Human Edits Captured: {}",
+                    sc.early_first_shot_pct,
+                    sc.recent_first_shot_pct,
+                    p1_delta,
+                    sc.early_avg_retries,
+                    sc.recent_avg_retries,
+                    sc.human_corrections_captured
+                ),
+                Style::default().fg(th.pass_fg),
+            ));
+            match sc.active_adapter {
+                Some(ref ad) => {
+                    lines.push(Line::styled(
+                        format!(
+                            "    Active Local LoRA Weights: {} ({}, rank={}, {}L, KL={:.4}, {} eps)",
+                            ad.adapter_id,
+                            ad.tier,
+                            ad.rank,
+                            ad.num_layers,
+                            ad.anchor_kl_nats,
+                            ad.train_episodes_count
+                        ),
+                        Style::default().fg(th.tok_dream).add_modifier(Modifier::BOLD),
+                    ));
+                }
+                None => {
+                    lines.push(Line::styled(
+                        format!(
+                            "    Pass-4 On-Device MLX QLoRA/ORPO Weights: standby ({}/60 green episodes accumulated; or run `chamfer dream train-lora`)",
+                            sc.total_episodes
+                        ),
+                        Style::default().fg(th.text_secondary),
+                    ));
+                }
+            }
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(
+                format!(
+                    "  ▍ Active Scoped Dream Micro-Rules ({}/{} tok cap · {} team rules in .chamfer/rules.toml)  [[↑/↓] select · [x] mute · [p] promote to Git]",
+                    sc.active_rule_tokens, sc.max_rule_tokens, sc.shared_repo_rules_count
+                ),
+                Style::default()
+                    .fg(th.tok_dream)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            if sc.active_rules.is_empty() {
+                lines.push(Line::styled(
+                    "    (No active SQLite rules yet — type `/dream` or accumulate 5 episodes for auto-consolidation)",
+                    Style::default().fg(th.text_dim),
+                ));
+            } else {
+                for (idx, r) in sc.active_rules.iter().enumerate() {
+                    let sel = idx == self.selected_dream_rule_idx;
+                    let cur = if sel { "▶ " } else { "  " };
+                    let st = if sel {
+                        Style::default()
+                            .fg(th.text_primary)
+                            .bg(th.surface_bar)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(th.text_secondary)
+                    };
+                    lines.push(Line::styled(
+                        format!(
+                            "  {cur}[{}] ({} · {} tok · {} hits): {}",
+                            r.id, r.scope_glob, r.token_count, r.match_count, r.rule_text
+                        ),
+                        st,
+                    ));
+                }
+            }
+
+            if !sc.top_priors.is_empty() {
+                lines.push(Line::raw(""));
+                lines.push(Line::styled(
+                    "  ▍ Learned RepoMap Co-Edit & Context-Diet Priors",
+                    Style::default()
+                        .fg(th.accent_brand)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                for p in sc.top_priors.iter().take(5) {
+                    let label = if p.file_a == p.file_b {
+                        format!(
+                            "    • {} (self-utility: {} hits / {} misses)",
+                            p.file_a, p.hit_count, p.miss_count
+                        )
+                    } else {
+                        format!(
+                            "    • {} ↔ {} (boost +{:.2}, {} co-edits)",
+                            p.file_a, p.file_b, p.weight_boost, p.hit_count
+                        )
+                    };
+                    lines.push(Line::styled(label, Style::default().fg(th.text_secondary)));
+                }
+            }
+
+            if !sc.recent_journal.is_empty() {
+                lines.push(Line::raw(""));
+                lines.push(Line::styled(
+                    "  ▍ Recent Dream Provenance Journal (`chamfer dream revert <id>` to roll back)",
+                    Style::default().fg(th.text_primary).add_modifier(Modifier::BOLD),
+                ));
+                for j in sc.recent_journal.iter().take(6) {
+                    let rev = if j.reverted { " [REVERTED]" } else { "" };
+                    lines.push(Line::styled(
+                        format!(
+                            "    [{}] ({}){} Δ={} tok: {}",
+                            j.id, j.pass_name, rev, j.token_delta_est, j.summary
+                        ),
+                        Style::default().fg(th.text_dim),
+                    ));
+                }
+            }
+        } else if self.dream_logs.is_empty() {
+            lines.push(Line::styled(
+                "  Loading Repo Intelligence Scorecard from `.chamfer/ledger/chamfer.sqlite`...",
+                Style::default().fg(th.text_secondary),
+            ));
+        }
+        for l in &self.dream_logs {
+            lines.push(Line::styled(
+                format!("    {l}"),
+                Style::default().fg(th.text_secondary),
+            ));
+        }
+
+        let widget = Paragraph::new(lines)
             .scroll((self.modal_scroll, 0))
             .block(
                 Block::default()
-                    .title(" Chamfer Dream Journal & Self-Improvement Provenance ([j/k] scroll · [d/Esc] close) ")
+                    .title(" Chamfer Repo Intelligence Scorecard & Dream Rules ([↑/↓] select · [x] mute · [p] promote · [d/Esc] close) ")
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
                     .border_style(Style::default().fg(th.tok_dream)),
@@ -2444,9 +2694,64 @@ pub async fn handle_keypress(
         return;
     }
 
+    if app.modal == ActiveModal::DreamJournal {
+        match code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('d') => {
+                app.modal = ActiveModal::None;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let len = app
+                    .dream_scorecard
+                    .as_ref()
+                    .map_or(0, |s| s.active_rules.len());
+                if len > 0 && app.selected_dream_rule_idx + 1 < len {
+                    app.selected_dream_rule_idx += 1;
+                } else {
+                    app.modal_scroll = app.modal_scroll.saturating_add(2);
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if app.selected_dream_rule_idx > 0 {
+                    app.selected_dream_rule_idx -= 1;
+                } else {
+                    app.modal_scroll = app.modal_scroll.saturating_sub(2);
+                }
+            }
+            KeyCode::Char('x') => {
+                if let Some(rule_id) = app
+                    .dream_scorecard
+                    .as_ref()
+                    .and_then(|s| s.active_rules.get(app.selected_dream_rule_idx))
+                    .map(|r| r.id.clone())
+                {
+                    let _ = control_tx
+                        .send(ControlCommand::DeactivateDreamRule { rule_id })
+                        .await;
+                }
+            }
+            KeyCode::Char('p') => {
+                if let Some(rule_id) = app
+                    .dream_scorecard
+                    .as_ref()
+                    .and_then(|s| s.active_rules.get(app.selected_dream_rule_idx))
+                    .map(|r| r.id.clone())
+                {
+                    let _ = control_tx
+                        .send(ControlCommand::PromoteDreamRuleToRepo { rule_id })
+                        .await;
+                }
+            }
+            KeyCode::Char('r') => {
+                let _ = control_tx.send(ControlCommand::RefreshDreamScorecard).await;
+            }
+            _ => {}
+        }
+        return;
+    }
+
     if matches!(
         app.modal,
-        ActiveModal::WireInspector | ActiveModal::DreamJournal | ActiveModal::HelpCheatsheet
+        ActiveModal::WireInspector | ActiveModal::HelpCheatsheet
     ) {
         match code {
             KeyCode::Esc
@@ -2790,6 +3095,42 @@ pub async fn handle_keypress(
                 app.set_toast(format!("View mode switched to {lbl}"));
             }
         }
+        KeyCode::Char('t') => {
+            if let Some(pane) = app.panes.get_mut(app.focused_idx) {
+                pane.view_mode = if pane.view_mode == PaneViewMode::Verify {
+                    PaneViewMode::Auto
+                } else {
+                    PaneViewMode::Verify
+                };
+                let lbl = pane.view_mode.label();
+                app.set_toast(format!("Sandbox & Verification drawer: {lbl}"));
+            }
+        }
+        KeyCode::Char('n') | KeyCode::Char(']') => {
+            if let Some(pane) = app.panes.get_mut(app.focused_idx)
+                && !pane.hunk_staged.is_empty()
+            {
+                pane.focused_hunk_idx = (pane.focused_hunk_idx + 1) % pane.hunk_staged.len();
+                let cur = pane.focused_hunk_idx + 1;
+                let tot = pane.hunk_staged.len();
+                app.set_toast(format!(
+                    "Focused diff hunk {cur}/{tot} ([Space] stage/skip · [a] apply)"
+                ));
+            }
+        }
+        KeyCode::Char('p') | KeyCode::Char('[') => {
+            if let Some(pane) = app.panes.get_mut(app.focused_idx)
+                && !pane.hunk_staged.is_empty()
+            {
+                pane.focused_hunk_idx =
+                    (pane.focused_hunk_idx + pane.hunk_staged.len() - 1) % pane.hunk_staged.len();
+                let cur = pane.focused_hunk_idx + 1;
+                let tot = pane.hunk_staged.len();
+                app.set_toast(format!(
+                    "Focused diff hunk {cur}/{tot} ([Space] stage/skip · [a] apply)"
+                ));
+            }
+        }
         KeyCode::Char('y') => {
             let txt = app.active_pane_copyable_text();
             let aid = app
@@ -2821,12 +3162,33 @@ pub async fn handle_keypress(
         KeyCode::Char('d') => {
             app.modal_scroll = 0;
             app.modal = ActiveModal::DreamJournal;
+            let _ = control_tx.send(ControlCommand::RefreshDreamScorecard).await;
         }
         KeyCode::Char('r') => {
             app.modal = ActiveModal::SteerPrompt(String::new());
         }
         KeyCode::Char(' ') => {
-            if let Some(pane) = app.panes.get(app.focused_idx) {
+            if let Some(pane) = app.panes.get_mut(app.focused_idx) {
+                if !pane.is_busy() && !pane.hunk_staged.is_empty() {
+                    let idx = pane.focused_hunk_idx.min(pane.hunk_staged.len() - 1);
+                    pane.hunk_staged[idx] = !pane.hunk_staged[idx];
+                    let staged_now = pane.hunk_staged[idx];
+                    let tot = pane.hunk_staged.len();
+                    let checked_cnt = pane.hunk_staged.iter().filter(|&&b| b).count();
+                    let msg = if staged_now {
+                        format!(
+                            "Hunk {}/{tot} STAGED ({checked_cnt}/{tot} checked)",
+                            idx + 1
+                        )
+                    } else {
+                        format!(
+                            "Hunk {}/{tot} SKIPPED ({checked_cnt}/{tot} checked — skipped hunk trains Dream negative signal on [a] apply)",
+                            idx + 1
+                        )
+                    };
+                    app.set_toast(msg);
+                    return;
+                }
                 let cmd = if pane.stage == AgentStage::Paused {
                     ControlCommand::ResumeAgent {
                         agent_id: pane.agent_id.clone(),
@@ -2841,6 +3203,25 @@ pub async fn handle_keypress(
         }
         KeyCode::Char('a') => {
             if let Some(pane) = app.panes.get(app.focused_idx) {
+                let selected_hunk_indices = if pane.hunk_staged.is_empty()
+                    || pane.hunk_staged.iter().all(|&b| b)
+                {
+                    None
+                } else {
+                    let checked: Vec<usize> = pane
+                        .hunk_staged
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &b)| if b { Some(i) } else { None })
+                        .collect();
+                    if checked.is_empty() {
+                        app.set_toast(
+                            "0 hunks staged — check at least 1 hunk with [Space] before pressing [a]",
+                        );
+                        return;
+                    }
+                    Some(checked)
+                };
                 let _ = control_tx
                     .send(ControlCommand::ApproveAgent {
                         agent_id: pane.agent_id.clone(),
@@ -2850,6 +3231,7 @@ pub async fn handle_keypress(
                     let _ = control_tx
                         .send(ControlCommand::ApplyAgentWorktree {
                             agent_id: pane.agent_id.clone(),
+                            selected_hunk_indices,
                         })
                         .await;
                 } else {

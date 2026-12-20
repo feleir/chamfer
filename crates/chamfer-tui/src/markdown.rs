@@ -179,11 +179,26 @@ fn parse_inline_markdown(line: &str, theme: &ChamferTheme) -> Vec<Span<'static>>
 }
 
 /// Delta-inspired unified diff renderer with collapsed file pills, dual old/new gutter line numbers,
-/// and subtle dark-emerald / dark-crimson line tinting.
+/// subtle dark-emerald / dark-crimson line tinting, and optional per-hunk `[✓]/[✗]` staging badges.
 pub fn render_diff_lines(diff: &str, theme: &ChamferTheme) -> Vec<Line<'static>> {
+    render_diff_lines_with_staging(diff, &[], None, theme)
+}
+
+pub fn count_diff_hunks(diff: &str) -> usize {
+    diff.lines().filter(|l| l.starts_with("@@")).count()
+}
+
+pub fn render_diff_lines_with_staging(
+    diff: &str,
+    hunk_staged: &[bool],
+    focused_hunk: Option<usize>,
+    theme: &ChamferTheme,
+) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     let mut old_ln: Option<u32> = None;
     let mut new_ln: Option<u32> = None;
+    let mut current_hunk_idx: usize = 0;
+    let total_hunks = hunk_staged.len();
 
     for l in diff.lines() {
         if l.starts_with("diff --git ") || l.starts_with("index ") {
@@ -215,10 +230,46 @@ pub fn render_diff_lines(diff: &str, theme: &ChamferTheme) -> Vec<Line<'static>>
             let (o_start, n_start) = parse_hunk_header_numbers(l);
             old_ln = o_start;
             new_ln = n_start;
-            out.push(Line::styled(
-                format!("  {l}"),
-                Style::default().fg(theme.diff_hunk_fg),
-            ));
+            let h_idx = current_hunk_idx;
+            current_hunk_idx += 1;
+            if total_hunks > 0 && h_idx < total_hunks {
+                let staged = hunk_staged[h_idx];
+                let is_foc = focused_hunk == Some(h_idx);
+                let cursor = if is_foc { "▶ " } else { "  " };
+                let badge = if staged {
+                    format!("[✓ Stage {}/{total_hunks}] ", h_idx + 1)
+                } else {
+                    format!("[✗ Skip  {}/{total_hunks}] ", h_idx + 1)
+                };
+                let badge_color = if staged { theme.pass_fg } else { theme.warn_fg };
+                let mut spans = vec![
+                    Span::styled(
+                        cursor,
+                        Style::default()
+                            .fg(theme.target_border)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        badge,
+                        Style::default()
+                            .fg(badge_color)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(l.to_string(), Style::default().fg(theme.diff_hunk_fg)),
+                ];
+                if is_foc {
+                    spans.push(Span::styled(
+                        "  ([Space] toggle · [n/p] hunk · [a] apply)",
+                        Style::default().fg(theme.text_dim),
+                    ));
+                }
+                out.push(Line::from(spans));
+            } else {
+                out.push(Line::styled(
+                    format!("  {l}"),
+                    Style::default().fg(theme.diff_hunk_fg),
+                ));
+            }
             continue;
         }
         if l.starts_with("// Main Agent Coordinated") || l.starts_with("//   • ") {

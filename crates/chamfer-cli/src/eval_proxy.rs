@@ -208,6 +208,7 @@ async fn execute_assisted_completion(
         num_ctx: 8192,
         max_output_tokens: req.max_tokens,
         thinking: state.thinking_mode,
+        response_format: None,
     };
 
     let mut resp = llm.generate(gen_req).await?;
@@ -254,6 +255,7 @@ async fn execute_assisted_completion(
                     num_ctx: 8192,
                     max_output_tokens: req.max_tokens,
                     thinking: ThinkingMode::Off,
+                    response_format: None,
                 })
                 .await?;
             total_in += repair_resp.usage.input_tokens;

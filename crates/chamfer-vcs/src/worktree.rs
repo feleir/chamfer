@@ -366,6 +366,97 @@ impl WorktreeManager {
         }
     }
 
+    /// Applies ONLY the developer-selected subset of unified diff hunks (`selected_indices`) from `handle`
+    /// onto `repo_root`, returning `(applied_files, undo_backups, rejected_hunks_negative_diff)`.
+    #[allow(clippy::type_complexity)]
+    pub fn apply_selected_hunks_with_backup(
+        &self,
+        handle: &WorktreeHandle,
+        selected_indices: &[usize],
+    ) -> Result<(Vec<String>, Vec<(String, Option<Vec<u8>>)>, Option<String>)> {
+        let diff = self.diff_worktree(handle)?;
+        let all_hunks = chamfer_patch::parse_unified_diff_hunks(&diff.unified_diff);
+        if all_hunks.is_empty() || selected_indices.len() >= all_hunks.len() {
+            let (applied, backups) = self.apply_worktree_with_backup(handle)?;
+            return Ok((applied, backups, None));
+        }
+
+        let (patched_buffers, rejected_diff) = chamfer_patch::stage_selected_unified_hunks(
+            &self.repo_root,
+            &all_hunks,
+            selected_indices,
+        )?;
+        let mut applied = Vec::new();
+        let mut backups = Vec::new();
+
+        for (rel, new_content) in patched_buffers {
+            let dst = self.repo_root.join(&rel);
+            let prev_bytes = if dst.is_file() {
+                std::fs::read(&dst).ok()
+            } else {
+                None
+            };
+            backups.push((rel.clone(), prev_bytes));
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&dst, new_content)?;
+            applied.push(rel);
+        }
+
+        let neg = if rejected_diff.trim().is_empty() {
+            None
+        } else {
+            Some(rejected_diff)
+        };
+        Ok((applied, backups, neg))
+    }
+
+    /// Implicit Zero-Ceremony Human Feedback Loop:
+    /// Diffs previously applied episode file snapshots against the developer's current working tree,
+    /// recording any manual post-apply human edits into `episodes.user_correction_diff` automatically!
+    pub fn capture_implicit_human_corrections(
+        &self,
+        ledger: &chamfer_core::LedgerStore,
+    ) -> Result<usize> {
+        let pending = ledger.list_pending_applied_snapshots()?;
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        let mut by_episode: std::collections::BTreeMap<String, Vec<(String, String)>> =
+            std::collections::BTreeMap::new();
+        for (ep_id, rel, applied_src) in pending {
+            by_episode
+                .entry(ep_id)
+                .or_default()
+                .push((rel, applied_src));
+        }
+
+        let mut captured_count = 0usize;
+        for (ep_id, files) in by_episode {
+            let mut combined_diff = String::new();
+            for (rel, applied_src) in &files {
+                let cur_path = self.repo_root.join(rel);
+                if let Ok(cur_src) = std::fs::read_to_string(&cur_path)
+                    && &cur_src != applied_src
+                {
+                    let d = TextDiff::from_lines(applied_src.as_str(), cur_src.as_str())
+                        .unified_diff()
+                        .context_radius(2)
+                        .header(&format!("agent/{rel}"), &format!("user/{rel}"))
+                        .to_string();
+                    combined_diff.push_str(&d);
+                }
+            }
+            if !combined_diff.is_empty() {
+                ledger.record_user_correction(&ep_id, &combined_diff)?;
+                ledger.mark_applied_snapshot_captured(&ep_id)?;
+                captured_count += 1;
+            }
+        }
+        Ok(captured_count)
+    }
+
     pub fn remove_worktree(&self, handle: &WorktreeHandle, delete_branch: bool) -> Result<()> {
         let _ = run_git(
             &self.repo_root,

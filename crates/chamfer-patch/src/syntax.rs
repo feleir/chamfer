@@ -66,7 +66,7 @@ fn validate_treesitter(file_path: &str, source: &str, language: Language) -> Vec
 
     let mut diags = Vec::new();
     collect_error_nodes(root, file_path, source, &mut diags);
-    diags.truncate(5); // Cap diagnostics strictly to avoid token bloat
+    diags.truncate(5);
     diags
 }
 
@@ -110,33 +110,46 @@ fn collect_error_nodes(
     }
 }
 
-/// 0-ms Tree-sitter Interface Signature Guard: extracts normalized public Rust/Python function
-/// headers (`pub fn name(params) -> ret`) from a starter stub so migrations & spec runs cannot
-/// silently mutate public parameter/return types (e.g. changing `&str` to `Option<&str>`).
+/// 0-ms Tree-sitter Interface Signature Guard: extracts normalized public Rust (`pub fn`, `pub const fn`,
+/// `pub async fn`) and Python (`def name(...)`) contract headers so migrations & swarms cannot
+/// silently break public signatures.
 pub fn extract_public_interface_signatures(file_path: &str, source: &str) -> Vec<(String, String)> {
     let ext = Path::new(file_path)
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if ext != "rs" {
-        return Vec::new();
-    }
     let mut parser = Parser::new();
-    let lang = Language::from(tree_sitter_rust::LANGUAGE);
-    if parser.set_language(&lang).is_err() {
-        return Vec::new();
+    match ext.as_str() {
+        "rs" => {
+            let lang = Language::from(tree_sitter_rust::LANGUAGE);
+            if parser.set_language(&lang).is_err() {
+                return Vec::new();
+            }
+            let Some(tree) = parser.parse(source, None) else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            collect_rust_pub_fn_sigs(tree.root_node(), source.as_bytes(), "", &mut out);
+            out
+        }
+        "py" => {
+            let lang = Language::from(tree_sitter_python::LANGUAGE);
+            if parser.set_language(&lang).is_err() {
+                return Vec::new();
+            }
+            let Some(tree) = parser.parse(source, None) else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            collect_python_def_sigs(tree.root_node(), source.as_bytes(), "", &mut out);
+            out
+        }
+        _ => Vec::new(),
     }
-    let Some(tree) = parser.parse(source, None) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    collect_rust_pub_fn_sigs(tree.root_node(), source.as_bytes(), "", &mut out);
-    out
 }
 
-/// Verifies in 0 ms that every starter `pub fn` signature is preserved verbatim (normalized for whitespace
-/// and harmless `mut` parameter bindings) before invoking slow `cargo test` builds.
+/// Verifies in 0 ms that every starter public signature is preserved verbatim before invoking slow builds.
 pub fn verify_public_signatures_preserved(
     file_path: &str,
     expected_sigs: &[(String, String)],
@@ -145,6 +158,7 @@ pub fn verify_public_signatures_preserved(
     if expected_sigs.is_empty() {
         return Vec::new();
     }
+    let is_py = file_path.ends_with(".py");
     let candidate = extract_public_interface_signatures(file_path, candidate_source);
     let mut violations = Vec::new();
     for (qualified_name, expected_sig) in expected_sigs {
@@ -153,7 +167,12 @@ pub fn verify_public_signatures_preserved(
                 "{file_path}: missing required public function `{expected_sig}`"
             )),
             Some((_, actual_sig)) => {
-                if normalize_rust_sig(actual_sig) != normalize_rust_sig(expected_sig) {
+                let same = if is_py {
+                    normalize_python_sig(actual_sig) == normalize_python_sig(expected_sig)
+                } else {
+                    normalize_rust_sig(actual_sig) == normalize_rust_sig(expected_sig)
+                };
+                if !same {
                     violations.push(format!(
                         "{file_path}: altered public signature `{actual_sig}` (MUST keep exact `{expected_sig}`)"
                     ));
@@ -166,12 +185,92 @@ pub fn verify_public_signatures_preserved(
 }
 
 fn normalize_rust_sig(sig: &str) -> String {
-    // Allow adding `mut ` before local parameter names (`mut x: i32` vs `x: i32`), which is ABI/caller-identical in Rust!
     sig.replace("(mut ", "(")
         .replace(", mut ", ", ")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn normalize_python_sig(sig: &str) -> String {
+    let head = sig.split("->").next().unwrap_or(sig);
+    let Some((before_p, after_p)) = head.split_once('(') else {
+        return head.trim().to_string();
+    };
+    let params_raw = after_p.rsplit_once(')').map_or(after_p, |(p, _)| p);
+    let param_names: Vec<String> = params_raw
+        .split(',')
+        .map(|p| {
+            p.split(':')
+                .next()
+                .unwrap_or(p)
+                .split('=')
+                .next()
+                .unwrap_or(p)
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    format!("{}({})", before_p.trim(), param_names.join(","))
+}
+
+fn collect_python_def_sigs(
+    node: Node<'_>,
+    src: &[u8],
+    scope_prefix: &str,
+    out: &mut Vec<(String, String)>,
+) {
+    match node.kind() {
+        "function_definition" => {
+            if let Some(name_node) = node.child_by_field_name("name")
+                && let Ok(fn_name) = name_node.utf8_text(src)
+                && (!fn_name.starts_with('_') || fn_name == "__init__")
+            {
+                let header = node
+                    .child_by_field_name("body")
+                    .map(|b| {
+                        std::str::from_utf8(&src[node.start_byte()..b.start_byte()]).unwrap_or("")
+                    })
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .trim_end_matches(':')
+                    .trim()
+                    .to_string();
+                let qname = if scope_prefix.is_empty() {
+                    fn_name.to_string()
+                } else {
+                    format!("{scope_prefix}.{fn_name}")
+                };
+                out.push((qname, header));
+            }
+            return;
+        }
+        "class_definition" => {
+            if let Some(name_node) = node.child_by_field_name("name")
+                && let Ok(cls_name) = name_node.utf8_text(src)
+                && !cls_name.starts_with('_')
+            {
+                let next_prefix = if scope_prefix.is_empty() {
+                    cls_name.to_string()
+                } else {
+                    format!("{scope_prefix}.{cls_name}")
+                };
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    collect_python_def_sigs(child, src, &next_prefix, out);
+                }
+            }
+            return;
+        }
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_python_def_sigs(child, src, scope_prefix, out);
+    }
 }
 
 fn collect_rust_pub_fn_sigs(
@@ -193,7 +292,9 @@ fn collect_rust_pub_fn_sigs(
                 .trim_end_matches('{')
                 .trim()
                 .to_string();
-            if (header.starts_with("pub fn ") || header.starts_with("pub const fn "))
+            if (header.starts_with("pub fn ")
+                || header.starts_with("pub const fn ")
+                || header.starts_with("pub async fn "))
                 && let Some(name_node) = node.child_by_field_name("name")
                 && let Ok(fn_name) = name_node.utf8_text(src)
             {
@@ -231,5 +332,151 @@ fn collect_rust_pub_fn_sigs(
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         collect_rust_pub_fn_sigs(child, src, scope_prefix, out);
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StaticCodeMetrics {
+    pub cyclomatic_complexity: i32,
+    pub anti_pattern_count: i32,
+    pub unsafe_block_count: i32,
+}
+
+pub fn compute_static_code_metrics(file_path: &str, source: &str) -> StaticCodeMetrics {
+    let is_rs = file_path.ends_with(".rs");
+    let is_py = file_path.ends_with(".py");
+    let prod_slice = if is_rs {
+        source.split("#[cfg(test)]").next().unwrap_or(source)
+    } else {
+        source
+    };
+
+    let mut cc = 1i32;
+    let mut anti = 0i32;
+    let mut unsafe_cnt = 0i32;
+
+    for line in prod_slice.lines() {
+        let tr = line.trim();
+        if tr.is_empty() || (is_rs && tr.starts_with("//")) || (is_py && tr.starts_with('#')) {
+            continue;
+        }
+        for kw in [
+            "if ", "else if ", "elif ", "for ", "while ", "match ", "case ", "&&", "||",
+        ] {
+            if tr.contains(kw) {
+                cc += 1;
+            }
+        }
+        if is_rs {
+            if tr.contains(".unwrap()") {
+                anti += 1;
+            }
+            if tr.contains("todo!(") || tr.contains("unimplemented!(") {
+                anti += 2;
+            }
+            if tr.starts_with("unsafe ") || tr.contains(" unsafe {") || tr.starts_with("unsafe{") {
+                unsafe_cnt += 1;
+                anti += 3;
+            }
+        } else if is_py {
+            if tr == "except:" || tr.starts_with("except:") {
+                anti += 1;
+            }
+            if tr.contains("NotImplementedError") {
+                anti += 2;
+            }
+        }
+    }
+
+    StaticCodeMetrics {
+        cyclomatic_complexity: cc,
+        anti_pattern_count: anti,
+        unsafe_block_count: unsafe_cnt,
+    }
+}
+
+pub fn ast_normalized_fingerprint(file_path: &str, source: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let is_py = file_path.ends_with(".py");
+    let mut canonical = String::with_capacity(source.len());
+    for line in source.lines() {
+        let tr = line.trim();
+        if tr.is_empty() || (is_py && tr.starts_with('#')) || (!is_py && tr.starts_with("//")) {
+            continue;
+        }
+        canonical.push_str(tr);
+        canonical.push('\n');
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+pub fn graft_missing_rust_skeleton_methods(
+    file_path: &str,
+    starter_source: &str,
+    candidate_source: &str,
+) -> Option<String> {
+    if !file_path.ends_with(".rs") {
+        return None;
+    }
+    let expected = extract_public_interface_signatures(file_path, starter_source);
+    if expected.is_empty() {
+        return None;
+    }
+    let actual = extract_public_interface_signatures(file_path, candidate_source);
+    let missing: Vec<&(String, String)> = expected
+        .iter()
+        .filter(|(qname, _)| !actual.iter().any(|(aname, _)| aname == qname))
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+
+    let mut top_level_stubs = Vec::new();
+    let mut impl_stubs: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+
+    for (qname, sig) in missing {
+        let name_lower = qname.to_ascii_lowercase();
+        let is_unit_return = !sig.contains("->") || sig.ends_with("-> ()");
+        let is_raii_drop_like = name_lower.ends_with("free")
+            || name_lower.ends_with("delete")
+            || name_lower.ends_with("destroy")
+            || name_lower.ends_with("clear")
+            || name_lower.ends_with("close");
+        let body = if is_unit_return && is_raii_drop_like {
+            "{}"
+        } else if sig.ends_with("-> bool") {
+            "{ false }"
+        } else if sig.ends_with("-> usize") || sig.ends_with("-> i32") || sig.ends_with("-> u32") {
+            "{ 0 }"
+        } else if sig.contains("-> Option<") {
+            "{ None }"
+        } else {
+            "{ unimplemented!() }"
+        };
+        let stub = format!("    {sig} {body}");
+        if let Some((ty, _)) = qname.split_once("::") {
+            impl_stubs.entry(ty.to_string()).or_default().push(stub);
+        } else {
+            top_level_stubs.push(format!("{sig} {body}"));
+        }
+    }
+
+    let mut grafted = candidate_source.trim_end().to_string();
+    for (ty, stubs) in impl_stubs {
+        grafted.push_str(&format!("\n\nimpl {ty} {{\n{}\n}}\n", stubs.join("\n")));
+    }
+    for stub in top_level_stubs {
+        grafted.push_str(&format!("\n{stub}\n"));
+    }
+
+    if validate_file_syntax(file_path, &grafted).is_empty()
+        && verify_public_signatures_preserved(file_path, &expected, &grafted).is_empty()
+    {
+        Some(grafted)
+    } else {
+        None
     }
 }

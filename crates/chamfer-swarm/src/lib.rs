@@ -1,5 +1,6 @@
 pub mod autonomy;
 pub mod bus;
+pub mod funnel;
 pub mod migration;
 pub mod pipeline;
 pub mod swarms;
@@ -726,5 +727,105 @@ mod tests {
                 "pkg/shipping.py".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn adaptive_thinking_controller_and_numbered_or_json_planner_never_drop_m2_subagents() {
+        use chamfer_core::{ThinkingMode, VerificationSummary};
+
+        let ok_ver = VerificationSummary::default();
+        // Simple single-file Turn 0 -> ThinkingMode::Off (0 wasted reasoning tokens!)
+        assert_eq!(
+            funnel::select_adaptive_thinking_budget(
+                true,
+                None,
+                0,
+                &["src/util.py".into()],
+                "Add helper trim_spaces",
+                false,
+                &ok_ver,
+                false,
+            ),
+            ThinkingMode::Off
+        );
+        // Multi-file or Rust borrow/lifetime synthesis Turn 0 -> Budget(256)
+        assert_eq!(
+            funnel::select_adaptive_thinking_budget(
+                true,
+                None,
+                0,
+                &["src/a.rs".into(), "src/b.rs".into()],
+                "Implement lifetime-generic iterator adapter",
+                false,
+                &ok_ver,
+                false,
+            ),
+            ThinkingMode::Budget(256)
+        );
+        // Turn 1 failing UT / borrow error -> Budget(1024)
+        let fail_ver = VerificationSummary {
+            syntax_ok: true,
+            tests_passed: 2,
+            tests_failed: 1,
+            distilled_failure: Some("error[E0382]: use of moved value".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            funnel::select_adaptive_thinking_budget(
+                true,
+                None,
+                1,
+                &["src/a.rs".into()],
+                "Fix moved value",
+                false,
+                &fail_ver,
+                true,
+            ),
+            ThinkingMode::Budget(512)
+        );
+
+        // Default mode stays ultra-lean N=1; `--boost` (`boost_samples=3`) escalates continuous-batched `vllm/` to N=3
+        let vllm_default = funnel::decide_turn_portfolio(
+            "vllm",
+            "vllm/mlx-community/Qwen3.5-4B-MLX-4bit",
+            1,
+            0.0,
+            ThinkingMode::Budget(256),
+            true,
+            1,
+            None,
+        );
+        assert_eq!(vllm_default.len(), 1);
+        let vllm_boost = funnel::decide_turn_portfolio(
+            "vllm",
+            "vllm/mlx-community/Qwen3.5-4B-MLX-4bit",
+            1,
+            0.0,
+            ThinkingMode::Budget(256),
+            true,
+            3,
+            None,
+        );
+        assert_eq!(vllm_boost.len(), 3);
+
+        // M2 regression: JSON planner output AND numbered-list planner output both parse into parallel subagents!
+        let prod_files = vec![
+            "pkg/discounts.py".to_string(),
+            "pkg/shipping.py".to_string(),
+            "pkg/tax.py".to_string(),
+        ];
+
+        let json_plan = r#"{"mode":"SUBAGENTS","shared_contract":"discounts, shipping, tax","subagents":[
+            {"wave":0,"files":["pkg/discounts.py"],"objective":"Implement 10% discount"},
+            {"wave":0,"files":["pkg/shipping.py"],"objective":"Implement shipping fee"},
+            {"wave":1,"files":["pkg/tax.py"],"objective":"Implement regional tax"}
+        ]}"#;
+        let (contract_json, subs_json) = parse_planner_response(json_plan, &prod_files);
+        assert!(contract_json.is_some());
+        assert_eq!(subs_json.len(), 3);
+
+        let numbered_plan = "1. `pkg/discounts.py`: Implement 10% discount logic\n2. `pkg/shipping.py`: Implement per-kg shipping fee\n";
+        let (_contract_num, subs_num) = parse_planner_response(numbered_plan, &prod_files);
+        assert_eq!(subs_num.len(), 2);
     }
 }

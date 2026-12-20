@@ -16,7 +16,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.87"
 license = "MIT OR Apache-2.0"
@@ -34,17 +34,17 @@ codegen-units = 1
 strip = "symbols"
 
 [workspace.dependencies]
-chamfer-core = { version = "0.3.0", path = "crates/chamfer-core" }
-chamfer-sandbox = { version = "0.3.0", path = "crates/chamfer-sandbox" }
-chamfer-context = { version = "0.3.0", path = "crates/chamfer-context" }
-chamfer-patch = { version = "0.3.0", path = "crates/chamfer-patch" }
-chamfer-verify = { version = "0.3.0", path = "crates/chamfer-verify" }
-chamfer-llm = { version = "0.3.0", path = "crates/chamfer-llm" }
-chamfer-vcs = { version = "0.3.0", path = "crates/chamfer-vcs" }
-chamfer-swarm = { version = "0.3.0", path = "crates/chamfer-swarm" }
-chamfer-dream = { version = "0.3.0", path = "crates/chamfer-dream" }
-chamfer-tui = { version = "0.3.0", path = "crates/chamfer-tui" }
-chamfer-bench = { version = "0.3.0", path = "crates/chamfer-bench" }
+chamfer-core = { version = "0.4.0", path = "crates/chamfer-core" }
+chamfer-sandbox = { version = "0.4.0", path = "crates/chamfer-sandbox" }
+chamfer-context = { version = "0.4.0", path = "crates/chamfer-context" }
+chamfer-patch = { version = "0.4.0", path = "crates/chamfer-patch" }
+chamfer-verify = { version = "0.4.0", path = "crates/chamfer-verify" }
+chamfer-llm = { version = "0.4.0", path = "crates/chamfer-llm" }
+chamfer-vcs = { version = "0.4.0", path = "crates/chamfer-vcs" }
+chamfer-swarm = { version = "0.4.0", path = "crates/chamfer-swarm" }
+chamfer-dream = { version = "0.4.0", path = "crates/chamfer-dream" }
+chamfer-tui = { version = "0.4.0", path = "crates/chamfer-tui" }
+chamfer-bench = { version = "0.4.0", path = "crates/chamfer-bench" }
 
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }

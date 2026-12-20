@@ -258,21 +258,32 @@ pub fn ast_three_way_merge(
         let o = ours_map.get(k).copied();
         let t = theirs_map.get(k).copied();
 
-        let chosen = match (b, o, t) {
+        let chosen: Option<std::borrow::Cow<'_, str>> = match (b, o, t) {
             // Identical in both branches
-            (_, Some(ov), Some(tv)) if ov.trim() == tv.trim() => Some(ov),
+            (_, Some(ov), Some(tv)) if ov.trim() == tv.trim() => {
+                Some(std::borrow::Cow::Borrowed(ov))
+            }
             // Unchanged in Ours, modified in Theirs
-            (Some(bv), Some(ov), Some(tv)) if bv.trim() == ov.trim() => Some(tv),
+            (Some(bv), Some(ov), Some(tv)) if bv.trim() == ov.trim() => {
+                Some(std::borrow::Cow::Borrowed(tv))
+            }
             // Unchanged in Theirs, modified in Ours
-            (Some(bv), Some(ov), Some(tv)) if bv.trim() == tv.trim() => Some(ov),
+            (Some(bv), Some(ov), Some(tv)) if bv.trim() == tv.trim() => {
+                Some(std::borrow::Cow::Borrowed(ov))
+            }
             // Deleted in Theirs while unchanged in Ours
             (Some(bv), Some(ov), None) if bv.trim() == ov.trim() => None,
             // Deleted in Ours while unchanged in Theirs
             (Some(bv), None, Some(tv)) if bv.trim() == tv.trim() => None,
             // Added only in Ours
-            (None, Some(ov), None) => Some(ov),
+            (None, Some(ov), None) => Some(std::borrow::Cow::Borrowed(ov)),
             // Added only in Theirs
-            (None, None, Some(tv)) => Some(tv),
+            (None, None, Some(tv)) => Some(std::borrow::Cow::Borrowed(tv)),
+            // Both branches touched the same `impl` or `class` container: attempt recursive member-level 3-way AST merge!
+            (Some(bv), Some(ov), Some(tv)) => {
+                let merged = try_merge_container_members(bv, ov, tv, &language)?;
+                Some(std::borrow::Cow::<'_, str>::Owned(merged))
+            }
             // True semantic collision on the exact same AST symbol!
             _ => return None,
         };
@@ -311,6 +322,7 @@ fn extract_top_level_items(source: &str, language: &Language) -> Option<Vec<AstD
     let mut items = Vec::new();
     let mut pending_prefix = String::new();
     let mut anon_counter = 0usize;
+    let mut key_counts: BTreeMap<String, usize> = BTreeMap::new();
 
     for child in children {
         let kind = child.kind();
@@ -334,19 +346,177 @@ fn extract_top_level_items(source: &str, language: &Language) -> Option<Vec<AstD
             s
         };
 
-        let key = derive_ast_item_key(child, bytes, &mut anon_counter);
+        let raw_key = derive_ast_item_key(child, bytes, &mut anon_counter);
+        let occ = key_counts.entry(raw_key.clone()).or_insert(0);
+        *occ += 1;
+        let key = if *occ == 1 {
+            raw_key
+        } else {
+            format!("{raw_key}::#{}", *occ)
+        };
         items.push(AstDeclItem {
             key,
             source_text: full_text,
         });
     }
 
-    //Ensure no duplicate keys exist within a single revision (which would make key-based merge ambiguous)
-    let unique: HashSet<&str> = items.iter().map(|i| i.key.as_str()).collect();
-    if unique.len() != items.len() {
+    // Preserve trailing EOF comments instead of silently dropping them!
+    if !pending_prefix.trim().is_empty() {
+        items.push(AstDeclItem {
+            key: "eof_comments::#1".into(),
+            source_text: pending_prefix,
+        });
+    }
+
+    Some(items)
+}
+
+/// Recursively merges distinct methods/constants inside a shared `impl_item` or Python `class_definition`!
+fn try_merge_container_members(
+    base_src: &str,
+    ours_src: &str,
+    theirs_src: &str,
+    language: &Language,
+) -> Option<String> {
+    let extract_members = |src: &str| -> Option<(String, Vec<AstDeclItem>, String)> {
+        let mut parser = Parser::new();
+        parser.set_language(language).ok()?;
+        let tree = parser.parse(src, None)?;
+        let root = tree.root_node();
+        if root.has_error() {
+            return None;
+        }
+        let mut cur = root.walk();
+        let container = root.children(&mut cur).find(|n| {
+            matches!(
+                n.kind(),
+                "impl_item" | "trait_item" | "mod_item" | "class_definition"
+            )
+        })?;
+        let body = container.child_by_field_name("body")?;
+        let bytes = src.as_bytes();
+
+        let is_braced = container.kind() != "class_definition";
+        let header_end = if is_braced {
+            body.start_byte() + 1
+        } else {
+            body.start_byte()
+        };
+        let header = std::str::from_utf8(&bytes[..header_end]).ok()?.to_string();
+        let footer = if is_braced {
+            "\n}".to_string()
+        } else {
+            String::new()
+        };
+
+        let mut bcur = body.walk();
+        let mut members = Vec::new();
+        let mut pending = String::new();
+        let mut anon = 0usize;
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for ch in body.children(&mut bcur) {
+            let k = ch.kind();
+            if k == "{" || k == "}" {
+                continue;
+            }
+            let txt = ch.utf8_text(bytes).ok()?;
+            if k == "line_comment"
+                || k == "block_comment"
+                || k == "attribute_item"
+                || k == "comment"
+            {
+                pending.push_str("    ");
+                pending.push_str(txt.trim());
+                pending.push('\n');
+                continue;
+            }
+            let indent = "    ";
+            let indented_body = txt
+                .lines()
+                .enumerate()
+                .map(|(idx, l)| {
+                    if idx == 0 {
+                        format!("{indent}{}", l.trim_start())
+                    } else {
+                        l.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let full = if pending.is_empty() {
+                indented_body
+            } else {
+                let mut p = std::mem::take(&mut pending);
+                p.push_str(&indented_body);
+                p
+            };
+            let rk = derive_ast_item_key(ch, bytes, &mut anon);
+            let occ = counts.entry(rk.clone()).or_insert(0);
+            *occ += 1;
+            let key = if *occ == 1 {
+                rk
+            } else {
+                format!("{rk}::#{}", *occ)
+            };
+            members.push(AstDeclItem {
+                key,
+                source_text: full,
+            });
+        }
+        Some((header, members, footer))
+    };
+
+    let (b_head, b_mem, _) = extract_members(base_src)?;
+    let (o_head, o_mem, o_foot) = extract_members(ours_src)?;
+    let (t_head, t_mem, _) = extract_members(theirs_src)?;
+    if b_head.trim() != o_head.trim() || b_head.trim() != t_head.trim() {
         return None;
     }
-    Some(items)
+
+    let b_map: BTreeMap<&str, &str> = b_mem
+        .iter()
+        .map(|i| (i.key.as_str(), i.source_text.as_str()))
+        .collect();
+    let o_map: BTreeMap<&str, &str> = o_mem
+        .iter()
+        .map(|i| (i.key.as_str(), i.source_text.as_str()))
+        .collect();
+    let t_map: BTreeMap<&str, &str> = t_mem
+        .iter()
+        .map(|i| (i.key.as_str(), i.source_text.as_str()))
+        .collect();
+
+    let mut keys = Vec::new();
+    let mut seen = HashSet::new();
+    for m in o_mem.iter().chain(t_mem.iter()) {
+        if seen.insert(m.key.clone()) {
+            keys.push(m.key.clone());
+        }
+    }
+
+    let mut out_members = Vec::new();
+    for key in &keys {
+        let k = key.as_str();
+        let chosen = match (
+            b_map.get(k).copied(),
+            o_map.get(k).copied(),
+            t_map.get(k).copied(),
+        ) {
+            (_, Some(ov), Some(tv)) if ov.trim() == tv.trim() => Some(ov),
+            (Some(bv), Some(ov), Some(tv)) if bv.trim() == ov.trim() => Some(tv),
+            (Some(bv), Some(ov), Some(tv)) if bv.trim() == tv.trim() => Some(ov),
+            (Some(bv), Some(ov), None) if bv.trim() == ov.trim() => None,
+            (Some(bv), None, Some(tv)) if bv.trim() == tv.trim() => None,
+            (None, Some(ov), None) => Some(ov),
+            (None, None, Some(tv)) => Some(tv),
+            _ => return None,
+        };
+        if let Some(m) = chosen {
+            out_members.push(m.trim_end().to_string());
+        }
+    }
+
+    Some(format!("{o_head}\n{}\n{o_foot}", out_members.join("\n\n")))
 }
 
 fn derive_ast_item_key(node: Node<'_>, src: &[u8], anon_idx: &mut usize) -> String {

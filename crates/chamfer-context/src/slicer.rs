@@ -1,3 +1,4 @@
+use crate::grounding::extract_external_dependency_stubs;
 use crate::repomap::{RepoIndex, extract_query_terms};
 use crate::tokenizer::count_tokens;
 use anyhow::Result;
@@ -49,7 +50,24 @@ pub fn build_surgical_context(
     let editable_files: Vec<String> = if !explicit_target_files.is_empty() {
         explicit_target_files.to_vec()
     } else {
-        ranked_files.iter().take(2).cloned().collect()
+        // Allow up to 3 editable files when query explicitly names 3 distinct top-ranked module stems (e.g. M2 pipeline)
+        let q_terms = extract_query_terms(query);
+        let mut selected: Vec<String> = ranked_files.iter().take(2).cloned().collect();
+        if let Some(third) = ranked_files.get(2) {
+            let stem = Path::new(third)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if stem.len() >= 4
+                && q_terms
+                    .iter()
+                    .any(|qt| qt.len() >= 4 && stem.starts_with(&qt.to_ascii_lowercase()[..4]))
+            {
+                selected.push(third.clone());
+            }
+        }
+        selected
     };
 
     let editable_set: HashSet<&str> = editable_files.iter().map(String::as_str).collect();
@@ -97,17 +115,32 @@ pub fn build_surgical_context(
         }
     }
 
-    // 2. Editable Slices (full file if small or brand-new; AST symbol spans bounded to `max_slice_tokens` if large!)
+    // 1b. Zero-Token Installed External Dependency Stubs (`Cargo.lock`, `.venv`, `node_modules/*.d.ts`)
+    let ext_budget = 1100u32.saturating_sub(dep_used_tok).min(260);
+    if ext_budget >= 40 {
+        let ext_stubs =
+            extract_external_dependency_stubs(worktree_root, &editable_files, ext_budget);
+        if !ext_stubs.is_empty() {
+            dep_block.push_str(&ext_stubs);
+        }
+    }
+
+    // 2. Editable Slices (fairly divide budget across editable files with unused-budget carryover!)
     let mut slices_block = String::new();
     let mut used_slice_tokens = 0u32;
-    let max_lines_per_file = ((max_slice_tokens as usize) / 8).clamp(110, 420);
+    let file_count = editable_files.len().max(1);
 
-    for edit_rel in &editable_files {
+    for (idx, edit_rel) in editable_files.iter().enumerate() {
         let full_path = worktree_root.join(edit_rel);
         if !full_path.exists() {
             slices_block.push_str(&format!("// NEW FILE TO CREATE: {edit_rel}\n\n"));
             continue;
         }
+        let remaining_files = (file_count - idx).max(1) as u32;
+        let remaining_budget = max_slice_tokens.saturating_sub(used_slice_tokens);
+        let per_file_tok_budget = (remaining_budget / remaining_files).max(600);
+        let max_lines_per_file = ((per_file_tok_budget as usize) / 8).clamp(110, 460);
+
         let source = std::fs::read_to_string(&full_path)?;
         let sliced =
             slice_single_editable_file(edit_rel, &source, index, &query_terms, max_lines_per_file);
@@ -175,14 +208,14 @@ fn slice_single_editable_file(
                     score += 4;
                 }
             }
-            // Also check if rare query identifiers (>= 6 chars) appear inside this symbol's body lines
+            // Check if rare query identifiers (>= 5 chars) appear inside up to 450 body lines
             let s_line = def.start_line.saturating_sub(1).min(lines.len());
             let e_line = def.end_line.min(lines.len());
             let span_len = e_line.saturating_sub(s_line);
-            if span_len <= 140 && s_line < e_line {
+            if span_len <= 450 && s_line < e_line {
                 let body_slice = &lines[s_line..e_line];
                 for t in query_terms {
-                    if t.len() >= 6 && body_slice.iter().any(|l| l.contains(t.as_str())) {
+                    if t.len() >= 5 && body_slice.iter().any(|l| l.contains(t.as_str())) {
                         score += 25;
                     }
                 }
@@ -196,6 +229,19 @@ fn slice_single_editable_file(
             .then_with(|| a.1.start_line.cmp(&b.1.start_line))
     });
 
+    let is_python = rel_path.ends_with(".py") || rel_path.ends_with(".pyi");
+    let comment_prefix = if is_python
+        || rel_path.ends_with(".sh")
+        || rel_path.ends_with(".rb")
+        || rel_path.ends_with(".toml")
+        || rel_path.ends_with(".yaml")
+        || rel_path.ends_with(".yml")
+    {
+        "#"
+    } else {
+        "//"
+    };
+
     let mut matched_any_symbol = false;
     for (_, def) in scored_defs {
         if kept_count >= max_kept_lines {
@@ -203,22 +249,54 @@ fn slice_single_editable_file(
         }
         matched_any_symbol = true;
         let span_len = def.end_line.saturating_sub(def.start_line);
+        let is_container = matches!(
+            def.kind.as_str(),
+            "class_definition" | "impl_item" | "trait_item"
+        );
         let has_nested_children = info
             .definitions
             .iter()
             .any(|child| child.start_line > def.start_line && child.end_line <= def.end_line);
-        // If this is a giant container class/impl (e.g. >130-line class) with nested methods,
-        // keep ONLY its 14-line class header so nested matching methods are sliced surgically without blowing budget!
-        let (start_idx, end_idx) = if span_len > 130 && has_nested_children {
+        // CRITICAL FIX: Only chop to a 14-line header if `def` is an actual class/impl/trait container!
+        // Never chop a >130-line Python/Rust function (`function_definition`/`function_item`) just because
+        // it defines a 3-line nested helper closure inside its body!
+        let (start_idx, end_idx) = if span_len > 130 && is_container && has_nested_children {
             (
                 def.start_line.saturating_sub(2),
                 (def.start_line + 14).min(lines.len()),
             )
         } else {
             let s = def.start_line.saturating_sub(4);
-            let max_span = max_kept_lines.saturating_sub(kept_count).max(30);
+            // Fold giant >16-line Sphinx/NumPy docstrings in Python functions so actual executable code fits!
+            let doc_fold = if is_python {
+                find_large_python_docstring_fold(
+                    &lines,
+                    def.start_line.saturating_sub(1),
+                    def.end_line.min(lines.len()),
+                )
+            } else {
+                None
+            };
+            let folded_lines = doc_fold.map_or(0, |(ds, de)| de.saturating_sub(ds));
+            let max_span = max_kept_lines
+                .saturating_sub(kept_count)
+                .max(30)
+                .saturating_add(folded_lines);
             let e = (def.end_line + 3).min(s + max_span).min(lines.len());
-            (s, e)
+            for (idx, flag) in keep_line[s..e].iter_mut().enumerate() {
+                let abs_line = s + idx;
+                if let Some((fold_start, fold_end)) = doc_fold
+                    && abs_line >= fold_start
+                    && abs_line < fold_end
+                {
+                    continue;
+                }
+                if !*flag {
+                    *flag = true;
+                    kept_count += 1;
+                }
+            }
+            continue;
         };
         for flag in &mut keep_line[start_idx..end_idx] {
             if !*flag {
@@ -229,7 +307,6 @@ fn slice_single_editable_file(
     }
 
     if !matched_any_symbol {
-        // Fallback: preserve top 80 lines + bottom 40 lines (where recent functions/tests live)
         for flag in keep_line.iter_mut().take(80.min(lines.len())) {
             *flag = true;
         }
@@ -252,9 +329,60 @@ fn slice_single_editable_file(
             }
             let skip_end = i;
             out_lines.push(format!(
-                "// ... [elided unchanged lines L{skip_start}-L{skip_end}] ..."
+                "{comment_prefix} ... [elided unchanged lines L{skip_start}-L{skip_end}] ..."
             ));
         }
     }
     out_lines.join("\n")
+}
+
+/// Detects >16-line triple-quoted Python docstrings right under `def ...:` and returns `(fold_start, fold_end)`
+/// leaving the opening 4 summary lines and the closing `"""` intact so executable body lines are never starved.
+fn find_large_python_docstring_fold(
+    lines: &[&str],
+    fn_start: usize,
+    fn_end: usize,
+) -> Option<(usize, usize)> {
+    let mut doc_open = None;
+    let mut quote = "\"\"\"";
+    for (idx, line) in lines
+        .iter()
+        .enumerate()
+        .take(fn_end.min(fn_start + 12))
+        .skip(fn_start + 1)
+    {
+        let tr = line.trim();
+        if let Some(rest) = tr.strip_prefix("\"\"\"") {
+            quote = "\"\"\"";
+            if rest.contains("\"\"\"") {
+                return None; // single-line docstring
+            }
+            doc_open = Some(idx);
+            break;
+        } else if let Some(rest) = tr.strip_prefix("'''") {
+            quote = "'''";
+            if rest.contains("'''") {
+                return None;
+            }
+            doc_open = Some(idx);
+            break;
+        } else if !tr.is_empty()
+            && !tr.starts_with('#')
+            && !tr.ends_with(':')
+            && !tr.ends_with(',')
+            && idx > fn_start + 4
+        {
+            break;
+        }
+    }
+    let open_idx = doc_open?;
+    for (idx, line) in lines.iter().enumerate().take(fn_end).skip(open_idx + 1) {
+        if line.contains(quote) {
+            if idx.saturating_sub(open_idx) > 16 {
+                return Some((open_idx + 4, idx));
+            }
+            return None;
+        }
+    }
+    None
 }

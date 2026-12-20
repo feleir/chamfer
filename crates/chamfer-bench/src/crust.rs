@@ -305,6 +305,15 @@ async fn evaluate_single_crust_repo(
         }
         let _ = std::fs::remove_dir_all(&iface_dir);
     }
+    // Also queue root `src/lib.rs` if it contains `unimplemented!()` or `todo!()` stubs (e.g. `libbeaufort`!)
+    let root_lib = tmp.path().join("src").join("lib.rs");
+    if root_lib.is_file()
+        && !target_rs_files.iter().any(|f| f == "src/lib.rs")
+        && let Ok(lib_src) = std::fs::read_to_string(&root_lib)
+        && (lib_src.contains("unimplemented!(") || lib_src.contains("todo!("))
+    {
+        target_rs_files.insert(0, "src/lib.rs".to_string());
+    }
     target_rs_files.sort();
 
     // 3. Collect Read-Only locked test files under `src/bin/*.rs` (and ensure `fn main()` exists)

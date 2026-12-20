@@ -156,7 +156,8 @@ pub async fn run_sandboxed_verification(
 
     let out = sandbox.execute(&cmd, &policy).await?;
     let combined = format!("{}\n{}", out.stdout, out.stderr);
-    let (passed, failed, distilled) = distill_verification_output(&combined, out.exit_code);
+    let (passed, failed, distilled) =
+        distill_verification_output_in_worktree(&combined, out.exit_code, Some(worktree_root));
 
     Ok(VerificationSummary {
         syntax_ok: true,
@@ -177,9 +178,17 @@ pub async fn run_sandboxed_verification(
     })
 }
 
-/// Compresses 10,000+ character `cargo test` / `rustc` / `pytest` logs into ~60-140 tokens of
-/// high-signal failure spans, assertion left/right values, and exact line numbers!
+/// Compresses 10,000+ character `cargo test` / `rustc` / `pytest` logs into ~60-160 tokens of
+/// high-signal failure spans, `rustc` `help:` suggestions, assertion left/right values, and panicking test inputs!
 pub fn distill_verification_output(raw: &str, exit_code: i32) -> (u32, u32, String) {
+    distill_verification_output_in_worktree(raw, exit_code, None)
+}
+
+pub fn distill_verification_output_in_worktree(
+    raw: &str,
+    exit_code: i32,
+    worktree_root: Option<&Path>,
+) -> (u32, u32, String) {
     let (mut passed, mut failed) = parse_test_counts(raw);
     if exit_code == 0 && failed == 0 {
         if passed == 0 && !raw.trim().is_empty() {
@@ -196,34 +205,48 @@ pub fn distill_verification_output(raw: &str, exit_code: i32) -> (u32, u32, Stri
         if trimmed.is_empty() {
             continue;
         }
-        // Rust compiler error headers & primary file:line:col locations
+        // Rust compiler error headers, primary file:line:col locations, AND actionable `help:`/`note: expected` hints!
         if trimmed.starts_with("error[E")
             || trimmed.starts_with("error:")
             || trimmed.starts_with("--> ")
+            || trimmed.starts_with("help:")
+            || trimmed.starts_with("= help:")
+            || trimmed.starts_with("note: expected")
+            || trimmed.starts_with("= note: expected")
         {
             salient_lines.push(trimmed.to_string());
-            if trimmed.starts_with("--> ")
-                && let Some(next) = lines.get(idx + 2)
-                && next.contains('|')
-            {
-                salient_lines.push(next.trim().to_string());
+            if trimmed.starts_with("--> ") {
+                for offset in 1..=4 {
+                    if let Some(next) = lines.get(idx + offset) {
+                        let nt = next.trim();
+                        if nt.contains('|') && !nt.ends_with('|') {
+                            salient_lines.push(nt.to_string());
+                        }
+                    }
+                }
             }
             continue;
         }
-        // Rust cargo test panic & assertion diffs
+        // Rust cargo test panic & assertion diffs (+ inline 4 setup lines from panicking test file on disk!)
         if trimmed.contains("panicked at")
             || trimmed.starts_with("left:")
             || trimmed.starts_with("right:")
             || (trimmed.starts_with("test ") && trimmed.ends_with("... FAILED"))
         {
             salient_lines.push(trimmed.to_string());
+            if trimmed.contains("panicked at")
+                && let Some(root) = worktree_root
+                && let Some(ctx_snippet) = extract_rust_panic_source_context(root, trimmed)
+            {
+                salient_lines.push(ctx_snippet);
+            }
             continue;
         }
         // Python pytest failures & short traceback lines
         if trimmed.starts_with("FAILED ")
             || trimmed.starts_with("E   ")
             || trimmed.starts_with("SyntaxError:")
-            || trimmed.starts_with(" IndentationError:")
+            || trimmed.starts_with("IndentationError:")
             || (trimmed.contains(".py:") && trimmed.contains(": in "))
         {
             salient_lines.push(trimmed.to_string());
@@ -232,7 +255,6 @@ pub fn distill_verification_output(raw: &str, exit_code: i32) -> (u32, u32, Stri
     }
 
     if salient_lines.is_empty() {
-        // Fallback: take last 8 non-empty lines
         salient_lines = lines
             .into_iter()
             .rev()
@@ -246,13 +268,223 @@ pub fn distill_verification_output(raw: &str, exit_code: i32) -> (u32, u32, Stri
 
     let mut joined = salient_lines.join("\n");
     if joined.len() > MAX_DISTILLED_FAILURE_CHARS {
-        joined.truncate(MAX_DISTILLED_FAILURE_CHARS);
+        let mut end = MAX_DISTILLED_FAILURE_CHARS;
+        while end > 0 && !joined.is_char_boundary(end) {
+            end -= 1;
+        }
+        joined.truncate(end);
         joined.push_str(" ...[truncated]");
     }
     if exit_code != 0 && failed == 0 {
         failed = 1;
     }
     (passed, failed, joined)
+}
+
+fn extract_rust_panic_source_context(worktree_root: &Path, panic_line: &str) -> Option<String> {
+    let after = panic_line.split("panicked at ").nth(1)?;
+    let loc = after.trim().trim_end_matches(':');
+    let mut parts = loc.split(':');
+    let rel_file = parts.next()?.trim();
+    let line_num: usize = parts.next()?.trim().parse().ok()?;
+    if rel_file.contains("..") || Path::new(rel_file).is_absolute() {
+        return None;
+    }
+    let src = std::fs::read_to_string(worktree_root.join(rel_file)).ok()?;
+    let src_lines: Vec<&str> = src.lines().collect();
+    if line_num == 0 || line_num > src_lines.len() {
+        return None;
+    }
+    let start = line_num.saturating_sub(5);
+    let snippet: Vec<String> = src_lines[start..line_num]
+        .iter()
+        .enumerate()
+        .map(|(i, l)| format!("  L{}: {}", start + i + 1, l.trim()))
+        .collect();
+    Some(snippet.join("\n"))
+}
+
+/// Parses `cargo check --tests --message-format=json` output, extracting primary error spans and
+/// exact `rustc` `suggested_replacement` fix hints (`<= MAX_DISTILLED_FAILURE_CHARS`).
+pub fn distill_rustc_json_diagnostics(json_lines: &str) -> (usize, String) {
+    let mut err_count = 0usize;
+    let mut out = Vec::new();
+    for line in json_lines.lines() {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if val.get("reason").and_then(|v| v.as_str()) != Some("compiler-message") {
+            continue;
+        }
+        let Some(msg) = val.get("message") else {
+            continue;
+        };
+        if msg.get("level").and_then(|v| v.as_str()) != Some("error") {
+            continue;
+        }
+        err_count += 1;
+        let code = msg
+            .get("code")
+            .and_then(|c| c.get("code"))
+            .and_then(|c| c.as_str())
+            .unwrap_or("rustc");
+        let text = msg.get("message").and_then(|m| m.as_str()).unwrap_or("");
+        let primary_loc = msg
+            .get("spans")
+            .and_then(|s| s.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|sp| sp.get("is_primary").and_then(|b| b.as_bool()) == Some(true))
+                    .or_else(|| arr.first())
+            })
+            .map(|sp| {
+                let f = sp.get("file_name").and_then(|v| v.as_str()).unwrap_or("?");
+                let l = sp.get("line_start").and_then(|v| v.as_u64()).unwrap_or(0);
+                format!("{f}:{l}")
+            })
+            .unwrap_or_default();
+        out.push(format!("error[{code}] ({primary_loc}): {text}"));
+
+        if let Some(children) = msg.get("children").and_then(|c| c.as_array()) {
+            for ch in children {
+                let cmsg = ch.get("message").and_then(|m| m.as_str()).unwrap_or("");
+                let repl = ch
+                    .get("spans")
+                    .and_then(|s| s.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|sp| sp.get("suggested_replacement"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !repl.trim().is_empty() {
+                    out.push(format!("  help: {cmsg} -> `{}`", repl.trim()));
+                } else if cmsg.contains("FnMut")
+                    || cmsg.contains("borrow")
+                    || cmsg.contains("mut")
+                    || cmsg.contains("import")
+                {
+                    out.push(format!("  help: {cmsg}"));
+                }
+            }
+        }
+        if out.len() >= 10 {
+            break;
+        }
+    }
+    let mut joined = out.join("\n");
+    if joined.len() > MAX_DISTILLED_FAILURE_CHARS {
+        let mut end = MAX_DISTILLED_FAILURE_CHARS;
+        while end > 0 && !joined.is_char_boundary(end) {
+            end -= 1;
+        }
+        joined.truncate(end);
+    }
+    (err_count, joined)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReproValidationStatus {
+    /// Failed with AssertionError / panic on unmodified HEAD — valid falsifiable bug oracle!
+    VerifiedRedOnHead {
+        rel_path: String,
+        run_cmd: String,
+        head_failure_distilled: String,
+    },
+    /// Passed on unmodified HEAD or failed due to broken test syntax/imports.
+    Discarded { reason: String },
+}
+
+/// Validates a synthesized reproducer test on unmodified `HEAD` inside the OS kernel sandbox (`allow_network: false`).
+/// Guarantees an invalid/hallucinated reproducer test can NEVER veto a valid code patch!
+pub async fn validate_reproducer_on_head(
+    sandbox: &dyn SandboxBackend,
+    worktree_root: &Path,
+    repro_rel_path: &str,
+    repro_source: &str,
+    issue_mentions_import_error: bool,
+    shared_build_cache: Option<PathBuf>,
+) -> Result<ReproValidationStatus> {
+    let full_path = worktree_root.join(repro_rel_path);
+    if let Some(parent) = full_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&full_path, repro_source)?;
+
+    let is_rust = repro_rel_path.ends_with(".rs");
+    let run_cmd = if is_rust {
+        let stem = Path::new(repro_rel_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("chamfer_repro_test");
+        format!("cargo test --test {stem} --quiet")
+    } else {
+        format!("pytest --tb=short -q -p no:cacheprovider {repro_rel_path}")
+    };
+
+    let ver = run_sandboxed_verification(
+        sandbox,
+        worktree_root,
+        &run_cmd,
+        None,
+        shared_build_cache,
+        25,
+    )
+    .await;
+    let _ = std::fs::remove_file(&full_path);
+    let ver = ver?;
+
+    if ver.tests_failed == 0 && ver.distilled_failure.is_none() {
+        return Ok(ReproValidationStatus::Discarded {
+            reason: "passed on unmodified HEAD (does not reproduce bug)".into(),
+        });
+    }
+    let diag = ver.distilled_failure.unwrap_or_default();
+    let broken_setup = diag.contains("SyntaxError")
+        || diag.contains("IndentationError")
+        || diag.contains("error[E")
+        || diag.contains("could not compile")
+        || (!issue_mentions_import_error
+            && (diag.contains("ImportError") || diag.contains("ModuleNotFoundError")));
+    if broken_setup {
+        return Ok(ReproValidationStatus::Discarded {
+            reason: format!("broken reproducer setup/compile: {diag}"),
+        });
+    }
+
+    Ok(ReproValidationStatus::VerifiedRedOnHead {
+        rel_path: repro_rel_path.to_string(),
+        run_cmd,
+        head_failure_distilled: diag,
+    })
+}
+
+/// Clones `base_target_dir` into `slot_target_dir` using instant APFS Copy-on-Write (`cp -cR`) on macOS
+/// so concurrent sandboxed Rust builds never block on Cargo's `.cargo-lock`!
+pub fn prepare_cargo_target_slot(base_target_dir: &Path, slot_id: u8) -> PathBuf {
+    if slot_id == 0 {
+        return base_target_dir.to_path_buf();
+    }
+    let Some(parent) = base_target_dir.parent() else {
+        return base_target_dir.to_path_buf();
+    };
+    let slot_dir = parent.join(format!("cargo-slot-{slot_id}"));
+    if slot_dir.exists() {
+        return slot_dir;
+    }
+    #[cfg(target_os = "macos")]
+    if base_target_dir.is_dir() {
+        let _ = std::process::Command::new("cp")
+            .args([
+                "-cR",
+                &base_target_dir.to_string_lossy(),
+                &slot_dir.to_string_lossy(),
+            ])
+            .status();
+        if slot_dir.is_dir() {
+            return slot_dir;
+        }
+    }
+    let _ = std::fs::create_dir_all(&slot_dir);
+    slot_dir
 }
 
 fn parse_test_counts(raw: &str) -> (u32, u32) {

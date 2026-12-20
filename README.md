@@ -1,7 +1,7 @@
 # Chamfer
 
 [![CI](https://github.com/feleir/chamfer/actions/workflows/ci.yml/badge.svg)](https://github.com/feleir/chamfer/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.3.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.4.0-blue.svg)](CHANGELOG.md)
 [![Rust 2024](https://img.shields.io/badge/rust-1.87%2B%20(2024)-orange.svg)](Cargo.toml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](LICENSE-MIT)
 
@@ -30,9 +30,9 @@ Instead of treating the LLM as an operating system—stuffing 15,000+ tokens of 
 5. **Zero-Chatter Swarms & 3-Tier Structural AST Merging:**
    - **Contract DAG Swarms (`chamfer swarm dag`)** coordinate parallel subagents via typed file-ownership contracts rather than verbose group chat, then combine branches via **Tier-1 Git Merge → Tier-2 Pure-Rust Tree-sitter 3-Way AST Merge → Tier-3 Sandboxed Integrator**.
    - **Multi-Model Tournament Races (`chamfer swarm race`) & Speculative Model Cascades (`--cascade`)** pit multiple models (e.g. `ollama/qwen3.5:4b` vs `ollama/qwen3.5:9b` vs `ollama/gemma4:e4b`) against the same unit tests or run Turn 0 on fast `4B` and automatically escalate Turn `>= 1` to `9B` (or cloud) only on failure.
-6. **Offline & Auto-Triggered Self-Improvement "Dreaming" Daemon (`chamfer-dreamd`):**
-   - Active coding (**Wake**) passively logs episodes, context hit-rates, and human post-edit diffs into a SQLite WAL + Zstd content-addressed store.
-   - A separate background OS process **`chamfer-dreamd`** (`chamfer dream`, also auto-triggered in the background every `5` unconsolidated episodes) runs offline via local Ollama ($0.00 API cost) to perform **NREM Rule Consolidation** (strictly capped at **$\le 200$ tokens per file scope** with utility/decay eviction), **Context Diet PageRank Calibration**, and **REM Sandboxed Worktree Replay**, complete with 1-command rollback (`chamfer dream revert`).
+6. **Offline & Auto-Triggered Self-Improvement "Dreaming" Daemon + Apple Silicon MLX QLoRA/ORPO (`chamfer-dreamd`):**
+   - Active coding (**Wake**) passively logs verified turns, context hit-rates, per-hunk diff staging choices, and implicit human post-edit diffs into a SQLite WAL + Zstd content-addressed store.
+   - A separate background OS process **`chamfer-dreamd`** (`chamfer dream`, auto-triggered every `5` unconsolidated episodes) runs offline ($0.00 API cost) to perform **Pass 1 NREM Rule Consolidation** ($\le 200$ tokens/scope, promotable to git-shared `.chamfer/rules.toml`), **Pass 2 Context Diet PageRank Calibration**, **Pass 3 REM Sandboxed Replay**, and **Pass 4 Apple Silicon MLX `GatedDeltaNet`-Chunked QLoRA + ORPO Weight Consolidation** (`~4.42 GB` peak Metal RAM on 16 GB Macs, `-630 MB` text-only vision-tower stripping, Context Distillation rule graduation, `--tier-a-repo` Hugging Face packaging, and `< 5s` `chamfer dream revert`).
 7. **Radical Token, Cost & Raw Wire I/O Transparency:**
    - `<1ms` pre-flight BPE token breakdown bar (`Sys | Dream | RepoMap | Deps | Slices | Spec/UT`), exact cached/reasoning/code output accounting, USD + Cloud-Reference-Equivalent pricing, and a **Verbatim HTTP Wire I/O Inspector** (`[i]` in TUI or `chamfer ledger inspect <turn-id>`).
 8. **Ollama-First Multi-LLM, GitHub/GitLab Forges, Agent Skills & `lm-evaluation-harness`:**
@@ -53,22 +53,31 @@ cargo install --path crates/chamfer-dream
 # Option B: Build workspace release binaries in `./target/release/`
 cargo build --release --bin chamfer --bin chamfer-dreamd
 
+# Zero-Config Local AI Onboarding, 6-Point Health Audit & Sandboxed Git Review
+chamfer setup                  # Hardware auto-tune (~/.config/chamfer/config.toml)
+chamfer doctor                 # 6-point Hardware, vLLM-MLX/Co-Embedder, Sandbox & MLX LoRA scorecard
+chamfer review --staged        # Local-first pre-commit / PR review (with strict `--offline` air-gap option)
+
 # Interactive Multi-Window Workspace: just `cd` into ANY folder and run `chamfer`!
 #   • Talk continuously to Window [1] `main` — `main` answers repository questions in formatted Markdown,
 #     executes tasks directly, and spins up `subagent-1..N` (merging via 3-Tier AST merge) when parallelizable
-#   • Type `/` for live Slash-Command Palette, `@` for fuzzy workspace file autocomplete, `Up/Down` for history,
-#     and paste multi-line snippets cleanly (smart `Ctrl+C` clears input -> cancels active turn -> double-press exits)
+#   • Type `/` for live Slash-Command Palette (`/model`, `/boost`, `/doctor`, `/review`, `/dream`, `/vllm`),
+#     `@` for fuzzy workspace file autocomplete, `Up/Down` for history, and paste multi-line snippets cleanly
 #   • Click any subagent or task window with the mouse (or Tab / Alt+1-9) to steer it; `[ + New Task ]` / Ctrl+N opens a window
-#   • Review Delta-style numbered diffs: `[u]` / `/undo` reverts applied patches, `[y]` / `/copy` yanks to clipboard,
-#     `Alt+M` toggles native terminal text selection, `[i]` inspects raw HTTP wire JSON, and `[?]` / `F1` opens the cheatsheet
-#   • Type `/model` (type-to-filter picker!) or `/vllm start` / `chamfer --vllm mlx-community/Qwen3.5-4B-MLX-4bit` to switch
-#     Ollama, Cloud, or auto-start Apple Silicon `vllm-mlx` with continuous batching (`/vllm stop` to turn off)
+#   • Per-hunk interactive diff staging: `[Space]` toggles `[✓ Stage]` / `[✗ Skip]` per hunk (`[n]/[p]` jumps hunks,
+#     `[a]` applies staged hunks while feeding skipped hunks into negative Dream learning!), `[t]` opens Verify view,
+#     `[d]` opens the DB-backed Repo Intelligence Scorecard (`[x]` deactivate rule, `[p]` promote to `.chamfer/rules.toml`),
+#     `[u]` / `/undo` reverts applied patches, `[y]` / `/copy` yanks to clipboard, `[i]` inspects raw HTTP wire JSON
+#   • Co-served `bge-small-en-v1.5-4bit` (~95 MB) semantic RepoMap reranking is enabled by default on >=16 GB Apple Silicon Macs
+#     (disable anytime with `--no-embedding-model`, `CHAMFER_VLLM_EMBEDDING=0`, or `chamfer setup --disable-embedding`)
+#   • Pass `--offline` (`CHAMFER_OFFLINE=1`) for strict loopback-only air-gapped execution (`[🔒 AIR-GAPPED]`)
 cd /path/to/your/project
 chamfer
 
-# Manage Apple Silicon `vllm-mlx` directly from the CLI (`list`, `start [hf-model]`, `status`, `stop`)
+# Manage Apple Silicon `vllm-mlx` (`list`, `start`, `optimize` [-630 MB text-only fusion], `status`, `stop`)
 chamfer vllm list
-chamfer vllm start mlx-community/Qwen3.5-4B-MLX-4bit   # or mlx-community/Qwen3.5-9B-MLX-4bit (~5.6 GB)
+chamfer vllm start mlx-community/Qwen3.5-4B-MLX-4bit   # Co-serves bge-small-en-v1.5-4bit (~95 MB) by default
+chamfer vllm optimize mlx-community/Qwen3.5-4B-MLX-4bit
 chamfer vllm stop
 
 # Inspect local Ollama models (VRAM, MLX/GGUF runner, thinking support) & live cloud profiles
@@ -93,8 +102,10 @@ chamfer models
 # Install bundled SKILL.md skills into .agents/skills/
 ./target/release/chamfer skill install
 
-# Run offline Dreaming self-improvement consolidation
+# Run offline Dreaming NREM/REM consolidation, inspect Repo Intelligence Scorecard, or train MLX QLoRA+ORPO adapters
+./target/release/chamfer dream scorecard
 ./target/release/chamfer dream run --model ollama/qwen3.5:4b
+./target/release/chamfer dream train-lora --model vllm/mlx-community/Qwen3.5-4B-MLX-4bit --force
 
 # Audit cumulative Tokenomics and verbatim HTTP wire payloads
 ./target/release/chamfer ledger stats
@@ -130,7 +141,7 @@ Because Chamfer averages **~4.8k–12k tokens** and **~1.15 API requests per tas
 
 ## How Chamfer Compares Against Other Agentic Harnesses
 
-| Dimension | `Claude Code` | `OpenHands` (`CodeAct`) | `Aider` | `SWE-agent` | **`Chamfer v0.3` (Rust)** |
+| Dimension | `Claude Code` | `OpenHands` (`CodeAct`) | `Aider` | `SWE-agent` | **`Chamfer v0.4` (Rust)** |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **System Prompt + Tool Schema Tax** | `15,000 – 31,000+` tok | `6,000 – 14,000` tok | `2,500 – 5,000` tok | `1,500 – 7,000` tok | **`63 – 96` tok (`160×–490×` smaller, `0` JSON tools)** |
 | **Avg Total Tokens / `SWE-bench` Issue** | `1,000,000 – 3,000,000+` | `1,000,000 – 2,500,000` | `800,000+` | `500,000 – 1,200,000` | **`11,992` tok (`83×–250×` fewer tokens)** |
@@ -143,15 +154,15 @@ Because Chamfer averages **~4.8k–12k tokens** and **~1.15 API requests per tas
 
 ## Empirical Benchmarks & Competitive Comparisons
 
-See **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for full methodology, static code-quality scoring (`cargo clippy`, `ruff`, McCabe Cyclomatic Complexity), zero-overfitting fast development validation, multi-model local evaluations (`ollama/qwen3.5:4b → qwen3.5:9b` Speculative Cascade, `ollama/qwen3.5:9b`, Xiaomi `ollama/mimo-v2.6:9b`, Google `ollama/gemma4:e4b`, and Raw Ollama), comparisons against **published leaderboards & SWE-bench harness token studies**, and Chamfer's **`v0.1 → v0.2 → v0.3` benchmark-driven upgrades**:
+See **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for full methodology, static code-quality scoring (`cargo clippy`, `ruff`, McCabe Cyclomatic Complexity), zero-overfitting fast development validation, multi-model local evaluations (`2.205 GB` text-only `vllm/mlx-community/Qwen3.5-4B-MLX-4bit` + co-served `bge-small-en-v1.5-4bit`, `ollama/qwen3.5:4b → qwen3.5:9b` Speculative Cascade, `ollama/qwen3.5:9b`, Xiaomi `ollama/mimo-v2.6:9b`, Google `ollama/gemma4:e4b`, and Raw Ollama), comparisons against **published leaderboards & SWE-bench harness token studies**, and Chamfer's **`v0.1 → v0.2 → v0.3 → v0.4` benchmark-driven upgrades**:
 
-- **RepoMap + AST Span Slicing (`chamfer bench repomap`):** **`100%` (`4/4`) Top-1 localization** and **`-77.1%` input token reduction** (`2,867` vs. `12,512` tokens) across Chamfer's 43-file workspace at `0` LLM token cost.
-- **`BigCodeBench-Hard v0.1.4` (`eval/run_bigcodebench_hard.py --use-exec`):** **`36.0%` Pass@1 (`qwen3.5:4b` alone!) / `52.0%` Pass@2 (`13/25` with `--cascade ollama/qwen3.5:4b,ollama/qwen3.5:9b`)** and **`36.0%` Pass@2 (`9/25`, `1.92` avg CC) on `2.85 GB` 4-bit `vllm/mlx-community/Qwen3.5-4B-MLX-4bit`** (`$0.00` offline)—beating published `Qwen2.5-Coder-32B` (`30.8%`), `GPT-4o` (`~31%`), `DeepSeek-V3` (`34.5%`), and `Claude 3.7 Sonnet` (`35.8%`).
-- **`SWE-bench Verified` (`django` & `sympy` 1,500–2,500+ file repos, zero file hints):** **`25.0%` (`2/8`) blind issues resolved** on the 8-issue matched slice (**`16.7%` [`2/12`]** single-run on `9B`, plus **`58.3%` [`7/12`] exact gold-file localization and blind `sympy__sympy-24539` resolution in `9,322` tok / `74.1s` even on `2.85 GB` 4-bit `vllm/mlx-community/Qwen3.5-4B-MLX-4bit`!**), resolving **`django__django-17084`**, **`sympy__sympy-24213`**, and **`sympy__sympy-24539`** across `v0.2`–`v0.3` with **`0/12` zero-diff or `.sqlite3`-polluted exits** and **`11,992` avg tokens/issue** on `9B`—**`83×–250×` fewer tokens/issue** than `Claude Code` (`1M–3M+`) and `OpenHands` (`1M–2.5M`).
-- **`Aider Polyglot` (`Rust` + `Python`, `chamfer bench polyglot`):** Local `qwen3.5` achieved **`16.7%` Pass@1 / `33.3%` Pass@2** (`100.0 / 100` quality, `25.6%` MLX KV-cache reuse at `$0.00`), while online **Google `gemini-3.8-flash` (`gemini/gemini-flash-latest`, `$0.00` AI Studio Free Tier)** jumped from **`66.7%` Pass@1 → `83.3%` (`5/6`) Pass@2** (**`100.0%` [`3/3`] on Rust**, rescuing `rust::alphametics` via Chamfer's sandboxed `cargo test` repair turn and solving `python::book-store` single-shot in **`5,528` avg tokens / `~1.15` API requests per task**—completing an entire 6-repo benchmark well inside Google's `20` requests/day Free-Tier limit).
-- **`CRUST-Bench` Multi-File C → Safe Rust Migration (`chamfer migrate` / `chamfer bench crust`):** **`100%` `0 unsafe` enforcement**, **`0-ms` Tree-sitter public signature protection**, **`-57.0%` repair token savings** via early compiler-stall stopping, strictly bounded **`O(1)` `< 6.6k` peak single-wave input tokens**, and crash-resumable `.chamfer/migrations/<id>.toml` Git wave checkpoints.
-- **Offline & Auto-Triggered Dreaming Self-Improvement (`eval/run_dream_ab.py` / `chamfer-dreamd`):** Controlled held-out A/B on unseen tasks jumped from **`0.0%` (`0/3` Cold) → `100.0%` (`3/3` first-shot Pass@1, `0` retries)** after `9.8s` offline consolidation (`72` tokens of path-scoped rules, strictly under the `200`-token ceiling), cutting total tokens by **`-59.4%`** and wall-clock latency by **`-44.3%`**, with automatic detached background spawning verified at `5` unconsolidated episodes.
-- **4-Model Local MLX Tournament Race (`eval/run_swarm_race_bench.py` / `chamfer swarm race`):** Pitting `qwen3.5:4b`, `qwen3.5:9b`, Xiaomi `mimo-v2.6:9b`, and Google `gemma4:e4b` solved **`75.0%` (`3/4`)** of tasks with `0` unified-memory swap thrashing, crowning `qwen3.5:4b` (`3.97 GB`) winner on `2/3` solved tasks in **`932–992` tokens** (`4.6×` fewer tokens than `9B`).
+- **RepoMap + AST Span Slicing (`chamfer bench repomap`):** **`100%` (`4/4`) Top-1 localization** and **`-82.2%` input token reduction** (`4,085` vs. `22,963` tokens; up to `-90.4%` on `ledger.rs`) across Chamfer's 60-file, 870-symbol (`305,895`-token) workspace at `0` LLM token cost.
+- **`BigCodeBench-Hard v0.1.4` (`eval/run_bigcodebench_hard.py --use-exec`):** **`40.0%` Pass@1 (`10/25`) / `44.0%` Pass@2 (`11/25`) in `2.25×` less time (`-55.6%` wall-clock) on `2.205 GB` text-only 4-bit `vllm/mlx-community/Qwen3.5-4B-MLX-4bit`** (up from `24.0%` / `36.0%` in `v0.3`!), and **`52.0%` Pass@2 (`13/25`) with `--cascade ollama/qwen3.5:4b,ollama/qwen3.5:9b`** (`$0.00` offline)—meaning a **`2.21 GB` 4-bit local model beats `ollama/qwen3.5:9b` (`40.0%`), `Qwen2.5-Coder-32B` (`30.8%`), `GPT-4o` (`~31%`), `DeepSeek-V3` (`34.5%`), and `Claude 3.7 Sonnet` (`35.8%`) on first-shot `Pass@1`**.
+- **`SWE-bench Verified` (`django` & `sympy` 1,500–2,500+ file repos, zero file hints):** **`16.67%` (`2/12`) blind issues resolved on BOTH `7.64 GB` `ollama/qwen3.5:9b` AND `2.205 GB` 4-bit `vllm/mlx-community/Qwen3.5-4B-MLX-4bit` (`2.0×` jump from `8.33%` in `v0.3`!)**, resolving **`4` distinct blind issues** across `v0.2`–`v0.4` (**`django__django-17084`**, **`sympy__sympy-24213`**, **`sympy__sympy-24539`**, and **`sympy__sympy-23950`** in **`5,278` tok / `42.5s`**!) at **`83×–250×` fewer tokens/issue** than `Claude Code` (`1M–3M+`) and `OpenHands` (`1M–2.5M`).
+- **`Aider Polyglot` (`Rust` + `Python`, `chamfer bench polyglot`):** Local `qwen3.5` achieved **`16.7%` Pass@1 / `33.3%` Pass@2** (`100.0 / 100` quality, `25.6%` MLX KV-cache reuse at `$0.00`), while online **Google `gemini-3.8-flash` (`gemini/gemini-flash-latest`, `$0.00` AI Studio Free Tier)** jumped from **`66.7%` Pass@1 → `83.3%` (`5/6`) Pass@2** (**`100.0%` [`3/3`] on Rust**, rescuing `rust::alphametics` via Chamfer's sandboxed `cargo test` repair turn and solving `python::book-store` single-shot in **`5,528` avg tokens / `~1.15` API requests per task**).
+- **`CRUST-Bench` Multi-File C → Safe Rust Migration (`chamfer migrate` / `chamfer bench crust`):** **`100%` `0 unsafe` enforcement**, **`20.0%` (`1/5`, `leftpad`) compile pass even on `2.21 GB` 4-bit `Qwen3.5-4B`** (up from `0/5` in `v0.3`, with `-49.2%` fewer Clippy warnings), **`0-ms` Tree-sitter public signature protection**, strictly bounded **`O(1)` `< 6.6k` peak single-wave input tokens**, and crash-resumable `.chamfer/migrations/<id>.toml` Git wave checkpoints.
+- **Offline Dreaming + On-Device Apple Silicon MLX QLoRA/ORPO (`eval/run_dream_ab.py` / `chamfer-dreamd`):** Controlled held-out A/B jumped **`0.0%` (`0/3` Cold) → `100.0%` (`3/3` Pass@1, `-59.4%` tokens) on `9B`** and **`0.0%` → `33.3%` Pass@1 (`-8.0%` net token reduction in `6.77s`) on `2.21 GB` `4B`**, while Pass-4 `GatedDeltaNet`-chunked QLoRA + ORPO backpropagation trained live on `16 GB` Apple M2 in **`4.415 GB` peak Metal RAM** (`0.0` nats anchor KL drift, `< 5s` `chamfer dream revert`).
+- **Autonomous Subagent Planning (`eval/run_subagent_autonomy_eval.py`) & 4-Model Tournament Race (`chamfer swarm race`):** Reached **`100.0%` (`5/5`) autonomous mode decision accuracy** on `2.21 GB` `vllm/mlx-community/Qwen3.5-4B-MLX-4bit` (up from `80.0%` in `v0.3`, rescuing 3-subagent `M2_three_module_data_pipeline`), and solved **`75.0%` (`3/4`)** in the 4-model MLX race (`0` unified-memory swap thrashing).
 
 ```bash
 # Run Zero-Overfitting Fast Dev Cycle, RepoMap, BigCodeBench-Hard, Aider Polyglot, SWE-bench Verified, & CRUST-Bench
@@ -173,10 +184,10 @@ chmod +x eval/lm_eval/run_lm_eval_ab.sh
 ## Documentation & Community
 
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md):** 12-crate workspace architecture, BSP TUI + OS pop-out windows, Tree-sitter PageRank RepoMap, OS kernel sandboxing, and `chamfer-dreamd` NREM/REM consolidation design.
-- **[docs/BENCHMARKS.md](docs/BENCHMARKS.md):** Full `v0.1 → v0.2 → v0.3` benchmark tables, static code quality scoring, and external leaderboard & SWE-bench harness token comparisons.
+- **[docs/BENCHMARKS.md](docs/BENCHMARKS.md):** Full `v0.1 → v0.2 → v0.3 → v0.4` benchmark tables, static code quality scoring, and external leaderboard & SWE-bench harness token comparisons.
 - **[CONTRIBUTING.md](CONTRIBUTING.md):** Zero-Prompt-Bloat & Zero-Overfitting engineering invariants, local dev checks, and extension seams.
 - **[SECURITY.md](SECURITY.md):** macOS Seatbelt / Linux Landlock defense-in-depth boundaries and private vulnerability reporting.
-- **[CHANGELOG.md](CHANGELOG.md):** Semantic release history (`v0.1.0` → `v0.3.0`).
+- **[CHANGELOG.md](CHANGELOG.md):** Semantic release history (`v0.1.0` → `v0.4.0`).
 
 ## License
 

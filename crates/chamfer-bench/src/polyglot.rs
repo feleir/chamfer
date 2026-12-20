@@ -470,6 +470,7 @@ Do NOT modify test files.\n\nEXERCISE SPECIFICATION:\n{}",
             reuse_existing_worktree: false,
             interactive_chat_enabled: false,
             auto_dream_threshold: None,
+            boost_samples: 1,
         },
     )
     .await?;

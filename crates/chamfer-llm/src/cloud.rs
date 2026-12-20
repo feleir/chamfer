@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use chamfer_core::{
     GenerateRequest, GenerateResponse, LlmProvider, MessageRole, ModelInfo, RawWireExchange,
-    StreamCallback, StreamChunk, ThinkingMode, TokenUsage,
+    StreamCallback, StreamChunk, TokenUsage,
 };
 use chrono::Utc;
 use futures::StreamExt;
@@ -98,22 +98,36 @@ impl LlmProvider for OpenAiCompatProvider {
             "stream": true,
             "stream_options": { "include_usage": true },
         });
-        if let Some(max_tok) = req.max_output_tokens {
-            let capped = if self.provider_label == "vllm" {
-                max_tok.min(2560)
-            } else {
-                max_tok
-            };
-            payload["max_tokens"] = serde_json::json!(capped);
-        } else if self.provider_label == "vllm" {
-            payload["max_tokens"] = serde_json::json!(2304);
+        let think_budget = if req.response_format.is_some() {
+            // Constrained JSON schema decoding runs strictly without `<think>` scratchpad tags.
+            0
+        } else {
+            req.thinking.budget_tokens(448)
+        };
+        let enable_thinking = think_budget > 0;
+        let code_max = req.max_output_tokens.unwrap_or(2048);
+        let total_max = if self.provider_label == "vllm" {
+            // CRITICAL: `vllm-mlx` `max_tokens` counts `thinking_tokens + code_tokens` combined.
+            // Add `think_budget` on top of `code_max` so reasoning turns never starve code output!
+            code_max.min(2560).saturating_add(think_budget).min(4096)
+        } else {
+            code_max
+        };
+        payload["max_tokens"] = serde_json::json!(total_max);
+
+        if let Some(ref rf) = req.response_format {
+            payload["response_format"] = rf.clone();
         }
         if self.provider_label == "vllm" {
-            let enable_thinking = matches!(req.thinking, ThinkingMode::On);
+            // CRITICAL FIX: Set BOTH top-level `enable_thinking` AND `chat_template_kwargs.enable_thinking`.
+            // `vllm_mlx/server.py` checks top-level `enable_thinking` (defaulting to True!) to decide
+            // whether to attach `ThinkingAwareLogitsProcessor`. Omitting top-level `enable_thinking: false`
+            // caused `vllm-mlx` to inject `</think>` at token 448 of source code on ThinkingMode::Off turns!
+            payload["enable_thinking"] = serde_json::json!(enable_thinking);
             payload["chat_template_kwargs"] =
                 serde_json::json!({ "enable_thinking": enable_thinking });
             if enable_thinking {
-                payload["thinking_token_budget"] = serde_json::json!(448);
+                payload["thinking_token_budget"] = serde_json::json!(think_budget);
             }
         }
 
@@ -555,20 +569,34 @@ impl LlmProvider for GeminiProvider {
             "temperature": req.temperature,
             "maxOutputTokens": base_max_out.saturating_add(4096).max(6144),
         });
-        if matches!(req.thinking, chamfer_core::ThinkingMode::Off)
-            && model_name.contains("2.5-flash")
+        let think_budget = if req.response_format.is_some() {
+            0
+        } else {
+            req.thinking.budget_tokens(1024)
+        };
+        if let Some(ref rf) = req.response_format
+            && let Some(schema) = rf
+                .get("json_schema")
+                .and_then(|js| js.get("schema"))
+                .or_else(|| rf.get("schema"))
         {
+            gen_cfg["responseMimeType"] = serde_json::json!("application/json");
+            gen_cfg["responseJsonSchema"] = schema.clone();
+        }
+        if think_budget == 0 && model_name.contains("2.5-flash") {
             gen_cfg["thinkingConfig"] = serde_json::json!({ "thinkingBudget": 0 });
-        } else if matches!(req.thinking, chamfer_core::ThinkingMode::On)
+        } else if think_budget > 0
             && (model_name.contains("2.5")
                 || model_name.contains("gemini-3")
                 || model_name.contains("gemini-4")
                 || model_name.contains("latest"))
         {
             gen_cfg["thinkingConfig"] = serde_json::json!({
-                "thinkingBudget": 1024,
+                "thinkingBudget": think_budget,
                 "includeThoughts": true
             });
+            gen_cfg["maxOutputTokens"] =
+                serde_json::json!(base_max_out.saturating_add(think_budget).max(6144));
         }
 
         let mut payload = serde_json::json!({

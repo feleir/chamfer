@@ -1,15 +1,22 @@
 pub mod cloud;
+pub mod hardware;
 pub mod ollama;
 pub mod pricing;
 pub mod vllm_mlx;
 
 pub use cloud::{AnthropicProvider, GeminiProvider, MockLlmProvider, OpenAiCompatProvider};
+pub use hardware::{
+    HardwareProfile, HardwareTier, RecommendedLocalConfig, UserChamferConfig,
+    is_offline_mode_configured, probe_hardware, recommend_local_config,
+    should_enable_vllm_embedding,
+};
 pub use ollama::{OllamaProvider, OllamaRunningModel};
 pub use pricing::{DefaultsConfig, ModelProfile, PricingRegistry};
 pub use vllm_mlx::{
-    DEFAULT_VLLM_MLX_MODEL, DEFAULT_VLLM_MLX_PORT, VllmMlxCandidateModel, VllmMlxManager,
-    VllmMlxServerStatus, build_vllm_mlx_serve_args, discover_mlx_models, find_vllm_mlx_binary,
-    normalize_hf_model_id,
+    DEFAULT_VLLM_EMBEDDING_MODEL, DEFAULT_VLLM_MLX_MODEL, DEFAULT_VLLM_MLX_PORT,
+    VllmMlxCandidateModel, VllmMlxManager, VllmMlxServerStatus, VllmServeOptions,
+    build_tuned_serve_options, build_vllm_mlx_serve_args, build_vllm_mlx_serve_args_with_options,
+    discover_mlx_models, find_vllm_mlx_binary, normalize_hf_model_id,
 };
 
 use anyhow::{Context, Result};
@@ -22,6 +29,7 @@ use std::sync::Arc;
 pub struct ProviderRouter {
     pub pricing: PricingRegistry,
     pub ollama_base_url: Option<String>,
+    pub offline_only: bool,
 }
 
 impl ProviderRouter {
@@ -29,7 +37,29 @@ impl ProviderRouter {
         Self {
             pricing,
             ollama_base_url,
+            offline_only: is_offline_mode_configured(false),
         }
+    }
+
+    pub fn with_offline(mut self, offline_only: bool) -> Self {
+        self.offline_only = offline_only || is_offline_mode_configured(false);
+        self
+    }
+
+    fn ensure_loopback_if_offline(&self, provider: &str, url: &str) -> Result<()> {
+        if !self.offline_only {
+            return Ok(());
+        }
+        let lower = url.to_ascii_lowercase();
+        let is_local = lower.contains("://127.0.0.1")
+            || lower.contains("://localhost")
+            || lower.contains("://[::1]");
+        if !is_local {
+            anyhow::bail!(
+                "AIR-GAPPED OFFLINE LOCK ACTIVE (`--offline`): blocked outbound connection to non-loopback provider '{provider}' ({url})"
+            );
+        }
+        Ok(())
     }
 
     pub fn resolve_api_key(env_vars: &[&str], key_filename: &str) -> Option<String> {
@@ -58,14 +88,17 @@ impl ProviderRouter {
     pub fn resolve(&self, model_spec: &str) -> Result<Arc<dyn LlmProvider>> {
         let (provider, _) = PricingRegistry::split_model_spec(model_spec);
         match provider.as_str() {
-            "ollama" => Ok(Arc::new(OllamaProvider::new(
-                self.ollama_base_url.clone(),
-                self.pricing.clone(),
-            ))),
+            "ollama" => {
+                let adapter =
+                    OllamaProvider::new(self.ollama_base_url.clone(), self.pricing.clone());
+                self.ensure_loopback_if_offline("ollama", adapter.base_url())?;
+                Ok(Arc::new(adapter))
+            }
             "openai" => {
                 let key = Self::resolve_api_key(&["OPENAI_API_KEY"], "openai_api_key");
                 let base = std::env::var("OPENAI_BASE_URL")
                     .unwrap_or_else(|_| "https://api.openai.com/v1".into());
+                self.ensure_loopback_if_offline("openai", &base)?;
                 Ok(Arc::new(OpenAiCompatProvider::new(
                     "openai",
                     base,
@@ -74,6 +107,7 @@ impl ProviderRouter {
                 )))
             }
             "openrouter" => {
+                self.ensure_loopback_if_offline("openrouter", "https://openrouter.ai/api/v1")?;
                 let key = Self::resolve_api_key(&["OPENROUTER_API_KEY"], "openrouter_api_key")
                     .context(
                         "OPENROUTER_API_KEY env var or ~/.config/chamfer/openrouter_api_key required",
@@ -86,6 +120,7 @@ impl ProviderRouter {
                 )))
             }
             "deepseek" => {
+                self.ensure_loopback_if_offline("deepseek", "https://api.deepseek.com/v1")?;
                 let key = Self::resolve_api_key(&["DEEPSEEK_API_KEY"], "deepseek_api_key")
                     .context(
                         "DEEPSEEK_API_KEY env var or ~/.config/chamfer/deepseek_api_key required",
@@ -105,6 +140,7 @@ impl ProviderRouter {
                 };
                 let base = std::env::var("LOCAL_OPENAI_URL")
                     .unwrap_or_else(|_| "http://127.0.0.1:8000/v1".into());
+                self.ensure_loopback_if_offline(label, &base)?;
                 Ok(Arc::new(OpenAiCompatProvider::new(
                     label,
                     base,
@@ -113,6 +149,9 @@ impl ProviderRouter {
                 )))
             }
             "anthropic" => {
+                let base = std::env::var("ANTHROPIC_BASE_URL")
+                    .unwrap_or_else(|_| "https://api.anthropic.com".into());
+                self.ensure_loopback_if_offline("anthropic", &base)?;
                 let key = Self::resolve_api_key(&["ANTHROPIC_API_KEY"], "anthropic_api_key")
                     .context(
                         "ANTHROPIC_API_KEY env var or ~/.config/chamfer/anthropic_api_key required",
@@ -124,6 +163,10 @@ impl ProviderRouter {
                 )))
             }
             "gemini" => {
+                self.ensure_loopback_if_offline(
+                    "gemini",
+                    "https://generativelanguage.googleapis.com",
+                )?;
                 let key =
                     Self::resolve_api_key(&["GEMINI_API_KEY", "GOOGLE_API_KEY"], "gemini_api_key")
                         .context(
@@ -170,8 +213,11 @@ mod tests {
         assert_eq!(args[1], "mlx-community/Qwen3.5-4B-MLX-4bit");
         assert!(args.contains(&"--continuous-batching".to_string()));
         assert!(args.contains(&"--enable-prefix-cache".to_string()));
+        assert!(args.contains(&"--kv-cache-quantization".to_string()));
         assert!(args.contains(&"--reasoning-parser".to_string()));
         assert!(args.contains(&"qwen3".to_string()));
+        // Smoking Gun #1 regression guard: never pass global `--default-thinking-token-budget`!
+        assert!(!args.contains(&"--default-thinking-token-budget".to_string()));
 
         let qwen4_args = build_vllm_mlx_serve_args(
             "vllm/mlx-community/Qwen4-35B-A3B-4bit-text",
@@ -195,5 +241,62 @@ mod tests {
             .expect("cached Qwen3.5-4B-MLX-4bit discovered");
         assert_eq!(qwen.cached_bytes, Some(4096));
         assert!(qwen.recommended_note.is_some());
+    }
+
+    #[test]
+    fn offline_loopback_guard_and_default_apple_silicon_embedding_policy() {
+        let reg = PricingRegistry::load_builtin().unwrap();
+        let offline_router = ProviderRouter::new(reg, None).with_offline(true);
+
+        // Loopback local engines are allowed in strict air-gapped `--offline` mode
+        assert!(offline_router.resolve("ollama/qwen3.5:4b").is_ok());
+        assert!(
+            offline_router
+                .resolve("vllm/mlx-community/Qwen3.5-4B-MLX-4bit")
+                .is_ok()
+        );
+        // Remote cloud endpoints are hard-blocked before any socket or API key lookup!
+        let err = offline_router
+            .resolve("gemini/gemini-2.5-flash")
+            .err()
+            .expect("cloud blocked in offline mode");
+        assert!(err.to_string().contains("AIR-GAPPED OFFLINE LOCK ACTIVE"));
+
+        // Embedding policy: enabled by default on >=16GB Apple Silicon, user-disableable via CLI override
+        let m2_16gb = HardwareProfile {
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            cpu_brand: "Apple M2".into(),
+            physical_cores: 8,
+            total_ram_gb: 16.0,
+            gpu_backend: "apple-metal-mlx".into(),
+            vram_or_metal_budget_gb: 12.0,
+            tier: HardwareTier::Balanced16Gb,
+            has_vllm_mlx: true,
+            has_ollama: true,
+            has_llama_server: false,
+        };
+        assert!(should_enable_vllm_embedding(None, &m2_16gb));
+        assert!(!should_enable_vllm_embedding(Some(false), &m2_16gb));
+
+        let opts = VllmServeOptions {
+            auto_unload_idle_secs: Some(600),
+            enable_embedding: true,
+            embedding_model: DEFAULT_VLLM_EMBEDDING_MODEL.to_string(),
+            served_model_alias: None,
+            cache_memory_mb: 2560,
+            max_num_seqs: 4,
+            enable_mtp: false,
+            ssd_cache_dir: None,
+            offline: false,
+        };
+        let args = build_vllm_mlx_serve_args_with_options(
+            "vllm/mlx-community/Qwen3.5-4B-MLX-4bit",
+            "127.0.0.1",
+            8000,
+            &opts,
+        );
+        assert!(args.contains(&"--embedding-model".to_string()));
+        assert!(args.contains(&DEFAULT_VLLM_EMBEDDING_MODEL.to_string()));
     }
 }

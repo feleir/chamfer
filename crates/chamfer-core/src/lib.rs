@@ -6,8 +6,9 @@ pub mod types;
 
 pub use ipc::{ControlCommand, ModelPickerItem, SessionEvent, decode_ndjson, encode_ndjson};
 pub use ledger::{
-    DEFAULT_MAX_DREAM_RULE_TOKENS, DreamJournalEntry, DreamRule, EpisodeRecord,
-    LearnedModelProfile, LedgerStats, LedgerStore, RepoMapPrior, TurnRecord,
+    DEFAULT_MAX_DREAM_RULE_TOKENS, DreamJournalEntry, DreamRule, DreamScorecard, EpisodeRecord,
+    LearnedAdapterRecord, LearnedModelProfile, LedgerStats, LedgerStore, RepoMapPrior,
+    SharedRepoRule, SharedRulesFile, TurnRecord, TurnRewardAnnotation,
 };
 pub use spec::{SpecContract, SwarmManifest, TaskContract};
 pub use traits::{
@@ -222,6 +223,106 @@ depends_on = ["a"]
         let active_after_revert = store.list_active_dream_rules().unwrap();
         assert_eq!(active_after_revert.len(), 1);
         assert_eq!(active_after_revert[0].id, "r1");
+    }
+
+    #[test]
+    fn v04_thinking_budget_lora_adapter_rollback_and_shared_repo_rules() {
+        assert!(!ThinkingMode::Off.is_enabled());
+        assert_eq!(ThinkingMode::Off.budget_tokens(512), 0);
+        assert!(!ThinkingMode::Budget(0).is_enabled());
+        assert!(ThinkingMode::Budget(384).is_enabled());
+        assert_eq!(ThinkingMode::Budget(384).budget_tokens(512), 384);
+        assert_eq!(ThinkingMode::On.budget_tokens(512), 512);
+
+        let dir = tempdir().unwrap();
+        let store = LedgerStore::open_in_repo(dir.path()).unwrap();
+        let now = Utc::now().to_rfc3339();
+
+        let rule = DreamRule {
+            id: "r-grad".into(),
+            scope_glob: "**/*.rs".into(),
+            rule_text: "Use anyhow::Context on all file reads.".into(),
+            token_count: 14,
+            utility_score: 0.92,
+            match_count: 5,
+            source_episode_ids: vec!["ep-1".into()],
+            active: true,
+            updated_at: now.clone(),
+        };
+        store.upsert_dream_rule(&rule).unwrap();
+
+        // Promote SQLite rule to git-tracked `.chamfer/rules.toml`
+        assert!(
+            store
+                .promote_rule_to_repo_toml(dir.path(), "r-grad")
+                .unwrap()
+        );
+        let shared = LedgerStore::load_shared_repo_rules(dir.path());
+        assert_eq!(shared.len(), 1);
+        assert_eq!(shared[0].id, "r-grad");
+
+        // Record Tier-B MLX LoRA adapter + graduate `r-grad` + test <5s rollback
+        let adapter = LearnedAdapterRecord {
+            adapter_id: "lora-qwen35-4b-v1".into(),
+            base_hf_model: "mlx-community/Qwen3.5-4B-MLX-4bit".into(),
+            parent_adapter_id: None,
+            tier: "tier_b".into(),
+            adapter_dir: "/tmp/adapters/v1".into(),
+            fused_cache_dir: Some("/tmp/fused/v1".into()),
+            rank: 8,
+            num_layers: 16,
+            train_episodes_count: 64,
+            anchor_kl_nats: 0.042,
+            heldout_pass_before: 0.65,
+            heldout_pass_after: 0.80,
+            active: true,
+            created_at: now.clone(),
+        };
+        store.upsert_learned_adapter(&adapter).unwrap();
+        store
+            .graduate_rules_to_adapter(&["r-grad".into()], "lora-qwen35-4b-v1")
+            .unwrap();
+        assert!(store.list_active_dream_rules().unwrap().is_empty());
+        assert_eq!(
+            store
+                .get_active_learned_adapter(Some("mlx-community/Qwen3.5-4B-MLX-4bit"))
+                .unwrap()
+                .unwrap()
+                .adapter_id,
+            "lora-qwen35-4b-v1"
+        );
+
+        let sc = store.compute_dream_scorecard(Some(dir.path())).unwrap();
+        assert!(sc.active_adapter.is_some());
+        assert_eq!(sc.shared_repo_rules_count, 1);
+
+        store
+            .append_dream_journal(&DreamJournalEntry {
+                id: "dj-lora-1".into(),
+                pass_name: "lora_consolidation".into(),
+                summary: "Promoted lora-qwen35-4b-v1".into(),
+                token_delta_est: -14,
+                before_snapshot_json: serde_json::json!({
+                    "prev_adapter_id": null,
+                    "base_hf_model": "mlx-community/Qwen3.5-4B-MLX-4bit",
+                    "graduated_rule_ids": ["r-grad"]
+                })
+                .to_string(),
+                after_snapshot_json: "{}".into(),
+                episode_ids: vec!["ep-1".into()],
+                reverted: false,
+                created_at: now,
+            })
+            .unwrap();
+        assert!(store.revert_dream_journal("dj-lora-1").unwrap());
+        assert!(
+            store
+                .get_active_learned_adapter(Some("mlx-community/Qwen3.5-4B-MLX-4bit"))
+                .unwrap()
+                .is_none()
+        );
+        // Graduated prompt rule is restored on rollback!
+        assert_eq!(store.list_active_dream_rules().unwrap().len(), 1);
     }
 
     proptest! {

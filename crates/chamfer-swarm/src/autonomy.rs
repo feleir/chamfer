@@ -324,18 +324,75 @@ SUBAGENT: wave=0 | files=<prod_path_2> | <concise module scope from GOAL>"
 
     let user_msg = format!("{modules_block}\nGOAL:\n{goal}");
 
+    let (prov_name, _) = chamfer_llm::PricingRegistry::split_model_spec(model_spec);
+    let enum_files: Vec<String> = ordered_prod.iter().take(18).cloned().collect();
+    let use_json_schema = prov_name == "vllm" && !enum_files.is_empty();
+    let planner_schema = if use_json_schema {
+        let mode_enum = if force_subagents {
+            serde_json::json!(["SUBAGENTS"])
+        } else {
+            serde_json::json!(["DIRECT", "SUBAGENTS"])
+        };
+        Some(serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "chamfer_subagent_plan",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["mode", "contract", "subagents"],
+                    "properties": {
+                        "mode": { "type": "string", "enum": mode_enum },
+                        "contract": { "type": "string" },
+                        "subagents": {
+                            "type": "array",
+                            "maxItems": 4,
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["wave", "files", "objective"],
+                                "properties": {
+                                    "wave": { "type": "integer", "enum": [0, 1, 2] },
+                                    "files": {
+                                        "type": "array",
+                                        "minItems": 1,
+                                        "maxItems": 3,
+                                        "items": { "type": "string", "enum": enum_files }
+                                    },
+                                    "objective": { "type": "string" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
     let req = GenerateRequest {
         model: model_spec.to_string(),
         messages: vec![ChatMessage::system(sys), ChatMessage::user(user_msg)],
         temperature: 0.0,
         num_ctx: 8192,
-        max_output_tokens: Some(320),
+        max_output_tokens: Some(420),
         thinking: ThinkingMode::Off,
+        response_format: planner_schema,
     };
 
     let resp = match llm.generate(req).await {
         Ok(r) => r,
-        Err(_) => return Ok(None),
+        Err(_) => {
+            return Ok(deterministic_multi_module_stub_plan(
+                &repo_index,
+                work_root,
+                goal,
+                &prod_files,
+                TokenUsage::default(),
+            ));
+        }
     };
 
     let _ = deps.ledger.record_turn(
@@ -348,15 +405,34 @@ SUBAGENT: wave=0 | files=<prod_path_2> | <concise module scope from GOAL>"
         &resp.wire,
     );
 
-    if !force_subagents && resp.content.to_ascii_uppercase().contains("MODE: DIRECT") {
+    let (contract, raw_specs, explicit_direct) =
+        parse_planner_response_with_mode(&resp.content, &prod_files);
+
+    if !force_subagents && explicit_direct {
+        // Guard against 4B planner false-negative collapse to `DIRECT` when 2..=4 stem-matched modules
+        // on disk clearly contain unimplemented stubs (`M2_three_module_data_pipeline` fix!)
+        if let Some(det_plan) = deterministic_multi_module_stub_plan(
+            &repo_index,
+            work_root,
+            goal,
+            &prod_files,
+            resp.usage.clone(),
+        ) {
+            return Ok(Some(det_plan));
+        }
         return Ok(None);
     }
 
-    let (contract, raw_specs) = parse_planner_response(&resp.content, &prod_files);
     let Some(valid_specs) =
         sanitize_and_validate_subagents(raw_specs, &prod_files, force_subagents)
     else {
-        return Ok(None);
+        return Ok(deterministic_multi_module_stub_plan(
+            &repo_index,
+            work_root,
+            goal,
+            &prod_files,
+            resp.usage,
+        ));
     };
 
     Ok(Some(AutonomousSubagentPlan {
@@ -366,15 +442,199 @@ SUBAGENT: wave=0 | files=<prod_path_2> | <concise module scope from GOAL>"
     }))
 }
 
+/// Deterministic fallback decomposition when `2..=4` distinct production modules match prompt stems/symbols
+/// AND contain explicit stub bodies (`NotImplementedError`, `todo!()`, `unimplemented!()`).
+fn deterministic_multi_module_stub_plan(
+    repo_index: &RepoIndex,
+    work_root: &Path,
+    goal: &str,
+    prod_files: &[String],
+    planner_usage: TokenUsage,
+) -> Option<AutonomousSubagentPlan> {
+    let lower = goal.to_ascii_lowercase();
+    let prompt_words: Vec<String> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|w| w.len() >= 3)
+        .map(ToString::to_string)
+        .collect();
+
+    let mut matched_stub_files = Vec::new();
+    for rel in prod_files {
+        let stem = Path::new(rel)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let stem_hit = stem.len() >= 4
+            && !matches!(stem.as_str(), "lib" | "main" | "mod" | "index" | "__init__")
+            && prompt_words.iter().any(|pw| stems_share_root(pw, &stem));
+        let sym_hit = repo_index.files.get(rel).is_some_and(|info| {
+            info.definitions.iter().any(|d| {
+                let dl = d.name.to_ascii_lowercase();
+                dl.len() >= 4 && lower.contains(&dl)
+            })
+        });
+        if !stem_hit && !sym_hit {
+            continue;
+        }
+        let Ok(src) = std::fs::read_to_string(work_root.join(rel)) else {
+            continue;
+        };
+        if src.contains("NotImplementedError")
+            || src.contains("unimplemented!(")
+            || src.contains("todo!(")
+        {
+            matched_stub_files.push(rel.clone());
+        }
+    }
+
+    if !(2..=4).contains(&matched_stub_files.len()) {
+        return None;
+    }
+
+    // Order waves via `RepoIndex` cross-file symbol dependency edges (0 if independent, 1 if imports a peer stub)
+    let stub_set: BTreeSet<&str> = matched_stub_files.iter().map(String::as_str).collect();
+    let mut specs = Vec::new();
+    let mut contract_sigs = Vec::new();
+
+    for rel in &matched_stub_files {
+        let mut depends_on_peer = false;
+        if let Some(info) = repo_index.files.get(rel) {
+            for d in info.definitions.iter().take(4) {
+                contract_sigs.push(d.signature.clone());
+            }
+            for ident in info.referenced_identifiers.keys() {
+                if let Some(def_files) = repo_index.symbol_to_files.get(ident)
+                    && def_files
+                        .iter()
+                        .any(|df| df != rel && stub_set.contains(df.as_str()))
+                {
+                    depends_on_peer = true;
+                }
+            }
+        }
+        specs.push(PlannedSubagentSpec {
+            wave: usize::from(depends_on_peer),
+            owned_files: vec![rel.clone()],
+            objective: format!("Implement `{rel}` to satisfy GOAL: {goal}"),
+        });
+    }
+
+    Some(AutonomousSubagentPlan {
+        shared_contract: if contract_sigs.is_empty() {
+            None
+        } else {
+            Some(contract_sigs.join(" ; "))
+        },
+        subagents: specs,
+        planner_usage,
+    })
+}
+
 pub fn parse_planner_response(
     raw: &str,
     prod_files: &[String],
 ) -> (Option<String>, Vec<PlannedSubagentSpec>) {
+    let (c, s, _) = parse_planner_response_with_mode(raw, prod_files);
+    (c, s)
+}
+
+fn parse_planner_response_with_mode(
+    raw: &str,
+    prod_files: &[String],
+) -> (Option<String>, Vec<PlannedSubagentSpec>, bool) {
+    // 1) Support `llguidance` JSON schema planner output (`{"mode": "...", "contract": "...", "subagents": [...]}`)
+    let trimmed = raw.trim();
+    let json_candidate = if trimmed.starts_with('{') {
+        Some(trimmed)
+    } else if let (Some(l), Some(r)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && r > l
+    {
+        Some(&trimmed[l..=r])
+    } else {
+        None
+    };
+    if let Some(jc) = json_candidate
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(jc)
+    {
+        let mode = val
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if mode == "DIRECT" || mode == "SINGLE" {
+            return (None, Vec::new(), true);
+        }
+        let contract = val
+            .get("contract")
+            .or_else(|| val.get("shared_contract"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case("none"))
+            .map(ToString::to_string);
+        let mut specs = Vec::new();
+        if let Some(arr) = val.get("subagents").and_then(|v| v.as_array()) {
+            for item in arr.iter().take(4) {
+                let wave = item
+                    .get("wave")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+                    .min(2) as usize;
+                let mut owned = Vec::new();
+                if let Some(f_arr) = item.get("files").and_then(|v| v.as_array()) {
+                    for f in f_arr {
+                        if let Some(fs) = f.as_str() {
+                            owned.extend(resolve_file_list(fs, prod_files));
+                        }
+                    }
+                }
+                let objective = item
+                    .get("objective")
+                    .or_else(|| item.get("goal"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if owned.is_empty() && !objective.is_empty() {
+                    owned = infer_owned_files_from_text(&objective, prod_files, specs.len());
+                }
+                if !objective.is_empty() {
+                    specs.push(PlannedSubagentSpec {
+                        wave,
+                        owned_files: owned,
+                        objective,
+                    });
+                }
+            }
+        }
+        return (contract, specs, false);
+    }
+
+    if raw.to_ascii_uppercase().contains("MODE: DIRECT") {
+        return (None, Vec::new(), true);
+    }
+
+    // 2) Resilient plain-text parser supporting bullets, numbered prefixes (`1. SUBAGENT:`), bold (`**SUBAGENT:**`), and `SUBAGENT 1:`
     let mut contract: Option<String> = None;
     let mut specs = Vec::new();
 
     for line in raw.lines() {
-        let tr = line.trim().trim_start_matches(['-', '*', '•']).trim();
+        let raw_trimmed = line.trim();
+        let started_with_bullet = raw_trimmed.starts_with(['-', '*', '•']);
+        let mut tr = raw_trimmed.trim_start_matches(['-', '*', '•', ' ']).trim();
+        let mut started_with_number = false;
+        // Strip leading numbering like `1.`, `2)` and markdown bold `**`
+        if let Some(idx) = tr.find(['.', ')'])
+            && idx > 0
+            && idx <= 3
+            && tr[..idx].chars().all(|c| c.is_ascii_digit())
+        {
+            tr = tr[idx + 1..].trim();
+            started_with_number = true;
+        }
+        let clean_line = tr.replace("**", "");
+        let tr = clean_line.trim();
+
         if let Some(c) = tr
             .strip_prefix("CONTRACT:")
             .or_else(|| tr.strip_prefix("Contract:"))
@@ -386,12 +646,41 @@ pub fn parse_planner_response(
             continue;
         }
 
-        let Some(rest) = tr
+        let rest_opt = tr
             .strip_prefix("SUBAGENT:")
             .or_else(|| tr.strip_prefix("Subagent:"))
             .or_else(|| tr.strip_prefix("SUBTASK:"))
             .or_else(|| tr.strip_prefix("Subtask:"))
-        else {
+            .or_else(|| {
+                // Match `SUBAGENT 1:` or `Subagent #2:`
+                let upper = tr.to_ascii_uppercase();
+                if (upper.starts_with("SUBAGENT ") || upper.starts_with("SUBTASK "))
+                    && let Some((_, after_colon)) = tr.split_once(':')
+                {
+                    Some(after_colon)
+                } else {
+                    None
+                }
+            });
+
+        if rest_opt.is_none()
+            && (started_with_bullet || started_with_number)
+            && let Some((lhs, rhs)) = tr.split_once(':')
+        {
+            let clean_lhs = lhs.trim().trim_matches('`');
+            let resolved = resolve_file_list(clean_lhs, prod_files);
+            let obj = rhs.trim();
+            if !resolved.is_empty() && !obj.is_empty() && specs.len() < 4 {
+                specs.push(PlannedSubagentSpec {
+                    wave: 0,
+                    owned_files: resolved,
+                    objective: obj.to_string(),
+                });
+                continue;
+            }
+        }
+
+        let Some(rest) = rest_opt else {
             continue;
         };
 
@@ -439,7 +728,7 @@ pub fn parse_planner_response(
         }
     }
 
-    (contract, specs)
+    (contract, specs, false)
 }
 
 fn resolve_file_list(raw_list: &str, prod_files: &[String]) -> Vec<String> {
@@ -772,6 +1061,7 @@ async fn execute_planned_subagents(
             let contract_opt = plan.shared_contract.clone();
             let budget = req.max_input_token_budget;
             let overall_goal = req.task_prompt.clone();
+            let repo_root_w = deps.worktrees.repo_root().to_path_buf();
             async move {
                 let mut prompt_buf = format!(
                     "OVERALL_GOAL: {overall_goal}\nASSIGNED_SUBAGENT_SCOPE: {}\nFollow the exact docstrings, type signatures, and LOCKED_UNIT_TESTS in your owned file(s).\n",
@@ -786,6 +1076,27 @@ async fn execute_planned_subagents(
                         sp.owned_files.join(", ")
                     ));
                 }
+                // Enforce 0-ms `InterfaceSignatureGuard` on starter public signatures across swarm subagents!
+                let mut starter_sigs = Vec::new();
+                for owned in &sp.owned_files {
+                    if let Ok(src) = std::fs::read_to_string(repo_root_w.join(owned)) {
+                        for (_, sig) in chamfer_patch::extract_public_interface_signatures(owned, &src) {
+                            starter_sigs.push(sig);
+                        }
+                    }
+                }
+                let sub_spec = if starter_sigs.is_empty() {
+                    None
+                } else {
+                    Some(chamfer_core::SpecContract {
+                        id: sub_id.clone(),
+                        title: format!("Subagent {sub_id}"),
+                        intent: sp.objective.clone(),
+                        target_files: sp.owned_files.clone(),
+                        public_signatures: starter_sigs,
+                        ..Default::default()
+                    })
+                };
                 let sub_req = AgentRunRequest {
                     session_id: sid_w,
                     agent_id: sub_id.clone(),
@@ -793,6 +1104,7 @@ async fn execute_planned_subagents(
                     model_spec: model_w,
                     cascade_chain: casc_w,
                     task_prompt: prompt_buf,
+                    spec: sub_spec,
                     explicit_files: sp.owned_files.clone(),
                     base_ref: Some(base_w),
                     // Wave subagents validate 0-ms Tree-sitter syntax + TestTamperGuard immediately;

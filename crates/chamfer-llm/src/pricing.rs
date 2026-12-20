@@ -102,6 +102,20 @@ impl PricingRegistry {
 
     pub fn load_with_repo_overrides(repo_root: Option<&Path>) -> Result<Self> {
         let mut reg = Self::load_builtin()?;
+        if let Ok(home) = std::env::var("HOME") {
+            let user_file = std::path::PathBuf::from(home).join(".config/chamfer/models.toml");
+            if user_file.is_file()
+                && let Ok(raw) = std::fs::read_to_string(&user_file)
+                && let Ok(extra) = toml::from_str::<RawPricingFile>(&raw)
+            {
+                if let Some(d) = extra.defaults {
+                    reg.defaults = d;
+                }
+                for (k, v) in extra.models {
+                    reg.models.insert(k, v);
+                }
+            }
+        }
         if let Some(root) = repo_root {
             let override_file = root.join(".chamfer").join("pricing.toml");
             if override_file.is_file() {
@@ -118,23 +132,17 @@ impl PricingRegistry {
         Ok(reg)
     }
 
-    /// Parses `"ollama/qwen3.5:9b"` or bare `"qwen3.5:9b"` (defaulting bare tags to `ollama`).
+    /// Parses `"ollama/qwen3.5:9b"`, `"vllm/mlx-community/..."`, or bare `"qwen3.5:9b"`.
     pub fn split_model_spec(spec: &str) -> (String, String) {
         if let Some((prov, name)) = spec.split_once('/') {
-            let known = matches!(
-                prov,
-                "ollama"
-                    | "openai"
-                    | "anthropic"
-                    | "gemini"
-                    | "openrouter"
-                    | "deepseek"
-                    | "vllm"
-                    | "llamacpp"
-                    | "mock"
-            );
-            if known {
-                return (prov.to_string(), name.to_string());
+            let normalized = match prov {
+                "vllm-mlx" | "mlx" => Some("vllm"),
+                "ollama" | "openai" | "anthropic" | "gemini" | "openrouter" | "deepseek"
+                | "vllm" | "llamacpp" | "mock" => Some(prov),
+                _ => None,
+            };
+            if let Some(canon_prov) = normalized {
+                return (canon_prov.to_string(), name.to_string());
             }
         }
         ("ollama".to_string(), spec.to_string())
@@ -149,21 +157,33 @@ impl PricingRegistry {
         if let Some(p) = self.models.get(spec) {
             return p.clone();
         }
+        let is_local = matches!(provider.as_str(), "ollama" | "vllm" | "llamacpp" | "mock");
+        let lower = model_name.to_ascii_lowercase();
+        let supports_thinking = lower.contains("qwen3")
+            || lower.contains("qwen4")
+            || lower.contains("gemma-4")
+            || lower.contains("gemma4")
+            || lower.contains("deepseek-r1")
+            || lower.contains("mimo");
         ModelProfile {
             provider: provider.clone(),
             model_name,
             preferred_edit_format: EditFormatKind::SearchReplace,
-            default_num_ctx: self.defaults.default_num_ctx,
+            default_num_ctx: if provider == "vllm" {
+                16384
+            } else {
+                self.defaults.default_num_ctx
+            },
             temperature: 0.1,
-            supports_thinking: false,
+            supports_thinking,
             default_thinking: false,
-            input_cost_per_1m_usd: if provider == "ollama" {
+            input_cost_per_1m_usd: if is_local {
                 0.0
             } else {
                 self.defaults.cloud_reference_input_per_1m_usd
             },
             cached_input_cost_per_1m_usd: 0.0,
-            output_cost_per_1m_usd: if provider == "ollama" {
+            output_cost_per_1m_usd: if is_local {
                 0.0
             } else {
                 self.defaults.cloud_reference_output_per_1m_usd

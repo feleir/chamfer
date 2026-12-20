@@ -34,14 +34,29 @@ impl std::str::FromStr for EditFormatKind {
     }
 }
 
-/// Explicit control over reasoning/thinking tokens (critical for Ollama 0.40+ Qwen3.5/Gemma4).
+/// Explicit control over reasoning/thinking tokens (critical for vLLM-MLX, Ollama 0.40+, & Gemini).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ThinkingMode {
     #[default]
     Off,
     On,
+    Budget(u32),
     Auto,
+}
+
+impl ThinkingMode {
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off | Self::Budget(0))
+    }
+
+    pub fn budget_tokens(self, fallback: u32) -> u32 {
+        match self {
+            Self::Off | Self::Budget(0) => 0,
+            Self::Budget(n) => n,
+            Self::On | Self::Auto => fallback,
+        }
+    }
 }
 
 /// Pre-flight input token breakdown across Chamfer's five surgical prompt blocks.
@@ -215,7 +230,7 @@ impl ChatMessage {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct GenerateRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
@@ -223,6 +238,8 @@ pub struct GenerateRequest {
     pub num_ctx: u32,
     pub max_output_tokens: Option<u32>,
     pub thinking: ThinkingMode,
+    #[serde(default)]
+    pub response_format: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

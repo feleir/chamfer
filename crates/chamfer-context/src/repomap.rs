@@ -19,12 +19,17 @@ pub struct SymbolDef {
     pub end_line: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexedFile {
     pub rel_path: String,
     pub definitions: Vec<SymbolDef>,
     pub referenced_identifiers: HashMap<String, usize>,
     pub line_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct RepoIndexCacheFile {
+    entries: HashMap<String, (u64, u64, IndexedFile)>,
 }
 
 #[derive(Debug, Clone)]
@@ -44,6 +49,19 @@ impl RepoIndex {
         let mut workspace_files = Vec::new();
         let mut manifest_files = Vec::new();
 
+        let cache_path = root.join(".chamfer").join("cache").join("repomap_v2.zst");
+        let use_disk_cache = root.join(".chamfer").is_dir();
+        let prev_cache: RepoIndexCacheFile = if use_disk_cache && cache_path.is_file() {
+            std::fs::read(&cache_path)
+                .ok()
+                .and_then(|b| zstd::decode_all(b.as_slice()).ok())
+                .and_then(|raw| serde_json::from_slice(&raw).ok())
+                .unwrap_or_default()
+        } else {
+            RepoIndexCacheFile::default()
+        };
+        let mut next_cache = RepoIndexCacheFile::default();
+
         let walker = WalkBuilder::new(root)
             .hidden(true)
             .git_ignore(true)
@@ -61,6 +79,39 @@ impl RepoIndex {
                 .to_string_lossy()
                 .replace('\\', "/");
             if is_ignored_build_or_lock_path(&rel) {
+                continue;
+            }
+
+            let meta = std::fs::metadata(path).ok();
+            let byte_len = meta.as_ref().map_or(0, |m| m.len());
+            if byte_len > 512_000 {
+                continue;
+            }
+            let mtime_secs = meta
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+
+            if use_disk_cache
+                && mtime_secs > 0
+                && let Some((c_mtime, c_len, cached_idx)) = prev_cache.entries.get(&rel)
+                && *c_mtime == mtime_secs
+                && *c_len == byte_len
+            {
+                workspace_files.push((rel.clone(), cached_idx.line_count));
+                if is_project_manifest_or_readme(&rel) {
+                    manifest_files.push(rel.clone());
+                }
+                for def in &cached_idx.definitions {
+                    symbol_to_files
+                        .entry(def.name.clone())
+                        .or_default()
+                        .push(rel.clone());
+                }
+                next_cache
+                    .entries
+                    .insert(rel.clone(), (mtime_secs, byte_len, cached_idx.clone()));
+                files.insert(rel, cached_idx.clone());
                 continue;
             }
 
@@ -102,7 +153,23 @@ impl RepoIndex {
                         .or_default()
                         .push(rel.clone());
                 }
+                if use_disk_cache && mtime_secs > 0 {
+                    next_cache
+                        .entries
+                        .insert(rel.clone(), (mtime_secs, byte_len, indexed.clone()));
+                }
                 files.insert(rel, indexed);
+            }
+        }
+
+        if use_disk_cache && !next_cache.entries.is_empty() {
+            if let Some(parent) = cache_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(json_bytes) = serde_json::to_vec(&next_cache)
+                && let Ok(compressed) = zstd::encode_all(json_bytes.as_slice(), 1)
+            {
+                let _ = std::fs::write(&cache_path, compressed);
             }
         }
 
@@ -131,6 +198,33 @@ impl RepoIndex {
         })
     }
 
+    /// Builds compact `<path>: <top symbol signatures>` summaries for co-served local MLX embedding reranking.
+    pub fn build_file_semantic_summaries(
+        &self,
+        candidate_files: &[String],
+        limit: usize,
+    ) -> Vec<(String, String)> {
+        candidate_files
+            .iter()
+            .take(limit)
+            .filter_map(|rel| {
+                let info = self.files.get(rel)?;
+                let sigs: Vec<&str> = info
+                    .definitions
+                    .iter()
+                    .take(12)
+                    .map(|d| d.signature.as_str())
+                    .collect();
+                let summary = if sigs.is_empty() {
+                    rel.clone()
+                } else {
+                    format!("{rel} :: {}", sigs.join(" | "))
+                };
+                Some((rel.clone(), summary))
+            })
+            .collect()
+    }
+
     /// Runs Personalized PageRank (`petgraph`) seeded by query keywords + learned Dream priors,
     /// returning `(ranked_files, compact_repomap_outline)`.
     pub fn rank_and_render_repomap(
@@ -138,6 +232,24 @@ impl RepoIndex {
         query: &str,
         pinned_files: &[String],
         dream_priors: &[RepoMapPrior],
+        max_repomap_tokens: u32,
+    ) -> (Vec<String>, String) {
+        self.rank_and_render_repomap_with_semantic(
+            query,
+            pinned_files,
+            dream_priors,
+            None,
+            max_repomap_tokens,
+        )
+    }
+
+    /// Personalized PageRank enhanced with optional dense cosine-similarity boosts from a co-served local embedder.
+    pub fn rank_and_render_repomap_with_semantic(
+        &self,
+        query: &str,
+        pinned_files: &[String],
+        dream_priors: &[RepoMapPrior],
+        semantic_cosine_boosts: Option<&HashMap<String, f32>>,
         max_repomap_tokens: u32,
     ) -> (Vec<String>, String) {
         if self.files.is_empty() {
@@ -253,6 +365,13 @@ impl RepoIndex {
                 {
                     score += 30.0 / (def_files.len() as f64);
                 }
+            }
+            if let Some(sem_map) = semantic_cosine_boosts
+                && let Some(&cos) = sem_map.get(rel)
+                && cos > 0.35
+            {
+                // Semantic cosine similarity boost (rescues bug reports describing symptoms without exact symbol names!)
+                score += ((cos - 0.35) as f64) * 180.0;
             }
             // Deprioritize test/doc files unless explicitly pinned so production modules rank #1-#3
             if !pinned_set.contains(rel.as_str())
@@ -812,6 +931,7 @@ fn index_single_file(rel_path: &str, source: &str, language: &Language) -> Optio
         tree.root_node(),
         rel_path,
         source.as_bytes(),
+        None,
         &mut definitions,
         &mut referenced_identifiers,
     );
@@ -828,11 +948,32 @@ fn walk_ast_for_index(
     node: Node<'_>,
     rel_path: &str,
     src: &[u8],
+    container_name: Option<&str>,
     defs: &mut Vec<SymbolDef>,
     refs: &mut HashMap<String, usize>,
 ) {
     let kind = node.kind();
+    let mut next_container = container_name.map(ToString::to_string);
     match kind {
+        "impl_item" => {
+            if let Some(ty_node) = node.child_by_field_name("type")
+                && let Ok(ty_raw) = ty_node.utf8_text(src)
+            {
+                let clean_ty = ty_raw.split('<').next().unwrap_or(ty_raw).trim();
+                if clean_ty.len() >= 2 {
+                    let sig = extract_compact_signature(node, src);
+                    defs.push(SymbolDef {
+                        name: clean_ty.to_string(),
+                        kind: "impl_item".to_string(),
+                        signature: sig,
+                        file_path: rel_path.to_string(),
+                        start_line: node.start_position().row + 1,
+                        end_line: node.end_position().row + 1,
+                    });
+                    next_container = Some(clean_ty.to_string());
+                }
+            }
+        }
         "function_item"
         | "struct_item"
         | "enum_item"
@@ -844,7 +985,15 @@ fn walk_ast_for_index(
                 && let Ok(name) = name_node.utf8_text(src)
                 && name.len() >= 2
             {
-                let sig = extract_compact_signature(node, src);
+                let raw_sig = extract_compact_signature(node, src);
+                let sig = if let Some(parent) = container_name
+                    && matches!(kind, "function_item" | "function_definition")
+                {
+                    let sep = if rel_path.ends_with(".py") { "." } else { "::" };
+                    format!("[{parent}{sep}{name}] {raw_sig}")
+                } else {
+                    raw_sig
+                };
                 defs.push(SymbolDef {
                     name: name.to_string(),
                     kind: kind.to_string(),
@@ -853,6 +1002,9 @@ fn walk_ast_for_index(
                     start_line: node.start_position().row + 1,
                     end_line: node.end_position().row + 1,
                 });
+                if matches!(kind, "class_definition" | "trait_item") {
+                    next_container = Some(name.to_string());
+                }
             }
         }
         "identifier" | "type_identifier" => {
@@ -867,7 +1019,7 @@ fn walk_ast_for_index(
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        walk_ast_for_index(child, rel_path, src, defs, refs);
+        walk_ast_for_index(child, rel_path, src, next_container.as_deref(), defs, refs);
     }
 }
 

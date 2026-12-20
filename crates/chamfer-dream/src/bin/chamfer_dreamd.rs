@@ -37,6 +37,10 @@ struct DreamDaemonArgs {
     #[arg(long)]
     once: bool,
 
+    /// Disable Pass-4 idle AC-gated MLX LoRA weight consolidation
+    #[arg(long)]
+    no_lora: bool,
+
     /// Poll interval in seconds when running as a standing background daemon
     #[arg(long, default_value_t = 120)]
     interval_secs: u64,
@@ -63,6 +67,7 @@ async fn main() -> Result<()> {
         max_rule_tokens_per_scope: args.max_rule_tokens,
         enable_rem_sandbox_replay: !args.no_rem_replay,
         max_rem_replays_per_cycle: 2,
+        enable_pass4_lora_consolidation: !args.no_lora,
     };
 
     loop {

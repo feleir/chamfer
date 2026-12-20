@@ -169,7 +169,11 @@ pub fn decide_turn_portfolio(
     let mut slots = Vec::new();
     slots.push(CandidateSlotSpec {
         slot_id: 0,
-        temperature: if turn_idx == 0 { 0.05 } else { base_temp },
+        temperature: if turn_idx == 0 && patch_count > 1 {
+            0.05
+        } else {
+            base_temp
+        },
         thinking: base_thinking,
         user_tail_hint: String::new(),
         is_reproducer_slot: false,

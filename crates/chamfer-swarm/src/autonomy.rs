@@ -1371,9 +1371,61 @@ async fn execute_planned_subagents(
             auto_dream_threshold: None,
             ..Default::default()
         };
+        // Snapshot pre-repair merged worktree & score so post-merge repair NEVER regresses a clean AST merge!
+        let mut pre_repair_files: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for rel in &merged_initial.changed_files {
+            pre_repair_files.insert(
+                rel.clone(),
+                std::fs::read_to_string(main_wt.path.join(rel)).ok(),
+            );
+        }
+        let pre_repair_ver = verification.clone();
+        let pre_is_err = pre_repair_ver
+            .distilled_failure
+            .as_deref()
+            .is_some_and(|d| {
+                d.contains("SyntaxError") || d.contains("ImportError") || d.contains("error[E")
+            });
+        let pre_score = (
+            !pre_is_err,
+            pre_repair_ver.tests_passed,
+            -(pre_repair_ver.tests_failed as i64),
+        );
+
         if let Ok(repaired) = run_single_agent_pipeline(deps, repair_llm, repair_req).await {
             total_usage.accumulate(&repaired.receipt.tokens);
-            verification = repaired.receipt.verification;
+            let post_ver = repaired.receipt.verification;
+            let post_diff_ok = deps
+                .worktrees
+                .diff_worktree(&main_wt)
+                .is_ok_and(|d| !d.changed_files.is_empty());
+            let post_is_err = post_ver.distilled_failure.as_deref().is_some_and(|d| {
+                d.contains("SyntaxError") || d.contains("ImportError") || d.contains("error[E")
+            });
+            let post_score = (
+                !post_is_err,
+                post_ver.tests_passed,
+                -(post_ver.tests_failed as i64),
+            );
+            let post_clean = post_ver.tests_failed == 0 && post_ver.distilled_failure.is_none();
+
+            if post_clean || (post_diff_ok && post_score >= pre_score) {
+                verification = post_ver;
+            } else {
+                // Restore pre-repair merged worktree monotonically!
+                for (rel, content_opt) in &pre_repair_files {
+                    let full = main_wt.path.join(rel);
+                    match content_opt {
+                        Some(txt) => {
+                            let _ = std::fs::write(&full, txt);
+                        }
+                        None => {
+                            let _ = std::fs::remove_file(&full);
+                        }
+                    }
+                }
+                verification = pre_repair_ver;
+            }
         }
     }
 

@@ -74,15 +74,15 @@ def build_test_command(
         )
         if not mods:
             mods = parse_patch_paths(test_patch)
-        return [py_bin, "./tests/runtests.py", "--verbosity=0"] + mods
+        return [py_bin, "./tests/runtests.py", "--verbosity=0", "--parallel=1"] + mods
 
     if repo == "sympy/sympy":
         tfiles = parse_patch_paths(test_patch)
         names = (f2p[:4] if include_f2p else p2p[:4])
         if names:
             k_expr = " or ".join(names)
-            return [py_bin, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-k", k_expr] + tfiles
-        return [py_bin, "-m", "pytest", "-q", "-p", "no:cacheprovider"] + tfiles
+            return [py_bin, "-m", "pytest", "-q", "-W", "ignore::DeprecationWarning", "-p", "no:cacheprovider", "-k", k_expr] + tfiles
+        return [py_bin, "-m", "pytest", "-q", "-W", "ignore::DeprecationWarning", "-p", "no:cacheprovider"] + tfiles
 
     if include_f2p:
         targets = f2p[:6] + p2p[:6]

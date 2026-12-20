@@ -1,7 +1,7 @@
 # Chamfer
 
 [![CI](https://github.com/feleir/chamfer/actions/workflows/ci.yml/badge.svg)](https://github.com/feleir/chamfer/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.4.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.4.1-blue.svg)](CHANGELOG.md)
 [![Rust 2024](https://img.shields.io/badge/rust-1.87%2B%20(2024)-orange.svg)](Cargo.toml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](LICENSE-MIT)
 
@@ -162,7 +162,7 @@ See **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for full methodology, static co
 - **`Aider Polyglot` (`Rust` + `Python`, `chamfer bench polyglot`):** Local `qwen3.5` achieved **`16.7%` Pass@1 / `33.3%` Pass@2** (`100.0 / 100` quality, `25.6%` MLX KV-cache reuse at `$0.00`), while online **Google `gemini-3.8-flash` (`gemini/gemini-flash-latest`, `$0.00` AI Studio Free Tier)** jumped from **`66.7%` Pass@1 → `83.3%` (`5/6`) Pass@2** (**`100.0%` [`3/3`] on Rust**, rescuing `rust::alphametics` via Chamfer's sandboxed `cargo test` repair turn and solving `python::book-store` single-shot in **`5,528` avg tokens / `~1.15` API requests per task**).
 - **`CRUST-Bench` Multi-File C → Safe Rust Migration (`chamfer migrate` / `chamfer bench crust`):** **`100%` `0 unsafe` enforcement**, **`20.0%` (`1/5`, `leftpad`) compile pass even on `2.21 GB` 4-bit `Qwen3.5-4B`** (up from `0/5` in `v0.3`, with `-49.2%` fewer Clippy warnings), **`0-ms` Tree-sitter public signature protection**, strictly bounded **`O(1)` `< 6.6k` peak single-wave input tokens**, and crash-resumable `.chamfer/migrations/<id>.toml` Git wave checkpoints.
 - **Offline Dreaming + On-Device Apple Silicon MLX QLoRA/ORPO (`eval/run_dream_ab.py` / `chamfer-dreamd`):** Controlled held-out A/B jumped **`0.0%` (`0/3` Cold) → `100.0%` (`3/3` Pass@1, `-59.4%` tokens) on `9B`** and **`0.0%` → `33.3%` Pass@1 (`-8.0%` net token reduction in `6.77s`) on `2.21 GB` `4B`**, while Pass-4 `GatedDeltaNet`-chunked QLoRA + ORPO backpropagation trained live on `16 GB` Apple M2 in **`4.415 GB` peak Metal RAM** (`0.0` nats anchor KL drift, `< 5s` `chamfer dream revert`).
-- **Autonomous Subagent Planning (`eval/run_subagent_autonomy_eval.py`) & 4-Model Tournament Race (`chamfer swarm race`):** Reached **`100.0%` (`5/5`) autonomous mode decision accuracy** on `2.21 GB` `vllm/mlx-community/Qwen3.5-4B-MLX-4bit` (up from `80.0%` in `v0.3`, rescuing 3-subagent `M2_three_module_data_pipeline`), and solved **`75.0%` (`3/4`)** in the 4-model MLX race (`0` unified-memory swap thrashing).
+- **Autonomous Subagent Planning (`eval/run_subagent_autonomy_eval.py`) & 4-Model Tournament Race (`chamfer swarm race`):** Reached **`100.0%` (`5/5`) autonomous mode decision accuracy AND `100.0%` (`5/5`) end-to-end unit-test pass rate in `22.76s` avg** (`28.4–30.9 tok/s` pure decode, `1.78×` faster than `ollama/qwen3.5:4b`) on `2.21 GB` text-only `vllm/mlx-community/Qwen3.5-4B-MLX-4bit` (up from `80.0%` in `v0.3`, rescuing both 3-subagent `M2` and 2-subagent `M3`), and solved **`75.0%` (`3/4`)** in the 4-model MLX race (`0` unified-memory swap thrashing).
 
 ```bash
 # Run Zero-Overfitting Fast Dev Cycle, RepoMap, BigCodeBench-Hard, Aider Polyglot, SWE-bench Verified, & CRUST-Bench
@@ -187,7 +187,7 @@ chmod +x eval/lm_eval/run_lm_eval_ab.sh
 - **[docs/BENCHMARKS.md](docs/BENCHMARKS.md):** Full `v0.1 → v0.2 → v0.3 → v0.4` benchmark tables, static code quality scoring, and external leaderboard & SWE-bench harness token comparisons.
 - **[CONTRIBUTING.md](CONTRIBUTING.md):** Zero-Prompt-Bloat & Zero-Overfitting engineering invariants, local dev checks, and extension seams.
 - **[SECURITY.md](SECURITY.md):** macOS Seatbelt / Linux Landlock defense-in-depth boundaries and private vulnerability reporting.
-- **[CHANGELOG.md](CHANGELOG.md):** Semantic release history (`v0.1.0` → `v0.4.0`).
+- **[CHANGELOG.md](CHANGELOG.md):** Semantic release history (`v0.1.0` → `v0.4.1`).
 
 ## License
 

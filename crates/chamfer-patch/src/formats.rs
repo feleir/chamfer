@@ -585,6 +585,22 @@ fn apply_search_replace_buffer(
         return Ok(patched);
     }
 
+    // Tier 3.6: Python Folded/Omitted Docstring Bridge!
+    // Rescues edits on large Python functions whose >16-line docstring was folded by AST slicing
+    // when the model omits `# ... [elided]` or omits the docstring between `def ...:` and the body,
+    // while preserving the full original docstring on disk untouched!
+    if (file_path.ends_with(".py") || file_path.ends_with(".pyi"))
+        && let Some(patched) = try_apply_python_docstring_bridge(
+            &src_lines,
+            &search_lines,
+            &replace_lines,
+            file_path,
+            trailing_newline,
+        )
+    {
+        return Ok(patched);
+    }
+
     // Tier 3.8: Unique Outer-Anchor (>=0.88) + Mean (>=0.82) Levenshtein Fuzzy Match + 0-ms AST Syntax Gate!
     if let Some(patched) = try_apply_fuzzy_anchored_match(
         &src_lines,
@@ -684,6 +700,228 @@ fn try_apply_blank_comment_insensitive(
     let remove_len = orig_end + 1 - orig_start;
     let window = &src_lines[orig_start..orig_start + remove_len];
     let adjusted = reindent_replace_lines(window, search_lines, replace_lines);
+    let candidate = splice_lines(
+        src_lines,
+        orig_start,
+        remove_len,
+        &adjusted,
+        trailing_newline,
+    );
+    if crate::syntax::validate_file_syntax(file_path, &candidate).is_empty() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PyDocSpan {
+    header_end_idx: usize,
+    doc_open_idx: usize,
+    doc_close_idx: usize,
+}
+
+fn find_python_multiline_docstrings(lines: &[&str]) -> Vec<PyDocSpan> {
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let tr = lines[i].trim();
+        let is_def_or_class =
+            tr.starts_with("def ") || tr.starts_with("async def ") || tr.starts_with("class ");
+        if !is_def_or_class {
+            i += 1;
+            continue;
+        }
+        // Advance to end of `def ...):` or `class ...:` signature header (up to 10 lines)
+        let mut hdr_end = None;
+        for (j, hline) in lines
+            .iter()
+            .enumerate()
+            .take((i + 10).min(lines.len()))
+            .skip(i)
+        {
+            let code_part = hline.split('#').next().unwrap_or("").trim_end();
+            if code_part.ends_with(':') {
+                hdr_end = Some(j);
+                break;
+            }
+        }
+        let Some(he) = hdr_end else {
+            i += 1;
+            continue;
+        };
+        // Check first non-blank, non-comment line immediately below header
+        let mut k = he + 1;
+        while k < lines.len() && is_pure_comment_or_blank(lines[k], "x.py") {
+            k += 1;
+        }
+        if k >= lines.len() {
+            break;
+        }
+        let first_body = lines[k].trim();
+        let quote_opt = if first_body.starts_with("\"\"\"")
+            || first_body.starts_with("r\"\"\"")
+            || first_body.starts_with("u\"\"\"")
+        {
+            Some("\"\"\"")
+        } else if first_body.starts_with("'''")
+            || first_body.starts_with("r'''")
+            || first_body.starts_with("u'''")
+        {
+            Some("'''")
+        } else {
+            None
+        };
+        let Some(quote) = quote_opt else {
+            i = he + 1;
+            continue;
+        };
+        let after_open = first_body
+            .find(quote)
+            .map(|pos| &first_body[pos + 3..])
+            .unwrap_or("");
+        if after_open.contains(quote) {
+            // Single-line docstring — not folded by AST slicer
+            i = k + 1;
+            continue;
+        }
+        // Find closing triple quote
+        let mut close_idx = None;
+        for (m, mline) in lines.iter().enumerate().skip(k + 1) {
+            if mline.contains(quote) {
+                close_idx = Some(m);
+                break;
+            }
+        }
+        if let Some(ci) = close_idx {
+            spans.push(PyDocSpan {
+                header_end_idx: he,
+                doc_open_idx: k,
+                doc_close_idx: ci,
+            });
+            i = ci + 1;
+        } else {
+            i = k + 1;
+        }
+    }
+    spans
+}
+
+fn try_apply_python_docstring_bridge(
+    src_lines: &[&str],
+    search_lines: &[&str],
+    replace_lines: &[&str],
+    file_path: &str,
+    trailing_newline: bool,
+) -> Option<String> {
+    let src_docs = find_python_multiline_docstrings(src_lines);
+    if src_docs.is_empty() {
+        return None;
+    }
+    let search_docs = find_python_multiline_docstrings(search_lines);
+    let in_doc = |idx: usize, docs: &[PyDocSpan]| -> bool {
+        docs.iter()
+            .any(|d| idx >= d.doc_open_idx && idx <= d.doc_close_idx)
+    };
+
+    let proj_search: Vec<&str> = search_lines
+        .iter()
+        .enumerate()
+        .filter(|(idx, l)| !in_doc(*idx, &search_docs) && !is_pure_comment_or_blank(l, file_path))
+        .map(|(_, l)| l.trim())
+        .collect();
+    if proj_search.len() < 2 {
+        return None;
+    }
+
+    let proj_src: Vec<(usize, &str)> = src_lines
+        .iter()
+        .enumerate()
+        .filter(|(idx, l)| !in_doc(*idx, &src_docs) && !is_pure_comment_or_blank(l, file_path))
+        .map(|(idx, l)| (idx, l.trim()))
+        .collect();
+    if proj_search.len() > proj_src.len() {
+        return None;
+    }
+
+    let mut matches = Vec::new();
+    for p_start in 0..=(proj_src.len() - proj_search.len()) {
+        let ok = proj_src[p_start..p_start + proj_search.len()]
+            .iter()
+            .zip(proj_search.iter())
+            .all(|((_, a), b)| a == b);
+        if ok {
+            let orig_start = proj_src[p_start].0;
+            let orig_end = proj_src[p_start + proj_search.len() - 1].0;
+            matches.push((orig_start, orig_end));
+        }
+    }
+    if matches.len() != 1 {
+        return None;
+    }
+    let (orig_start, orig_end) = matches[0];
+
+    // Check if the matched span crossed at least one disk docstring so we restore it verbatim!
+    let bridged_doc = src_docs
+        .iter()
+        .find(|d| orig_start <= d.header_end_idx && d.doc_close_idx < orig_end)?;
+    let disk_doc_len = bridged_doc.doc_close_idx + 1 - bridged_doc.doc_open_idx;
+
+    let remove_len = orig_end + 1 - orig_start;
+    let window = &src_lines[orig_start..orig_start + remove_len];
+    let mut adjusted = reindent_replace_lines(window, search_lines, replace_lines);
+
+    // Inspect `adjusted` replace lines: if the model omitted or abridged the docstring, splice
+    // the original full disk docstring back right below the `def`/`class` signature header!
+    let adj_refs: Vec<&str> = adjusted.iter().map(String::as_str).collect();
+    let repl_docs = find_python_multiline_docstrings(&adj_refs);
+    if let Some(rd) = repl_docs.first() {
+        let repl_doc_len = rd.doc_close_idx + 1 - rd.doc_open_idx;
+        if repl_doc_len < disk_doc_len {
+            let preserved: Vec<String> = src_lines
+                [bridged_doc.doc_open_idx..=bridged_doc.doc_close_idx]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+            adjusted.splice(rd.doc_open_idx..=rd.doc_close_idx, preserved);
+        }
+    } else {
+        // Model omitted docstring altogether after `def ...:` -> re-insert original disk docstring!
+        let mut hdr_end_in_repl = None;
+        for (j, rline) in adj_refs.iter().enumerate().take(12) {
+            let tr = rline.trim();
+            if (tr.starts_with("def ")
+                || tr.starts_with("async def ")
+                || tr.starts_with("class ")
+                || hdr_end_in_repl.is_some())
+                && rline
+                    .split('#')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end()
+                    .ends_with(':')
+            {
+                hdr_end_in_repl = Some(j);
+                break;
+            }
+            if tr.starts_with("def ") || tr.starts_with("async def ") || tr.starts_with("class ") {
+                hdr_end_in_repl = Some(j);
+            }
+        }
+        if let Some(he) = hdr_end_in_repl
+            && adj_refs
+                .get(he)
+                .is_some_and(|l| l.split('#').next().unwrap_or("").trim_end().ends_with(':'))
+        {
+            let preserved: Vec<String> = src_lines
+                [bridged_doc.doc_open_idx..=bridged_doc.doc_close_idx]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+            adjusted.splice((he + 1)..(he + 1), preserved);
+        }
+    }
+
     let candidate = splice_lines(
         src_lines,
         orig_start,
@@ -1062,6 +1300,8 @@ pub fn stage_operations_on_worktree(
 ) -> Result<AppliedPatchSet> {
     let mut originals: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut buffers: BTreeMap<String, String> = BTreeMap::new();
+    let mut applied_count = 0usize;
+    let mut first_err: Option<anyhow::Error> = None;
 
     for op in ops {
         let rel = op.file_path();
@@ -1084,8 +1324,47 @@ pub fn stage_operations_on_worktree(
             originals.insert(rel.to_string(), existing);
         }
         let current = buffers.get(rel).map(String::as_str);
-        let updated = apply_operation_to_buffer(current, op)?;
-        buffers.insert(rel.to_string(), updated);
+        match apply_operation_to_buffer(current, op) {
+            Ok(updated) => {
+                buffers.insert(rel.to_string(), updated);
+                applied_count += 1;
+            }
+            Err(e) => {
+                if ops.len() == 1 {
+                    return Err(e);
+                }
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+
+    if applied_count == 0
+        && let Some(e) = first_err
+    {
+        return Err(e);
+    }
+    // If some secondary hunk in a multi-hunk patch missed its anchor, accept the applied subset
+    // ONLY when every modified file parses with 0 Tree-sitter syntax errors and produces a non-empty diff!
+    if first_err.is_some() {
+        let mut any_changed = false;
+        let mut all_syntax_clean = true;
+        for (rel, new_content) in &buffers {
+            let old_content = originals.get(rel).and_then(|o| o.as_deref()).unwrap_or("");
+            if old_content != new_content {
+                any_changed = true;
+                if !crate::syntax::validate_file_syntax(rel, new_content).is_empty() {
+                    all_syntax_clean = false;
+                    break;
+                }
+            }
+        }
+        if (!any_changed || !all_syntax_clean)
+            && let Some(e) = first_err
+        {
+            return Err(e);
+        }
     }
 
     let mut full_diff = String::new();

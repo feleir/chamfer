@@ -418,6 +418,19 @@ pub(crate) fn split_inline_think_tags(
         cleaned.push_str(&content[end + 8..]);
         return (existing_thinking, cleaned.trim_start().to_string());
     }
+    // Handle Jinja templates (Qwen3.5 / GLM) that pre-append `<think>\n` to the prompt so the
+    // model output begins directly inside the thought block and only emits closing `</think>`.
+    if !content.contains("<think>")
+        && let Some(end) = content.find("</think>")
+    {
+        let inner = &content[..end];
+        if !existing_thinking.is_empty() {
+            existing_thinking.push('\n');
+        }
+        existing_thinking.push_str(inner.trim());
+        let cleaned = content[end + 8..].trim_start().to_string();
+        return (existing_thinking, cleaned);
+    }
     (existing_thinking, content)
 }
 

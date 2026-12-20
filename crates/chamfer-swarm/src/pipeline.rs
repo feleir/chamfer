@@ -429,6 +429,7 @@ pub async fn run_single_agent_pipeline(
 
     let mut last_model_spec_used = req.model_spec.clone();
     let mut verified_reproducer: Option<(String, String, String)> = None; // (rel_path, source, run_cmd)
+    let mut last_turn_was_zero_diff = false;
 
     deps.bus.clear_agent_cancelled(&req.agent_id);
     while func_attempt <= req.max_retries && turn_idx < max_total_turns {
@@ -691,28 +692,34 @@ pub async fn run_single_agent_pipeline(
         } else {
             needed_ctx.next_power_of_two().clamp(8192, 32768)
         };
+        let effective_temp = if last_turn_was_zero_diff {
+            turn_profile.temperature.max(0.45)
+        } else {
+            turn_profile.temperature
+        };
+        last_turn_was_zero_diff = false;
         let gen_req = GenerateRequest {
             model: turn_model_spec.clone(),
             messages: vec![
                 ChatMessage::system(sys_contract),
                 ChatMessage::user(user_content),
             ],
-            temperature: turn_profile.temperature,
+            temperature: effective_temp,
             num_ctx: safe_num_ctx,
             max_output_tokens: Some(max_out),
             thinking: active_thinking,
             response_format: None,
         };
 
-        // Co-batch a `VerifiedRedOnHead` reproducer slot (`R0`) on Turn 0 ONLY when tackling a large blind bugfix
-        // without an existing locked test contract (or when `--boost` is active)
+        // Co-batch a `VerifiedRedOnHead` reproducer slot (`R0`) on Turn 0 when `--boost` is active
+        // and no existing locked test contract was provided
         let repro_lang = if turn_idx == 0
             && verified_reproducer.is_none()
             && req.verify_enabled
             && verify_cmd.is_some()
             && locked_excerpt.is_none()
             && spec_locked.is_empty()
-            && (req.boost_samples > 1 || current_index.files.len() >= 100)
+            && req.boost_samples > 1
             && looks_like_blind_bugfix_prompt(&req.task_prompt, req.spec.is_some())
         {
             if bundle.editable_files.iter().any(|f| f.ends_with(".rs")) {
@@ -730,7 +737,7 @@ pub async fn run_single_agent_pipeline(
             &turn_prov_name,
             &turn_model_spec,
             turn_idx,
-            turn_profile.temperature,
+            effective_temp,
             active_thinking,
             turn_profile.supports_thinking,
             req.boost_samples,
@@ -887,6 +894,7 @@ pub async fn run_single_agent_pipeline(
                 &repro_rel,
                 &repro_src,
                 mentions_import,
+                verify_cmd.as_deref(),
                 shared_cache,
             )
             .await
@@ -1016,6 +1024,12 @@ pub async fn run_single_agent_pipeline(
             {
                 syntax_error_count += 1;
                 repair_diagnostic = Some(err_msg.clone());
+            } else if err_msg.contains("zero net diff") {
+                last_turn_was_zero_diff = true;
+                repair_diagnostic = Some(
+                    "Previous edit was REJECTED because REPLACE was byte-identical to SEARCH (zero net diff). You MUST change the implementation logic inside REPLACE to fix the failing behavior — NEVER emit identical SEARCH and REPLACE blocks."
+                        .into(),
+                );
             } else if is_parse_err {
                 repair_diagnostic = Some(format!(
                     "Edit format parse error: {err_msg}. Emit valid {active_edit_format} blocks with exact relative file paths."

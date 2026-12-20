@@ -401,6 +401,7 @@ pub async fn validate_reproducer_on_head(
     repro_rel_path: &str,
     repro_source: &str,
     issue_mentions_import_error: bool,
+    verify_cmd_hint: Option<&str>,
     shared_build_cache: Option<PathBuf>,
 ) -> Result<ReproValidationStatus> {
     let full_path = worktree_root.join(repro_rel_path);
@@ -417,7 +418,18 @@ pub async fn validate_reproducer_on_head(
             .unwrap_or("chamfer_repro_test");
         format!("cargo test --test {stem} --quiet")
     } else {
-        format!("pytest --tb=short -q -p no:cacheprovider {repro_rel_path}")
+        let py_bin = verify_cmd_hint
+            .and_then(extract_python_interpreter_from_cmd)
+            .unwrap_or_else(|| "python3".into());
+        let has_pytest_fn =
+            repro_source.contains("def test_") || repro_source.contains("unittest.TestCase");
+        if has_pytest_fn {
+            format!(
+                "PYTHONPATH=. {py_bin} -m pytest --tb=short -q -p no:cacheprovider {repro_rel_path}"
+            )
+        } else {
+            format!("PYTHONPATH=. {py_bin} {repro_rel_path}")
+        }
     };
 
     let ver = run_sandboxed_verification(
@@ -455,6 +467,29 @@ pub async fn validate_reproducer_on_head(
         run_cmd,
         head_failure_distilled: diag,
     })
+}
+
+fn extract_python_interpreter_from_cmd(cmd: &str) -> Option<String> {
+    for tok in cmd.split_whitespace() {
+        let clean = tok.trim_matches(['\'', '"']);
+        if clean.contains('=') && !clean.starts_with('/') {
+            continue;
+        }
+        if clean.ends_with("/python")
+            || clean.ends_with("/python3")
+            || clean == "python3"
+            || clean == "python"
+        {
+            return Some(format!("'{clean}'"));
+        }
+        if clean.ends_with("/pytest") {
+            let py = Path::new(clean).parent()?.join("python");
+            if py.is_file() {
+                return Some(format!("'{}'", py.display()));
+            }
+        }
+    }
+    None
 }
 
 /// Clones `base_target_dir` into `slot_target_dir` using instant APFS Copy-on-Write (`cp -cR`) on macOS

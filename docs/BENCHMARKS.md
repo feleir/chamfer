@@ -54,7 +54,7 @@ Forensic analysis of `v0.2` failures across `SWE-bench Verified`, `BigCodeBench-
 5. **Auto-Triggered Background Dreaming (`maybe_spawn_auto_dream_daemon`)** ([pipeline.rs](file:///Users/feleir/workspace/harness/crates/chamfer-swarm/src/pipeline.rs)):
    - Passively checks `unconsolidated_episodes` after every completed coding session and spawns a detached background `chamfer-dreamd --once --no-rem-replay` OS process (`0 ms` foreground latency) whenever a repository accumulates `>= 5` unconsolidated episodes (`CHAMFER_DISABLE_AUTO_DREAM=1` isolates single-task benchmarks).
 
-### 2.3 Six `v0.4.0` Local-AI & Harness Upgrades (`51/51` Unit Tests, `0` Clippy Warnings)
+### 2.3 Six `v0.4.0` / `v0.4.1` Local-AI & Harness Upgrades (`52/52` Unit Tests, `0` Clippy Warnings)
 Deep empirical forensics of `v0.3` wire logs (`/tmp/chamfer-vllm-mlx-8000.log`) and benchmark failures motivated six problem-agnostic `v0.4.0` architectural upgrades evaluated apples-to-apples on the **exact same `Qwen3.5-4B-MLX-4bit` local Apple M2 model**:
 
 1. **`vllm-mlx` `ThinkingAwareLogitsProcessor` Fix + Apple-Silicon-Calibrated Adaptive `<think>` Controller** ([cloud.rs](file:///Users/feleir/workspace/harness/crates/chamfer-llm/src/cloud.rs), [vllm_mlx.rs](file:///Users/feleir/workspace/harness/crates/chamfer-llm/src/vllm_mlx.rs), [funnel.rs](file:///Users/feleir/workspace/harness/crates/chamfer-swarm/src/funnel.rs)):
@@ -229,7 +229,8 @@ To benchmark Apple-Silicon `vllm-mlx 0.6.0` (`--continuous-batching --enable-pre
 | **Tier 3** | **`SWE-bench Verified` (`12` blind `1.5k–2.5k+`-file repos)** | `8.33%` (`1/12`) resolved · `58.3%` (`7/12`) loc | **`16.67%` (`2/12`) RESOLVED** · `50.0%` (`6/12`) loc | **`2.0×` blind issues resolved (`+8.34 pts`, matching `7.64 GB` `9B`!)** — solved `sympy-24539` **and new `15m–1h` `sympy-23950` (`5,278` tok / `42.5s`)** |
 | **Tier 4** | **`CRUST-Bench` (`5` C → Safe Rust migrations)** | `0.0%` (`0/5`) compile · `0/3` `libbeaufort` · `65` warns | **`20.0%` (`1/5`, `leftpad`) COMPILE PASS** · `1/4` `libbeaufort` · **`33` warns** | **`+20.0 pts` compile pass** (`100%` `0 unsafe`), **`-49.2%` fewer Clippy warnings**, `< 6.0k` ($O(1)$) peak wave tok |
 | **Tier 5** | **Dreaming A/B (`H1..H3`) + Pass-4 MLX QLoRA/ORPO** | `0% → 33.3%` P@1 (`+7.1%` tok, `+14.2%` time) | **`0% → 33.3%` P@1 (`-8.0%` tok, `-0.8%` time) + `4.42 GB` QLoRA** | Flipped Dream overhead to **`-8.0%` net token savings** (`6.77s` NREM) + **verified on-device QLoRA+ORPO in `4.415 GB` Metal RAM** |
-| **Tier 6** | **Autonomous Subagent Planning (`5` blind repos)** | `80.0%` (`4/5`) mode & UT (`M2` failed) | **`100.0%` (`5/5`) MODE ACCURACY · `80.0%` (`4/5`) UT (`M2` rescued!)** | **`+20.0 pts` mode accuracy** (`S1`: `941` tok/`14.3s`, `S2`: `782` tok/`10.7s`, `M2`: `3` disjoint subagents **PASS**) |
+| **Tier 6** | **Autonomous Subagent Planning (`5` blind repos)** | `80.0%` (`4/5`) mode & UT (`28.6s` avg, `M2` failed) | **`100.0%` (`5/5`) MODE & `100.0%` (`5/5`) UT (`22.76s` avg!)** | **`+20.0 pts` mode & UT pass** (`S1`: `10.9s`, `S2`: `8.5s`, `M1`: `26.8s`, `M2`: `3` subagents `30.7s`, `M3`: `2` subagents `37.0s` — **`1.78×` faster than Ollama!**) |
+| **Throughput** | **Apple M2 (`100 GB/s`) Generation & Prefill Speed** | `12.9 – 17.7 tok/s` decode (`Model route: MLLM`) | **`28.4 – 30.9 tok/s` pure decode · `160 – 206.5 tok/s` prefill** | **`+75%` higher decode throughput** (~88% of Apple M2 Metal bandwidth ceiling; **`23.4 – 28.2 tok/s` aggregate** across 2–3 concurrent subagents) |
 | **Footprint** | **Apple Silicon Unified Memory (`chamfer vllm optimize`)** | `2.85 GB` weights (`Model route: MLLM`, `mllm=True`) | **`2.205 GB` weights (`Model route: LLM`, `3.6 GB` active w/ embedder)** | **`-645 MB` (`-22.6%`) weight savings** in `3.54s` + co-served `bge-small-en-v1.5-4bit` (`0.30s` load) + `0 GB` idle on stop |
 
 ##### B. Per-Scenario Autonomous Subagent Comparison (`Ollama qwen3.5:4b` vs. `vllm-mlx Qwen3-8B-4bit` vs. `vllm-mlx Qwen3.5-4B-MLX-4bit`)
@@ -252,7 +253,7 @@ To benchmark Apple-Silicon `vllm-mlx 0.6.0` (`--continuous-batching --enable-pre
 ## 4. Reproducing the Zero-Overfitting Fast Dev Cycle & Full `v0.4` Suite
 
 ```bash
-# 0. Build optimized release binaries (51/51 workspace tests, 0 Clippy warnings) & audit local AI health
+# 0. Build optimized release binaries (52/52 workspace tests, 0 Clippy warnings) & audit local AI health
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build --release --bin chamfer --bin chamfer-dreamd

@@ -298,5 +298,13 @@ mod tests {
         );
         assert!(args.contains(&"--embedding-model".to_string()));
         assert!(args.contains(&DEFAULT_VLLM_EMBEDDING_MODEL.to_string()));
+
+        // Implicit template-prefilled `<think>\n` closing `</think>` split check
+        let (th, clean) = crate::ollama::split_inline_think_tags(
+            String::new(),
+            "Checking off-by-one boundary\n</think>\nsrc/lib.rs\n<<<<<<< SEARCH\n".into(),
+        );
+        assert_eq!(th, "Checking off-by-one boundary");
+        assert!(clean.starts_with("src/lib.rs\n"));
     }
 }

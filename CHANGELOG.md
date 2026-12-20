@@ -3,6 +3,16 @@
 All notable changes to **Chamfer** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-20
+
+### Added
+- **Folded-Docstring `SEARCH/REPLACE` Bridge & Multi-Hunk Partial Rescue (`chamfer-patch`):** Automatically bridges omitted or abridged multi-line Python docstrings between `def`/`class` headers and executable body statements while preserving the full original docstring on disk untouched, and rescues valid syntax-clean hunks in multi-hunk patches when a secondary hunk misses its anchor.
+- **Monotonic Post-Merge Subagent Integration Rollback (`chamfer-swarm`):** Snapshots the AST-merged worktree and test score prior to post-merge integration repair, restoring the clean merge if the repair turn regresses—lifting `Subagent Autonomy` on `2.21 GB` text-only `Qwen3.5-4B-MLX-4bit` to **`100.0%` (`5/5`) Mode Accuracy AND `100.0%` (`5/5`) End-to-End Unit-Test Pass in `22.76s` avg** (`2.0×` faster than `v0.4.0` and `1.78×` faster than `ollama/qwen3.5:4b`).
+
+### Fixed
+- **`vllm-mlx 0.6.0` `Model route: LLM` Reasoning Stream & Template-Prefilled `</think>` Splitting (`chamfer-llm`):** Reads both `choices[0].delta.reasoning` (`vllm-mlx` `LLM` route) and `choices[0].delta.reasoning_content`, and splits closing `</think>` blocks when Jinja chat templates pre-append `<think>\n` to the prompt.
+- **Zero-Net-Diff Retry Temperature Escalation & Virtualenv-Aware Reproducer Execution (`chamfer-swarm`, `chamfer-verify`):** Escalates retry sampling temperature (`>= 0.45`) with an explicit anti-repeat diagnostic after a `zero net diff` rejection, forwards the repository's `.venv` Python interpreter into `validate_reproducer_on_head`, gates `R0` reproducer synthesis on `--boost`, and enforces `--parallel=1` on Django Python 3.12+ macOS runners.
+
 ## [0.4.0] - 2026-12-20
 
 ### Added

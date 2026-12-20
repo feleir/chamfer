@@ -182,8 +182,9 @@ impl LlmProvider for OpenAiCompatProvider {
                     continue;
                 }
                 if let Ok(frame) = serde_json::from_str::<serde_json::Value>(data) {
-                    if let Some(r_delta) =
-                        frame["choices"][0]["delta"]["reasoning_content"].as_str()
+                    if let Some(r_delta) = frame["choices"][0]["delta"]["reasoning_content"]
+                        .as_str()
+                        .or_else(|| frame["choices"][0]["delta"]["reasoning"].as_str())
                         && !r_delta.is_empty()
                     {
                         thinking_acc.push_str(r_delta);

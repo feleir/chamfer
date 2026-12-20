@@ -200,6 +200,57 @@ class BigService:
         assert!(grafted.contains("pub fn b() -> i32"));
     }
 
+    #[test]
+    fn python_folded_docstring_bridge_preserves_full_docstring_and_multi_hunk_rescue() {
+        let mut disk_py = String::from(
+            "class Ring:\n    def simplify_elem(self, x):\n        \"\"\"Doc line 1\n",
+        );
+        for i in 2..=22 {
+            disk_py.push_str(&format!("        Doc line {i}\n"));
+        }
+        disk_py.push_str(
+            "        \"\"\"\n        if x == 0:\n            return 0\n        return x\n",
+        );
+
+        // Pattern A: Model omitted the docstring completely between `def ...:` and `if x == 0:`
+        let omitted_doc_patch = "sympy/rings.py\n<<<<<<< SEARCH\n    def simplify_elem(self, x):\n        if x == 0:\n            return 0\n=======\n    def simplify_elem(self, x):\n        if x <= 0:\n            return 0\n>>>>>>> REPLACE\n";
+        let ops_a = parse_edits(omitted_doc_patch, EditFormatKind::SearchReplace, None).unwrap();
+        let out_a = apply_operation_to_buffer(Some(&disk_py), &ops_a[0]).unwrap();
+        assert!(out_a.contains("if x <= 0:"));
+        assert!(
+            out_a.contains("Doc line 18"),
+            "original 22-line docstring preserved!"
+        );
+
+        // Pattern B: Model copied only the 2 visible preview lines of the folded docstring (dropping `# ... [elided]`)
+        let abridged_doc_patch = "sympy/rings.py\n<<<<<<< SEARCH\n    def simplify_elem(self, x):\n        \"\"\"Doc line 1\n        Doc line 2\n        \"\"\"\n        if x == 0:\n            return 0\n=======\n    def simplify_elem(self, x):\n        \"\"\"Doc line 1\n        Doc line 2\n        \"\"\"\n        if x is None or x == 0:\n            return 0\n>>>>>>> REPLACE\n";
+        let ops_b = parse_edits(abridged_doc_patch, EditFormatKind::SearchReplace, None).unwrap();
+        let out_b = apply_operation_to_buffer(Some(&disk_py), &ops_b[0]).unwrap();
+        assert!(out_b.contains("if x is None or x == 0:"));
+        assert!(
+            out_b.contains("Doc line 20"),
+            "original 22-line docstring preserved!"
+        );
+
+        // Multi-hunk partial valid-hunk rescue when 1 valid hunk + 1 stale-anchor hunk are emitted
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("rings.py"), &disk_py).unwrap();
+        let multi_ops = vec![
+            FileEditOperation::SearchReplace {
+                file_path: "rings.py".into(),
+                search: "        if x == 0:\n            return 0".into(),
+                replace: "        if x == 0:\n            return 1".into(),
+            },
+            FileEditOperation::SearchReplace {
+                file_path: "rings.py".into(),
+                search: "        nonexistent_anchor_line = 999".into(),
+                replace: "        nonexistent_anchor_line = 0".into(),
+            },
+        ];
+        let rescued = stage_operations_on_worktree(dir.path(), &multi_ops).unwrap();
+        assert!(rescued.modified_files["rings.py"].contains("return 1"));
+    }
+
     proptest! {
         #[test]
         fn exact_search_replace_roundtrip(

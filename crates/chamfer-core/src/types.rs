@@ -258,6 +258,12 @@ pub enum AgentStage {
     Failed { reason: String },
 }
 
+impl AgentStage {
+    pub fn badge(&self) -> String {
+        self.to_string()
+    }
+}
+
 impl fmt::Display for AgentStage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

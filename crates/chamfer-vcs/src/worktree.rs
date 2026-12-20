@@ -273,23 +273,68 @@ impl WorktreeManager {
 
     /// Copies verified file changes from a worktree onto the primary repository working directory.
     pub fn apply_worktree_to_repo(&self, handle: &WorktreeHandle) -> Result<Vec<String>> {
+        let (applied, _) = self.apply_worktree_with_backup(handle)?;
+        Ok(applied)
+    }
+
+    /// Applies verified worktree changes onto the primary repository while returning exact pre-apply
+    /// file snapshots (`None` if the file did not previously exist) so `/undo` or `[u]` can revert cleanly.
+    #[allow(clippy::type_complexity)]
+    pub fn apply_worktree_with_backup(
+        &self,
+        handle: &WorktreeHandle,
+    ) -> Result<(Vec<String>, Vec<(String, Option<Vec<u8>>)>)> {
         let diff = self.diff_worktree(handle)?;
         let mut applied = Vec::new();
+        let mut backups = Vec::new();
         for rel in &diff.changed_files {
             let src = handle.path.join(rel);
             let dst = self.repo_root.join(rel);
+            let prev_bytes = if dst.is_file() {
+                std::fs::read(&dst).ok()
+            } else {
+                None
+            };
             if src.exists() {
+                backups.push((rel.clone(), prev_bytes));
                 if let Some(parent) = dst.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
                 std::fs::copy(&src, &dst)?;
                 applied.push(rel.clone());
             } else if dst.exists() {
+                backups.push((rel.clone(), prev_bytes));
                 std::fs::remove_file(&dst)?;
                 applied.push(rel.clone());
             }
         }
-        Ok(applied)
+        Ok((applied, backups))
+    }
+
+    /// Restores working files in `repo_root` back to a captured pre-apply backup snapshot.
+    pub fn restore_file_backups(
+        &self,
+        backups: &[(String, Option<Vec<u8>>)],
+    ) -> Result<Vec<String>> {
+        let mut restored = Vec::new();
+        for (rel, prior_opt) in backups {
+            let dst = self.repo_root.join(rel);
+            match prior_opt {
+                Some(bytes) => {
+                    if let Some(parent) = dst.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::write(&dst, bytes)?;
+                }
+                None => {
+                    if dst.exists() {
+                        std::fs::remove_file(&dst)?;
+                    }
+                }
+            }
+            restored.push(rel.clone());
+        }
+        Ok(restored)
     }
 
     /// Computes implicit human feedback diff between the agent's proposed worktree state and

@@ -88,6 +88,14 @@ pub enum SessionEvent {
         items: Vec<ModelPickerItem>,
         active_model: String,
     },
+    WorkspaceFilesLoaded {
+        files: Vec<String>,
+    },
+    PatchApplyStateChanged {
+        agent_id: String,
+        applied: bool,
+        files: Vec<String>,
+    },
 }
 
 /// Bidirectional user control commands sent from any TUI pane or pop-out OS window to the Coordinator.
@@ -122,6 +130,13 @@ pub enum ControlCommand {
         label: Option<String>,
     },
     ApplyAgentWorktree {
+        agent_id: String,
+    },
+    UndoLastApply {
+        #[serde(default)]
+        agent_id: Option<String>,
+    },
+    CancelAgent {
         agent_id: String,
     },
     RequestModelsList,

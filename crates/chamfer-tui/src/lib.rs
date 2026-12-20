@@ -1,19 +1,29 @@
 pub mod app;
+pub mod clipboard;
+pub mod editor;
 pub mod launcher;
 pub mod layout;
+pub mod markdown;
+pub mod theme;
 
-pub use app::{ActiveModal, AgentPaneState, MultiWindowApp, handle_mouse, run_interactive_tui};
+pub use app::{
+    ActiveModal, AgentPaneState, MultiWindowApp, PaneViewMode, SwarmCombineBadge, handle_keypress,
+    handle_mouse, run_interactive_tui,
+};
 pub use launcher::{
     DetectedTerminal, build_popout_window_command, detect_host_terminal, spawn_popout_os_window,
 };
 pub use layout::{WindowLayoutMode, compute_window_rects};
+pub use theme::ChamferTheme;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chamfer_core::{SessionEvent, TokenBreakdown};
+    use chamfer_core::{AgentStage, ControlCommand, SessionEvent, TokenBreakdown};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{Terminal, backend::TestBackend, layout::Rect};
     use std::path::Path;
+    use tokio::sync::mpsc;
 
     #[test]
     fn bsp_tiling_allocates_non_overlapping_windows_for_4_swarm_agents() {
@@ -24,7 +34,6 @@ mod tests {
             assert!(r.width >= 40);
             assert!(r.height >= 20);
         }
-        // Verify pairwise non-overlap
         for i in 0..rects.len() {
             for j in (i + 1)..rects.len() {
                 let a = rects[i].1;
@@ -36,6 +45,16 @@ mod tests {
                 assert!(disjoint, "panes {a:?} and {b:?} overlapped");
             }
         }
+    }
+
+    #[test]
+    fn narrow_80x24_bsp_falls_back_to_readable_master_above_stack() {
+        let narrow = Rect::new(0, 0, 80, 18);
+        let rects = compute_window_rects(narrow, 3, 1, WindowLayoutMode::BspGrid);
+        assert_eq!(rects.len(), 3);
+        let focused_rect = rects.iter().find(|(idx, _)| *idx == 1).unwrap().1;
+        assert_eq!(focused_rect.width, 80);
+        assert!(focused_rect.height >= 10);
     }
 
     #[test]
@@ -84,8 +103,8 @@ mod tests {
         assert!(rendered.contains("race-1"));
         assert!(rendered.contains("race-2"));
         assert!(rendered.contains("Sys:58"));
+        assert!(rendered.contains("TOPOLOGY"));
 
-        // Open Verbatim Wire Inspector modal `[i]`
         app.modal = ActiveModal::WireInspector;
         terminal.draw(|f| app.render(f)).unwrap();
         let modal_str: String = terminal
@@ -140,9 +159,7 @@ mod tests {
 
     #[tokio::test]
     async fn mouse_clicks_select_target_task_window_and_trigger_new_task_button() {
-        use chamfer_core::ControlCommand;
-        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-        use tokio::sync::mpsc;
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
         let backend = TestBackend::new(140, 40);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -167,7 +184,6 @@ mod tests {
                 token_budget: 8192,
             });
         }
-        // `main` remains focused while background subagent windows spawn
         assert_eq!(app.focused_target_agent_id().as_deref(), Some("main"));
 
         terminal.draw(|f| app.render(f)).unwrap();
@@ -176,7 +192,6 @@ mod tests {
         let hr = app.hit_regions.borrow().clone();
         assert_eq!(hr.pane_rects.len(), 3);
 
-        // 1) Click inside `subagent-1` (pane index 1) -> targets `subagent-1` directly and focuses prompt input
         app.input_focused = false;
         let sub1_rect = hr.pane_rects.iter().find(|(i, _)| *i == 1).unwrap().1;
         handle_mouse(
@@ -193,7 +208,6 @@ mod tests {
         assert_eq!(app.focused_target_agent_id().as_deref(), Some("subagent-1"));
         assert!(app.input_focused);
 
-        // 2) Click inside `main` (pane index 0) -> targets `main`
         let main_rect = hr.pane_rects.iter().find(|(i, _)| *i == 0).unwrap().1;
         handle_mouse(
             &mut app,
@@ -208,7 +222,6 @@ mod tests {
         .await;
         assert_eq!(app.focused_target_agent_id().as_deref(), Some("main"));
 
-        // 3) Click `[ + New Task ]` button in top bar -> emits `CreateTaskWindow` and auto-focuses the new manual pane
         let new_btn = hr.new_task_btn.expect("new task button rect");
         handle_mouse(
             &mut app,
@@ -236,8 +249,8 @@ mod tests {
         assert_eq!(app.focused_target_agent_id().as_deref(), Some("task-3"));
     }
 
-    #[test]
-    fn model_picker_modal_renders_live_ollama_and_cloud_catalog() {
+    #[tokio::test]
+    async fn model_picker_modal_renders_and_filters_on_typing_qwen_without_closing() {
         let backend = TestBackend::new(130, 38);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut app = MultiWindowApp::new_interactive(
@@ -249,8 +262,8 @@ mod tests {
         app.ingest_event(SessionEvent::ModelsCatalogLoaded {
             items: vec![
                 chamfer_core::ModelPickerItem {
-                    spec: "ollama/qwen3.5:4b".into(),
-                    detail: "Local Ollama · 3.97 GB · mlx · fast · $0.00".into(),
+                    spec: "ollama/gemma4:e4b".into(),
+                    detail: "Local Ollama · 9.4 GB · $0.00".into(),
                 },
                 chamfer_core::ModelPickerItem {
                     spec: "ollama/qwen3.5:9b".into(),
@@ -276,7 +289,137 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(rendered.contains("Select Active Model / Cascade"));
-        assert!(rendered.contains("ollama/qwen3.5:4b"));
+        assert!(rendered.contains("ollama/qwen3.5:9b"));
         assert!(rendered.contains("ACTIVE"));
+
+        // Typing 'q' inside ModelPicker filters for "qwen" instead of closing the modal!
+        let (tx, _rx) = mpsc::channel(4);
+        handle_keypress(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+            &tx,
+        )
+        .await;
+        assert!(matches!(app.modal, ActiveModal::ModelPicker { .. }));
+        terminal.draw(|f| app.render(f)).unwrap();
+        let filtered_render: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(filtered_render.contains("Filter: q"));
+        assert!(filtered_render.contains("ollama/qwen3.5:9b"));
+        assert!(!filtered_render.contains("ollama/gemma4:e4b"));
+    }
+
+    #[tokio::test]
+    async fn prompt_editor_supports_autocomplete_multiline_paste_and_smart_ctrl_c() {
+        let mut app = MultiWindowApp::new_interactive(
+            "/Users/dev/repo".into(),
+            "ollama/qwen3.5:4b".into(),
+            true,
+            None,
+        );
+        app.ingest_event(SessionEvent::AgentSpawned {
+            agent_id: "main".into(),
+            role: "Main Agent".into(),
+            model: "ollama/qwen3.5:4b".into(),
+            worktree_path: "/Users/dev/repo".into(),
+            branch: "main".into(),
+            token_budget: 8192,
+        });
+        app.ingest_event(SessionEvent::WorkspaceFilesLoaded {
+            files: vec!["src/client.rs".into(), "src/router.rs".into()],
+        });
+
+        let (tx, mut rx) = mpsc::channel(8);
+
+        // 1) Typing `/` opens Slash-Command Palette; Tab completes `/model `
+        for ch in ['/', 'm', 'o'] {
+            handle_keypress(
+                &mut app,
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &tx,
+            )
+            .await;
+        }
+        assert!(app.autocomplete.is_open());
+        handle_keypress(
+            &mut app,
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            &tx,
+        )
+        .await;
+        assert_eq!(app.prompt_buffer, "/model ");
+
+        // 2) First Ctrl+C clears non-empty prompt without quitting!
+        handle_keypress(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &tx,
+        )
+        .await;
+        assert!(app.prompt_buffer.is_empty());
+        assert!(!app.should_quit);
+
+        // 3) `@` fuzzy file autocomplete completes `@src/client.rs ` without stealing window focus
+        app.insert_paste("Fix @cli");
+        assert!(app.autocomplete.is_open());
+        handle_keypress(
+            &mut app,
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            &tx,
+        )
+        .await;
+        assert_eq!(app.prompt_buffer, "Fix @src/client.rs ");
+
+        // 4) Multi-line paste preserves newlines instead of prematurely submitting!
+        app.insert_paste("line1\r\nline2");
+        assert!(app.prompt_buffer.contains("line1\nline2"));
+        assert!(rx.try_recv().is_err());
+
+        // 5) Ctrl+C on empty prompt while `main` is busy sends `CancelAgent { agent_id: "main" }`
+        app.prompt_buffer.clear();
+        app.prompt_cursor = 0;
+        app.ingest_event(SessionEvent::AgentStageChanged {
+            agent_id: "main".into(),
+            stage: AgentStage::Generating,
+        });
+        handle_keypress(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &tx,
+        )
+        .await;
+        assert!(!app.should_quit);
+        let cmd = rx.try_recv().expect("CancelAgent command");
+        assert!(matches!(cmd, ControlCommand::CancelAgent { ref agent_id } if agent_id == "main"));
+    }
+
+    #[test]
+    fn markdown_styler_renders_bullets_and_headings_distinct_from_red_diff_deletions() {
+        let th = ChamferTheme::truecolor();
+        let md_lines = markdown::render_markdown_lines(
+            "# Overview\n- Uses `NativeOsSandbox` safely\n- Zero tool bloat",
+            &th,
+        );
+        assert_eq!(md_lines.len(), 3);
+        // Bullet lines must use brand accent `•`, never `diff_del_fg`!
+        for ln in &md_lines[1..] {
+            assert!(ln.spans[0].content.contains("•"));
+            assert_ne!(ln.spans[0].style.fg, Some(th.diff_del_fg));
+        }
+
+        let diff_lines = markdown::render_diff_lines(
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n-old\n+new",
+            &th,
+        );
+        assert!(
+            diff_lines
+                .iter()
+                .any(|l| { l.spans.iter().any(|s| s.content.contains("src/lib.rs")) })
+        );
     }
 }

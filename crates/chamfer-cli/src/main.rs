@@ -29,8 +29,8 @@ use chamfer_vcs::{
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use eval_proxy::{EvalProxyState, run_eval_proxy_server};
-use std::collections::HashSet;
-use std::io::Read;
+use std::collections::{HashMap, HashSet};
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -984,8 +984,52 @@ async fn cmd_interactive_workspace(
     let mut task_counter = 0u32;
     let subagent_counter = Arc::new(Mutex::new(0u32));
     let mut last_agent_id: Option<String> = Some("main".into());
-    let busy_agents: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let running_agents: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    #[allow(clippy::type_complexity)]
+    let undo_stack: Arc<Mutex<Vec<(String, Vec<(String, Option<Vec<u8>>)>)>>> =
+        Arc::new(Mutex::new(Vec::new()));
     let vllm_sup = vllm_mgr.clone();
+
+    // Asynchronously index workspace relative file paths (<15ms) so `@file` fuzzy autocomplete works instantly!
+    {
+        let bus_files = bus.clone();
+        let scan_root = repo_root.clone();
+        tokio::task::spawn_blocking(move || {
+            let files = collect_workspace_relative_files(&scan_root, 8000);
+            bus_files.publish(SessionEvent::WorkspaceFilesLoaded { files });
+        });
+    }
+
+    // Asynchronously check local Ollama health on startup so first-time users get immediate guidance
+    if initial_model.starts_with("ollama/") {
+        let bus_probe = bus.clone();
+        let pr_probe = pricing.clone();
+        let init_m = initial_model.to_string();
+        tokio::spawn(async move {
+            let primary = init_m.split(',').next().unwrap_or(&init_m);
+            let tag = primary
+                .strip_prefix("ollama/")
+                .unwrap_or(primary)
+                .to_string();
+            let ollama = OllamaProvider::new(None, pr_probe);
+            match ollama.list_models().await {
+                Err(_) => {
+                    bus_probe.publish(SessionEvent::StatusMessage {
+                        message: "Ollama is not running on :11434 — start `ollama serve`, or type `/model` (or `/vllm`) to use Apple Silicon vLLM-MLX or Cloud APIs".into(),
+                    });
+                }
+                Ok(models) if !models.iter().any(|m| m.id == tag) => {
+                    bus_probe.publish(SessionEvent::StatusMessage {
+                        message: format!(
+                            "Model 'ollama/{tag}' is not pulled yet — type `/model` to pick an installed model or run `ollama pull {tag}`"
+                        ),
+                    });
+                }
+                Ok(_) => {}
+            }
+        });
+    }
 
     // If launched with `--vllm <model>` (or `--model vllm/<model>`), boot `vllm-mlx` asynchronously right away!
     if is_vllm_model_spec(initial_model) {
@@ -1109,21 +1153,26 @@ async fn cmd_interactive_workspace(
                         path: wt_path,
                         base_commit: base,
                     };
-                    match deps_sup.worktrees.apply_worktree_to_repo(&handle) {
-                        Ok(files) if files.is_empty() => {
+                    match deps_sup.worktrees.apply_worktree_with_backup(&handle) {
+                        Ok((files, _)) if files.is_empty() => {
                             deps_sup.bus.publish(SessionEvent::StatusMessage {
                                 message: format!(
                                     "No modified files to apply from '{effective_id}' (already applied or empty diff)"
                                 ),
                             });
                         }
-                        Ok(files) => {
-                            deps_sup.bus.publish(SessionEvent::StatusMessage {
-                                message: format!(
-                                    "Applied {} file(s) from '{effective_id}' onto folder: {}",
-                                    files.len(),
-                                    files.join(", ")
-                                ),
+                        Ok((files, backups)) => {
+                            {
+                                let mut u_guard = undo_stack.lock().unwrap();
+                                if u_guard.len() >= 25 {
+                                    u_guard.remove(0);
+                                }
+                                u_guard.push((effective_id.clone(), backups));
+                            }
+                            deps_sup.bus.publish(SessionEvent::PatchApplyStateChanged {
+                                agent_id: effective_id.clone(),
+                                applied: true,
+                                files,
                             });
                         }
                         Err(e) => {
@@ -1131,6 +1180,58 @@ async fn cmd_interactive_workspace(
                                 message: format!("Apply failed for '{effective_id}': {e}"),
                             });
                         }
+                    }
+                }
+                ControlCommand::UndoLastApply { agent_id } => {
+                    let popped = {
+                        let mut u_guard = undo_stack.lock().unwrap();
+                        if let Some(ref target) = agent_id
+                            && let Some(pos) = u_guard.iter().rposition(|(aid, _)| aid == target)
+                        {
+                            Some(u_guard.remove(pos))
+                        } else {
+                            u_guard.pop()
+                        }
+                    };
+                    match popped {
+                        None => {
+                            deps_sup.bus.publish(SessionEvent::StatusMessage {
+                                message: "Nothing in undo stack to revert yet".into(),
+                            });
+                        }
+                        Some((aid, backups)) => {
+                            match deps_sup.worktrees.restore_file_backups(&backups) {
+                                Ok(files) => {
+                                    deps_sup.bus.publish(SessionEvent::PatchApplyStateChanged {
+                                        agent_id: aid,
+                                        applied: false,
+                                        files,
+                                    });
+                                }
+                                Err(e) => {
+                                    deps_sup.bus.publish(SessionEvent::StatusMessage {
+                                        message: format!("Undo failed: {e}"),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                ControlCommand::CancelAgent { agent_id } => {
+                    let handle_opt = running_agents.lock().unwrap().remove(&agent_id);
+                    if let Some(abort_handle) = handle_opt {
+                        abort_handle.abort();
+                        deps_sup.bus.publish(SessionEvent::AgentStageChanged {
+                            agent_id: agent_id.clone(),
+                            stage: chamfer_core::AgentStage::Idle,
+                        });
+                        deps_sup.bus.publish(SessionEvent::StatusMessage {
+                            message: format!("Cancelled active turn on '{agent_id}'"),
+                        });
+                    } else {
+                        deps_sup.bus.publish(SessionEvent::StatusMessage {
+                            message: format!("No in-flight turn running on '{agent_id}'"),
+                        });
                     }
                 }
                 ControlCommand::SubmitTask {
@@ -1580,23 +1681,19 @@ async fn cmd_interactive_workspace(
                     };
                     last_agent_id = Some(exec_agent_id.clone());
 
-                    {
-                        let mut guard = busy_agents.lock().unwrap();
-                        if !guard.insert(exec_agent_id.clone()) {
-                            deps_sup.bus.publish(SessionEvent::StatusMessage {
-                                message: format!(
-                                    "Window '{exec_agent_id}' is busy running a turn — wait for it to finish, or click '[+ New Task]' to open an independent window"
-                                ),
-                            });
-                            continue;
-                        }
+                    if running_agents.lock().unwrap().contains_key(&exec_agent_id) {
+                        deps_sup.bus.publish(SessionEvent::StatusMessage {
+                            message: format!(
+                                "Window '{exec_agent_id}' is busy — press Ctrl+C (/cancel) to stop it, or click '[+ New Task]' to open an independent window"
+                            ),
+                        });
+                        continue;
                     }
 
                     let (primary_model, llm, cascade_chain) =
                         match resolve_model_or_cascade(&router_sup, &active_model, &[]) {
                             Ok(r) => r,
                             Err(e) => {
-                                busy_agents.lock().unwrap().remove(&exec_agent_id);
                                 deps_sup.bus.publish(SessionEvent::StatusMessage {
                                     message: format!("Model error: {e}"),
                                 });
@@ -1610,10 +1707,12 @@ async fn cmd_interactive_workspace(
                     let deps_t = deps_sup.clone();
                     let sid_t = sid_sup.clone();
                     let apply_t = auto_apply;
-                    let busy_t = busy_agents.clone();
+                    let running_t = running_agents.clone();
+                    let undo_t = undo_stack.clone();
                     let sub_ctr_t = subagent_counter.clone();
                     let model_badge = active_model.clone();
                     let vm_t = vllm_sup.clone();
+                    let tracked_id = exec_agent_id.clone();
 
                     deps_sup.bus.publish(SessionEvent::StatusMessage {
                         message: if exec_agent_id == "main" {
@@ -1623,7 +1722,7 @@ async fn cmd_interactive_workspace(
                         },
                     });
 
-                    tokio::spawn(async move {
+                    let jh = tokio::spawn(async move {
                         if is_vllm_model_spec(&primary_model)
                             && let Err(e) = vm_t
                                 .ensure_serving_with_progress(
@@ -1638,7 +1737,7 @@ async fn cmd_interactive_workspace(
                                 )
                                 .await
                         {
-                            busy_t.lock().unwrap().remove(&exec_agent_id);
+                            running_t.lock().unwrap().remove(&exec_agent_id);
                             deps_t.bus.publish(SessionEvent::StatusMessage {
                                 message: format!("vLLM-MLX server error: {e}"),
                             });
@@ -1646,7 +1745,7 @@ async fn cmd_interactive_workspace(
                         }
 
                         let req = AgentRunRequest {
-                            session_id: sid_t,
+                            session_id: sid_t.clone(),
                             agent_id: exec_agent_id.clone(),
                             role: role_label.into(),
                             model_spec: primary_model,
@@ -1660,7 +1759,8 @@ async fn cmd_interactive_workspace(
                             verify_enabled: true,
                             verify_command_override: None,
                             lock_tests: true,
-                            auto_apply_to_main: apply_t,
+                            // Capture backups centrally below so every applied patch is reversible with `/undo` or `[u]`!
+                            auto_apply_to_main: false,
                             reuse_existing_worktree,
                             interactive_chat_enabled: true,
                             thinking_override: None,
@@ -1676,15 +1776,46 @@ async fn cmd_interactive_workspace(
                                 force_swarm,
                             )
                             .await;
-                            busy_t.lock().unwrap().remove(&exec_agent_id);
+                            running_t.lock().unwrap().remove(&exec_agent_id);
                             match auto_res {
                                 Ok(out) => {
+                                    let mut did_apply_files = Vec::new();
+                                    if apply_t
+                                        && out.receipt.status == "passed"
+                                        && !out.receipt.files_changed.is_empty()
+                                    {
+                                        let handle = WorktreeHandle {
+                                            session_id: sid_t,
+                                            agent_id: exec_agent_id.clone(),
+                                            branch: out.receipt.branch.clone(),
+                                            path: PathBuf::from(&out.receipt.worktree_path),
+                                            base_commit: "HEAD".into(),
+                                        };
+                                        if let Ok((applied, backups)) =
+                                            deps_t.worktrees.apply_worktree_with_backup(&handle)
+                                            && !applied.is_empty()
+                                        {
+                                            let mut ug = undo_t.lock().unwrap();
+                                            if ug.len() >= 25 {
+                                                ug.remove(0);
+                                            }
+                                            ug.push((exec_agent_id.clone(), backups));
+                                            did_apply_files = applied.clone();
+                                            deps_t.bus.publish(
+                                                SessionEvent::PatchApplyStateChanged {
+                                                    agent_id: exec_agent_id.clone(),
+                                                    applied: true,
+                                                    files: applied,
+                                                },
+                                            );
+                                        }
+                                    }
                                     let applied_note = if out.receipt.status == "answered" {
-                                        " — scroll with mouse wheel or [j/k]".into()
-                                    } else if apply_t && out.receipt.status == "passed" {
+                                        " — [y] copy · scroll with wheel/[PgUp/PgDn]".into()
+                                    } else if !did_apply_files.is_empty() {
                                         format!(
-                                            " & applied [{}] to folder",
-                                            out.receipt.files_changed.join(", ")
+                                            " & applied [{}] ([u] or /undo to revert)",
+                                            did_apply_files.join(", ")
                                         )
                                     } else if !out.receipt.files_changed.is_empty() {
                                         " (press [a] or /apply to apply patch)".into()
@@ -1715,15 +1846,35 @@ async fn cmd_interactive_workspace(
                         }
 
                         let run_res = run_single_agent_pipeline(&deps_t, llm, req).await;
-                        busy_t.lock().unwrap().remove(&exec_agent_id);
+                        running_t.lock().unwrap().remove(&exec_agent_id);
                         match run_res {
                             Ok(res) => {
+                                let mut did_apply_files = Vec::new();
+                                if apply_t
+                                    && res.receipt.status == "passed"
+                                    && !res.receipt.files_changed.is_empty()
+                                    && let Ok((applied, backups)) =
+                                        deps_t.worktrees.apply_worktree_with_backup(&res.worktree)
+                                    && !applied.is_empty()
+                                {
+                                    let mut ug = undo_t.lock().unwrap();
+                                    if ug.len() >= 25 {
+                                        ug.remove(0);
+                                    }
+                                    ug.push((exec_agent_id.clone(), backups));
+                                    did_apply_files = applied.clone();
+                                    deps_t.bus.publish(SessionEvent::PatchApplyStateChanged {
+                                        agent_id: exec_agent_id.clone(),
+                                        applied: true,
+                                        files: applied,
+                                    });
+                                }
                                 let applied_note = if res.receipt.status == "answered" {
-                                    " — scroll with mouse wheel or [j/k]".into()
-                                } else if apply_t && res.receipt.status == "passed" {
+                                    " — [y] copy · scroll with wheel/[PgUp/PgDn]".into()
+                                } else if !did_apply_files.is_empty() {
                                     format!(
-                                        " & applied [{}] to folder",
-                                        res.receipt.files_changed.join(", ")
+                                        " & applied [{}] ([u] or /undo to revert)",
+                                        did_apply_files.join(", ")
                                     )
                                 } else if !res.receipt.files_changed.is_empty() {
                                     " (press [a] or /apply to apply patch)".into()
@@ -1746,6 +1897,10 @@ async fn cmd_interactive_workspace(
                             }
                         }
                     });
+                    running_agents
+                        .lock()
+                        .unwrap()
+                        .insert(tracked_id, jh.abort_handle());
                 }
                 _ => {}
             }
@@ -1758,6 +1913,54 @@ async fn cmd_interactive_workspace(
     vllm_mgr.stop_session_child_on_exit();
     let _ = std::fs::remove_file(&sock);
     tui_res
+}
+
+fn collect_workspace_relative_files(root: &Path, max_files: usize) -> Vec<String> {
+    const SKIP_DIRS: &[&str] = &[
+        ".git",
+        ".chamfer",
+        "target",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".pytest_cache",
+        "dist",
+        "build",
+        ".next",
+    ];
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if files.len() >= max_files {
+                break;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if SKIP_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file()
+                && let Ok(rel) = path.strip_prefix(root)
+            {
+                files.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        if files.len() >= max_files {
+            break;
+        }
+    }
+    files.sort();
+    files
 }
 
 fn is_vllm_model_spec(spec: &str) -> bool {
@@ -2029,7 +2232,7 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
             let sock = bus.start_unix_ipc_server()?;
 
             if os_window {
-                let _ = spawn_popout_os_window(&sock, "coder-1");
+                let _ = spawn_popout_os_window(&sock, "main");
             }
 
             let sb: Arc<dyn SandboxBackend> = match sandbox {
@@ -2101,7 +2304,65 @@ async fn run_repo_command(repo_dir: &Path, command: Commands) -> Result<()> {
                 print_human_receipt(&res.receipt);
                 vllm_mgr.stop_session_child_on_exit();
             } else {
+                let ticker_handle = if std::io::stderr().is_terminal() {
+                    let (_, mut ev_rx) = bus.subscribe();
+                    let use_color = std::env::var_os("NO_COLOR").is_none();
+                    Some(tokio::spawn(async move {
+                        while let Ok(ev) = ev_rx.recv().await {
+                            match ev {
+                                SessionEvent::PreFlightMetered {
+                                    agent_id,
+                                    breakdown,
+                                    ..
+                                } => {
+                                    let msg = format!(
+                                        "  ▸ [{agent_id}] Pre-flight: {}",
+                                        breakdown.format_compact_bar()
+                                    );
+                                    if use_color {
+                                        eprintln!("\x1b[36m{msg}\x1b[0m");
+                                    } else {
+                                        eprintln!("{msg}");
+                                    }
+                                }
+                                SessionEvent::AgentStageChanged { agent_id, stage } => {
+                                    if !matches!(
+                                        stage,
+                                        chamfer_core::AgentStage::Idle
+                                            | chamfer_core::AgentStage::Succeeded
+                                    ) {
+                                        let msg = format!("  ▸ [{agent_id}] {} ...", stage.badge());
+                                        if use_color {
+                                            eprintln!("\x1b[33m{msg}\x1b[0m");
+                                        } else {
+                                            eprintln!("{msg}");
+                                        }
+                                    }
+                                }
+                                SessionEvent::AgentSpawned {
+                                    agent_id,
+                                    role,
+                                    model,
+                                    ..
+                                } if agent_id != "main" => {
+                                    let msg = format!("  ▸ Spawned {agent_id} ({role} · {model})");
+                                    if use_color {
+                                        eprintln!("\x1b[35m{msg}\x1b[0m");
+                                    } else {
+                                        eprintln!("{msg}");
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }))
+                } else {
+                    None
+                };
                 let res = run_autonomous_agent_or_subagents(&deps, llm, req, None, false).await;
+                if let Some(th) = ticker_handle {
+                    th.abort();
+                }
                 vllm_mgr.stop_session_child_on_exit();
                 let res = res?;
                 if let Some(ref answer) = res.response_text {
@@ -2862,47 +3123,108 @@ fn emit_receipt(receipt: &chamfer_core::ExecutionReceipt, fmt: OutputFormat) -> 
 }
 
 fn print_human_receipt(r: &chamfer_core::ExecutionReceipt) {
+    let use_color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    let (c_reset, c_cyan, c_green, c_red, c_amber, c_dim, c_bold) = if use_color {
+        (
+            "\x1b[0m", "\x1b[36m", "\x1b[32m", "\x1b[31m", "\x1b[33m", "\x1b[2m", "\x1b[1m",
+        )
+    } else {
+        ("", "", "", "", "", "", "")
+    };
+
+    let status_upper = r.status.to_uppercase();
+    let status_col = if r.exit_code == 0 { c_green } else { c_red };
+    let header_plain = format!(
+        " CHAMFER RECEIPT · {} · [{}] · {}/{} ",
+        r.session_id, status_upper, r.provider, r.model
+    );
+    let box_width: usize = 84;
+    let fill = "─".repeat(box_width.saturating_sub(header_plain.chars().count() + 2));
+
     println!(
-        "\n┌─ CHAMFER RECEIPT [{}] status={} ({}/{}) ─────────────────────────",
-        r.session_id,
-        r.status.to_uppercase(),
-        r.provider,
-        r.model
+        "\n{c_cyan}╭─{c_reset}{c_bold} CHAMFER RECEIPT{c_reset} · {} · {status_col}{c_bold}[{status_upper}]{c_reset} · {}/{}{c_cyan} {fill}╮{c_reset}",
+        r.session_id, r.provider, r.model
     );
     println!(
-        "│ Pre-Flight : {}",
+        "{c_cyan}│{c_reset} {c_bold}Pre-Flight{c_reset} │ {}",
         r.preflight_breakdown.format_compact_bar()
     );
+    let kv_pct = if r.tokens.input_tokens > 0 {
+        (r.tokens.cached_input_tokens as f64 / r.tokens.input_tokens as f64) * 100.0
+    } else {
+        0.0
+    };
     println!(
-        "│ Actual Tok : {} in ({} cached) | {} code out | {} reasoning | {:.1} tok/s | Yield: {:.1}%",
+        "{c_cyan}│{c_reset} {c_bold}Actual Tok{c_reset} │ {} in ({} cached · {:.0}% KV) │ {} code out │ {} think │ {:.1} tok/s │ Yield: {:.1}%",
         r.tokens.input_tokens,
         r.tokens.cached_input_tokens,
+        kv_pct,
         r.tokens.code_output_tokens,
         r.tokens.reasoning_tokens,
         r.tokens.generation_tok_per_sec(),
         r.tokens.code_yield_pct()
     );
+    if r.cost_usd == 0.0 && r.cloud_equiv_usd > 0.0 {
+        println!(
+            "{c_cyan}│{c_reset} {c_bold}Cost      {c_reset} │ {c_green}$0.00000 actual (saved ${:.5} vs cloud reference){c_reset} │ Retries: {}",
+            r.cloud_equiv_usd, r.retries_used
+        );
+    } else {
+        println!(
+            "{c_cyan}│{c_reset} {c_bold}Cost      {c_reset} │ ${:.5} actual (${:.5} cloud reference equivalent) │ Retries: {}",
+            r.cost_usd, r.cloud_equiv_usd, r.retries_used
+        );
+    }
+    let ast_badge = if r.verification.syntax_ok {
+        format!("{c_green}✓ AST OK{c_reset}")
+    } else {
+        format!("{c_red}✗ AST ERR{c_reset}")
+    };
+    let ut_col = if r.verification.tests_failed == 0 {
+        c_green
+    } else {
+        c_red
+    };
     println!(
-        "│ Cost       : ${:.5} actual (${:.5} cloud reference equivalent) | Retries: {}",
-        r.cost_usd, r.cloud_equiv_usd, r.retries_used
+        "{c_cyan}│{c_reset} {c_bold}Sandbox/UT{c_reset} │ {} │ {ast_badge} │ {ut_col}{} pass, {} fail{c_reset}",
+        r.verification.sandbox_backend, r.verification.tests_passed, r.verification.tests_failed
     );
     println!(
-        "│ Sandbox/UT : backend={} | AST={} | UTs={} pass, {} fail",
-        r.verification.sandbox_backend,
-        r.verification.syntax_ok,
-        r.verification.tests_passed,
-        r.verification.tests_failed
+        "{c_cyan}│{c_reset} {c_bold}Worktree  {c_reset} │ {c_dim}{} (branch: {}){c_reset}",
+        r.worktree_path, r.branch
     );
-    println!("│ Worktree   : {} (branch: {})", r.worktree_path, r.branch);
     if !r.files_changed.is_empty() {
-        println!("│ Files      : {}", r.files_changed.join(", "));
+        println!(
+            "{c_cyan}│{c_reset} {c_bold}Files     {c_reset} │ {}",
+            r.files_changed.join(", ")
+        );
     }
     if let Some(ref err) = r.verification.distilled_failure {
-        println!("│ Failure    : {}", err.replace('\n', "\n│              "));
+        println!(
+            "{c_cyan}│{c_reset} {c_amber}{c_bold}Failure   {c_reset} │ {}",
+            err.replace('\n', &format!("\n{c_cyan}│{c_reset}              "))
+        );
     }
-    println!("└────────────────────────────────────────────────────────────────────────");
+    println!("{c_cyan}╰{}╯{c_reset}", "─".repeat(box_width - 2));
+
     if !r.diff_unified.is_empty() {
-        println!("{}", r.diff_unified);
+        for line in r.diff_unified.lines() {
+            if use_color {
+                if line.starts_with("+++") || line.starts_with("---") {
+                    println!("{c_bold}{line}{c_reset}");
+                } else if line.starts_with("@@") {
+                    println!("{c_cyan}{line}{c_reset}");
+                } else if line.starts_with('+') {
+                    println!("{c_green}{line}{c_reset}");
+                } else if line.starts_with('-') {
+                    println!("{c_red}{line}{c_reset}");
+                } else {
+                    println!("{line}");
+                }
+            } else {
+                println!("{line}");
+            }
+        }
     }
 }
 

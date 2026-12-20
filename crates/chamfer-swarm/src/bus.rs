@@ -16,6 +16,7 @@ pub enum ReviewDecision {
 #[derive(Debug, Default)]
 struct AgentControlSlot {
     paused: bool,
+    cancelled: bool,
     max_token_budget: Option<u32>,
     review_decision: Option<ReviewDecision>,
 }
@@ -101,7 +102,15 @@ impl CoordinatorBus {
             | ControlCommand::SubmitTask { .. }
             | ControlCommand::CreateTaskWindow { .. }
             | ControlCommand::ApplyAgentWorktree { .. }
+            | ControlCommand::UndoLastApply { .. }
             | ControlCommand::RequestModelsList => {}
+            ControlCommand::CancelAgent { agent_id } => {
+                let mut map = self.controls.lock().unwrap();
+                let slot = map.entry(agent_id).or_default();
+                slot.cancelled = true;
+                slot.paused = false;
+                self.notify.notify_waiters();
+            }
             ControlCommand::PauseAgent { agent_id } => {
                 let mut map = self.controls.lock().unwrap();
                 map.entry(agent_id).or_default().paused = true;
@@ -142,6 +151,20 @@ impl CoordinatorBus {
 
     pub fn is_aborted(&self) -> bool {
         *self.aborted.lock().unwrap()
+    }
+
+    pub fn is_agent_cancelled(&self, agent_id: &str) -> bool {
+        self.controls
+            .lock()
+            .unwrap()
+            .get(agent_id)
+            .is_some_and(|s| s.cancelled)
+    }
+
+    pub fn clear_agent_cancelled(&self, agent_id: &str) {
+        if let Some(slot) = self.controls.lock().unwrap().get_mut(agent_id) {
+            slot.cancelled = false;
+        }
     }
 
     pub fn effective_budget(&self, agent_id: &str, default_budget: u32) -> u32 {

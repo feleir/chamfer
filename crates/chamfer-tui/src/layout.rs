@@ -67,6 +67,30 @@ pub fn compute_window_rects(
             out
         }
         WindowLayoutMode::BspGrid => {
+            // On narrow 80x24 terminals with 3+ panes, fall back to a vertical focused master
+            // above stacked compact panes so the active window always retains readable viewport width.
+            if count >= 3 && (area.width < 88 || area.height < 18) {
+                let rows = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
+                    .split(area);
+                let mut out = vec![(clamped_focus, rows[0])];
+                let others: Vec<usize> = (0..count).filter(|&i| i != clamped_focus).collect();
+                let ratio = (100 / others.len().max(1)) as u16;
+                let constraints: Vec<Constraint> = others
+                    .iter()
+                    .map(|_| Constraint::Percentage(ratio))
+                    .collect();
+                let stack_rects = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints(constraints)
+                    .split(rows[1]);
+                for (idx, r) in others.into_iter().zip(stack_rects.iter().copied()) {
+                    out.push((idx, r));
+                }
+                out.sort_by_key(|(idx, _)| *idx);
+                return out;
+            }
             let indices: Vec<usize> = (0..count).collect();
             let mut out = Vec::with_capacity(count);
             bsp_partition(area, &indices, 0, &mut out);

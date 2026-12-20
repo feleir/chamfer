@@ -316,9 +316,10 @@ pub async fn run_single_agent_pipeline(
 
     let mut last_model_spec_used = req.model_spec.clone();
 
+    deps.bus.clear_agent_cancelled(&req.agent_id);
     while func_attempt <= req.max_retries && turn_idx < max_total_turns {
         deps.bus.wait_if_paused(&req.agent_id).await;
-        if deps.bus.is_aborted() {
+        if deps.bus.is_aborted() || deps.bus.is_agent_cancelled(&req.agent_id) {
             break;
         }
 

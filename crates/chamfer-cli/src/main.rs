@@ -17,9 +17,9 @@ use chamfer_dream::{
 };
 use chamfer_llm::{
     DEFAULT_VLLM_EMBEDDING_MODEL, DEFAULT_VLLM_MLX_MODEL, OllamaProvider, PricingRegistry,
-    ProviderRouter, UserChamferConfig, VllmMlxManager, discover_mlx_models, find_vllm_mlx_binary,
-    is_offline_mode_configured, normalize_hf_model_id, probe_hardware, recommend_local_config,
-    should_enable_vllm_embedding,
+    ProviderRouter, RoutingPolicy, UserChamferConfig, VllmMlxManager, discover_mlx_models,
+    find_vllm_mlx_binary, is_offline_mode_configured, normalize_hf_model_id, probe_hardware,
+    recommend_local_config, should_enable_vllm_embedding,
 };
 use chamfer_sandbox::{ContainerSandbox, NativeOsSandbox};
 use chamfer_swarm::{
@@ -87,6 +87,23 @@ struct Cli {
     /// Enable Best-of-N parallel candidate sampling (`N=3`) on continuous-batching local AI
     #[arg(long, global = true)]
     boost: bool,
+
+    /// 3-Gate model routing policy (`local-only` = $0 air-gapped default, `hybrid` = local-first + cloud burst on UT fail, `auto`)
+    #[arg(
+        long,
+        global = true,
+        default_value = "local-only",
+        env = "CHAMFER_ROUTING_POLICY"
+    )]
+    routing_policy: String,
+
+    /// Explicit cloud burst model spec for `--routing-policy hybrid` (e.g. `gemini/gemini-flash-latest` or `deepseek/deepseek-chat`)
+    #[arg(long, global = true, env = "CHAMFER_HYBRID_CLOUD_MODEL")]
+    hybrid_model: Option<String>,
+
+    /// Disable Gate-1 pre-emptive Turn-0 difficulty routing (use strictly linear Turn 0 -> Turn 1 cascade)
+    #[arg(long, global = true)]
+    no_smart_route: bool,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -161,9 +178,12 @@ enum Commands {
         /// Pop out a dedicated native OS terminal window attached over IPC
         #[arg(long)]
         os_window: bool,
-        /// Apply verified worktree patch directly onto main working directory
+        /// Apply verified worktree patch directly onto main working directory (enabled by default unless `--no-apply` is set)
         #[arg(long)]
         apply: bool,
+        /// Preview diff inside an isolated worktree without updating working directory files
+        #[arg(long, alias = "dry-run")]
+        no_apply: bool,
         /// Skip sandboxed unit-test verification (still runs 0-ms Tree-sitter syntax gate)
         #[arg(long)]
         no_verify: bool,
@@ -649,6 +669,18 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    // Propagate global routing policy flags into process environment so all sub-pipelines & benchmarks inherit them!
+    // SAFETY: set once on main thread at startup before spawning worker tasks.
+    #[allow(unsafe_code)]
+    unsafe {
+        std::env::set_var("CHAMFER_ROUTING_POLICY", &cli.routing_policy);
+        if let Some(ref hm) = cli.hybrid_model {
+            std::env::set_var("CHAMFER_HYBRID_CLOUD_MODEL", hm);
+        }
+        if cli.no_smart_route {
+            std::env::set_var("CHAMFER_NO_SMART_ROUTE", "1");
+        }
+    }
     let user_cfg = UserChamferConfig::load();
     let offline_active = is_offline_mode_configured(cli.offline);
     let emb_override = if cli.no_embedding_model {
@@ -752,6 +784,8 @@ async fn main() -> Result<()> {
             let state = EvalProxyState {
                 default_model: model,
                 router,
+                routing_policy: RoutingPolicy::parse_str(&cli.routing_policy),
+                hybrid_cloud_model: cli.hybrid_model.clone(),
                 ledger,
                 sidecar_path: sidecar_out,
                 enable_syntax_gate: !no_syntax_gate,
@@ -786,17 +820,36 @@ async fn main() -> Result<()> {
                 markdown_out,
                 json_out,
             } => {
-                if is_vllm_model_spec(&model) {
+                let vllm_specs: Vec<String> = model
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| is_vllm_model_spec(s))
+                    .map(str::to_string)
+                    .collect();
+                let bench_vllm_mgr = if !vllm_specs.is_empty() {
                     let pricing = PricingRegistry::load_with_repo_overrides(Some(&cli.repo))?;
                     let vm = VllmMlxManager::default().with_embedding_override(emb_override);
-                    vm.ensure_serving_with_progress(&model, false, &pricing, |msg| {
-                        eprintln!("[vLLM-MLX] {msg}")
-                    })
-                    .await?;
-                }
+                    if vllm_specs.len() >= 2 {
+                        vm.ensure_cascade_serving_with_progress(
+                            &vllm_specs,
+                            false,
+                            &pricing,
+                            |msg| eprintln!("[vLLM-MLX] {msg}"),
+                        )
+                        .await?;
+                    } else {
+                        vm.ensure_serving_with_progress(&vllm_specs[0], false, &pricing, |msg| {
+                            eprintln!("[vLLM-MLX] {msg}")
+                        })
+                        .await?;
+                    }
+                    Some(vm)
+                } else {
+                    None
+                };
                 let ds = dataset_dir
                     .unwrap_or_else(|| cli.repo.join("eval/datasets/polyglot-benchmark"));
-                let scorecard = run_polyglot_benchmark(&PolyglotBenchConfig {
+                let scorecard_res = run_polyglot_benchmark(&PolyglotBenchConfig {
                     chamfer_repo_root: cli.repo.clone(),
                     dataset_dir: ds,
                     model_spec: model,
@@ -804,8 +857,15 @@ async fn main() -> Result<()> {
                     limit_per_language: limit_per_lang,
                     explicit_exercises: exercises,
                     max_retries,
+                    routing_policy: RoutingPolicy::parse_str(&cli.routing_policy),
+                    hybrid_model_spec: cli.hybrid_model.clone(),
+                    enable_smart_gate1_skip: !cli.no_smart_route,
                 })
-                .await?;
+                .await;
+                if let Some(ref vm) = bench_vllm_mgr {
+                    vm.stop_session_child_on_exit();
+                }
+                let scorecard = scorecard_res?;
                 let json_str = serde_json::to_string_pretty(&scorecard)?;
                 let md_str = scorecard.to_markdown_report();
                 if let Some(j_path) = json_out {
@@ -831,16 +891,35 @@ async fn main() -> Result<()> {
                 markdown_out,
                 json_out,
             } => {
-                if is_vllm_model_spec(&model) {
+                let vllm_specs: Vec<String> = model
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| is_vllm_model_spec(s))
+                    .map(str::to_string)
+                    .collect();
+                let bench_vllm_mgr = if !vllm_specs.is_empty() {
                     let pricing = PricingRegistry::load_with_repo_overrides(Some(&cli.repo))?;
                     let vm = VllmMlxManager::default().with_embedding_override(emb_override);
-                    vm.ensure_serving_with_progress(&model, false, &pricing, |msg| {
-                        eprintln!("[vLLM-MLX] {msg}")
-                    })
-                    .await?;
-                }
+                    if vllm_specs.len() >= 2 {
+                        vm.ensure_cascade_serving_with_progress(
+                            &vllm_specs,
+                            false,
+                            &pricing,
+                            |msg| eprintln!("[vLLM-MLX] {msg}"),
+                        )
+                        .await?;
+                    } else {
+                        vm.ensure_serving_with_progress(&vllm_specs[0], false, &pricing, |msg| {
+                            eprintln!("[vLLM-MLX] {msg}")
+                        })
+                        .await?;
+                    }
+                    Some(vm)
+                } else {
+                    None
+                };
                 let ds = dataset_dir.unwrap_or_else(|| cli.repo.join("eval/datasets/CRUST-bench"));
-                let scorecard = run_crust_benchmark(&CrustBenchConfig {
+                let scorecard_res = run_crust_benchmark(&CrustBenchConfig {
                     chamfer_repo_root: cli.repo.clone(),
                     dataset_dir: ds,
                     model_spec: model,
@@ -848,7 +927,11 @@ async fn main() -> Result<()> {
                     limit,
                     max_retries_per_step: max_retries,
                 })
-                .await?;
+                .await;
+                if let Some(ref vm) = bench_vllm_mgr {
+                    vm.stop_session_child_on_exit();
+                }
+                let scorecard = scorecard_res?;
                 let json_str = serde_json::to_string_pretty(&scorecard)?;
                 let md_str = scorecard.to_markdown_report();
                 if let Some(j_path) = json_out {
@@ -1342,11 +1425,21 @@ async fn cmd_interactive_workspace(
                     } else {
                         agent_id
                     };
-                    let wt_path = deps_sup
+                    let mut wt_path = deps_sup
                         .worktrees
                         .worktrees_base()
                         .join(&sid_sup)
                         .join(&effective_id);
+                    if effective_id == "main" {
+                        let combined_wt = deps_sup
+                            .worktrees
+                            .worktrees_base()
+                            .join(&sid_sup)
+                            .join("combined");
+                        if combined_wt.exists() && !wt_path.exists() {
+                            wt_path = combined_wt;
+                        }
+                    }
                     if !wt_path.exists() {
                         deps_sup.bus.publish(SessionEvent::StatusMessage {
                             message: format!("No pending worktree edits on '{effective_id}' yet"),
@@ -2077,19 +2170,21 @@ async fn cmd_interactive_workspace(
                             match auto_res {
                                 Ok(out) => {
                                     let mut did_apply_files = Vec::new();
+                                    let ready_to_apply = out.receipt.status == "passed"
+                                        || (out.receipt.verification.syntax_ok
+                                            && out.receipt.verification.tests_failed == 0);
                                     if apply_t
-                                        && out.receipt.status == "passed"
+                                        && ready_to_apply
                                         && !out.receipt.files_changed.is_empty()
                                     {
-                                        let handle = WorktreeHandle {
-                                            session_id: sid_t,
-                                            agent_id: exec_agent_id.clone(),
-                                            branch: out.receipt.branch.clone(),
-                                            path: PathBuf::from(&out.receipt.worktree_path),
-                                            base_commit: "HEAD".into(),
-                                        };
-                                        if let Ok((applied, backups)) =
-                                            deps_t.worktrees.apply_worktree_with_backup(&handle)
+                                        let base_sha = deps_t.worktrees.head_commit_sha().ok();
+                                        if let Ok((applied, backups)) = deps_t
+                                            .worktrees
+                                            .apply_files_from_worktree_path_with_backup(
+                                                Path::new(&out.receipt.worktree_path),
+                                                &out.receipt.files_changed,
+                                                base_sha.as_deref(),
+                                            )
                                             && !applied.is_empty()
                                         {
                                             let mut ug = undo_t.lock().unwrap();
@@ -2153,11 +2248,18 @@ async fn cmd_interactive_workspace(
                         match run_res {
                             Ok(res) => {
                                 let mut did_apply_files = Vec::new();
+                                let ready_to_apply = res.receipt.status == "passed"
+                                    || (res.receipt.verification.syntax_ok
+                                        && res.receipt.verification.tests_failed == 0);
                                 if apply_t
-                                    && res.receipt.status == "passed"
+                                    && ready_to_apply
                                     && !res.receipt.files_changed.is_empty()
                                     && let Ok((applied, backups)) =
-                                        deps_t.worktrees.apply_worktree_with_backup(&res.worktree)
+                                        deps_t.worktrees.apply_files_from_worktree_path_with_backup(
+                                            &res.worktree.path,
+                                            &res.receipt.files_changed,
+                                            Some(&res.worktree.base_commit),
+                                        )
                                     && !applied.is_empty()
                                 {
                                     let mut ug = undo_t.lock().unwrap();
@@ -2284,16 +2386,35 @@ async fn cmd_vllm(repo_dir: &Path, action: VllmAction, emb_override: Option<bool
     let mgr = VllmMlxManager::default().with_embedding_override(emb_override);
     match action {
         VllmAction::Start { model } => {
-            let hf_id = normalize_hf_model_id(&model);
-            println!(
-                "Starting Apple Silicon `vllm-mlx` daemon on :{} with '{hf_id}' (continuous batching + prefix cache)...",
-                mgr.port()
-            );
-            let st = mgr
-                .ensure_serving_with_progress(&hf_id, true, &pricing, |prog| {
+            let specs: Vec<String> = model
+                .split(',')
+                .map(normalize_hf_model_id)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let st = if specs.len() >= 2 {
+                println!(
+                    "Starting Apple Silicon `vllm-mlx` multi-model cascade daemon on :{} with '{}'...",
+                    mgr.port(),
+                    specs.join(" -> ")
+                );
+                mgr.ensure_cascade_serving_with_progress(&specs, true, &pricing, |prog| {
                     eprintln!("  {prog}");
                 })
-                .await?;
+                .await?
+            } else {
+                let hf_id = specs
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| normalize_hf_model_id(&model));
+                println!(
+                    "Starting Apple Silicon `vllm-mlx` daemon on :{} with '{hf_id}' (continuous batching + prefix cache)...",
+                    mgr.port()
+                );
+                mgr.ensure_serving_with_progress(&hf_id, true, &pricing, |prog| {
+                    eprintln!("  {prog}");
+                })
+                .await?
+            };
             println!(
                 "Ready! Serving '{}' at {} (PID: {:?}, log: {})",
                 st.active_models.join(", "),
@@ -2301,7 +2422,14 @@ async fn cmd_vllm(repo_dir: &Path, action: VllmAction, emb_override: Option<bool
                 st.managed_pid,
                 st.log_path.display()
             );
-            println!("Use with: `chamfer --model vllm/{hf_id}` or stop with: `chamfer vllm stop`");
+            let example_spec = specs
+                .iter()
+                .map(|s| format!("vllm/{s}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            println!(
+                "Use with: `chamfer --model {example_spec}` or stop with: `chamfer vllm stop`"
+            );
         }
         VllmAction::Stop => {
             let stopped = mgr.stop_server().await?;
@@ -2548,6 +2676,7 @@ async fn run_repo_command(
             tui,
             os_window,
             apply,
+            no_apply,
             no_verify,
             verify_cmd,
             max_retries,
@@ -2608,7 +2737,7 @@ async fn run_repo_command(
                 max_retries,
                 max_input_token_budget: budget,
                 thinking_override: if think { Some(ThinkingMode::On) } else { None },
-                auto_apply_to_main: apply,
+                auto_apply_to_main: apply || !no_apply,
                 interactive_chat_enabled: true,
                 boost_samples: if boost_flag { 3 } else { 1 },
                 ..Default::default()

@@ -139,13 +139,38 @@ pub fn build_surgical_context(
         let remaining_files = (file_count - idx).max(1) as u32;
         let remaining_budget = max_slice_tokens.saturating_sub(used_slice_tokens);
         let per_file_tok_budget = (remaining_budget / remaining_files).max(600);
-        let max_lines_per_file = ((per_file_tok_budget as usize) / 8).clamp(110, 460);
+        let mut max_lines_per_file = ((per_file_tok_budget as usize) / 9).clamp(80, 420);
 
         let source = std::fs::read_to_string(&full_path)?;
-        let sliced =
+        let mut sliced =
             slice_single_editable_file(edit_rel, &source, index, &query_terms, max_lines_per_file);
-        let entry = format!("FILE: {edit_rel}\n```\n{sliced}\n```\n");
-        let tok = count_tokens(&entry);
+        let mut entry = format!("FILE: {edit_rel}\n```\n{sliced}\n```\n");
+        let mut tok = count_tokens(&entry);
+
+        // Proportional token-exact re-slicing guard: prevents dense 18-24 tok/line mathematical/ORM files
+        // (`sympy`/`django`) from overshooting `per_file_tok_budget` to 10k-17k tokens on Turn 0!
+        for _ in 0..2 {
+            if tok <= per_file_tok_budget.saturating_add(280) || max_lines_per_file <= 68 {
+                break;
+            }
+            let ratio = (per_file_tok_budget as f64) / (tok.max(1) as f64);
+            let shrunk = ((max_lines_per_file as f64 * ratio * 0.90) as usize)
+                .clamp(68, max_lines_per_file.saturating_sub(16).max(68));
+            if shrunk >= max_lines_per_file {
+                break;
+            }
+            max_lines_per_file = shrunk;
+            sliced = slice_single_editable_file(
+                edit_rel,
+                &source,
+                index,
+                &query_terms,
+                max_lines_per_file,
+            );
+            entry = format!("FILE: {edit_rel}\n```\n{sliced}\n```\n");
+            tok = count_tokens(&entry);
+        }
+
         if used_slice_tokens.saturating_add(tok) <= max_slice_tokens || slices_block.is_empty() {
             used_slice_tokens += tok;
             slices_block.push_str(&entry);
@@ -228,6 +253,11 @@ fn slice_single_editable_file(
         b.0.cmp(&a.0)
             .then_with(|| a.1.start_line.cmp(&b.1.start_line))
     });
+    // On multi-hundred-line files (>600 lines), keep at most the top 6 highest-scoring AST symbols
+    // so low-scoring peripheral helpers don't fragment the context slice away from the target methods.
+    if lines.len() > 600 && scored_defs.len() > 6 {
+        scored_defs.truncate(6);
+    }
 
     let is_python = rel_path.ends_with(".py") || rel_path.ends_with(".pyi");
     let comment_prefix = if is_python

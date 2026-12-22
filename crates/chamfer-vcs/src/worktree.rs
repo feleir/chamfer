@@ -162,6 +162,11 @@ impl WorktreeManager {
                 &base_commit,
             ],
         )?;
+        // Overlay any uncommitted modified or untracked files from `repo_root` so follow-up turns
+        // and dirty local working folders always edit the developer's live on-disk files!
+        if base_ref.is_none() {
+            let _ = self.sync_dirty_working_tree_into(&wt_path);
+        }
 
         Ok(WorktreeHandle {
             session_id: safe_session,
@@ -174,9 +179,17 @@ impl WorktreeManager {
 
     /// Computes unified diff and modified file list against `base_commit` (including committed branch edits & untracked files).
     pub fn diff_worktree(&self, handle: &WorktreeHandle) -> Result<WorktreeDiff> {
+        let effective_base = if handle.base_commit.trim().is_empty()
+            || handle.base_commit.trim().eq_ignore_ascii_case("HEAD")
+        {
+            self.head_commit_sha()
+                .unwrap_or_else(|_| handle.base_commit.clone())
+        } else {
+            handle.base_commit.clone()
+        };
         let status_out = run_git(&handle.path, &["status", "--porcelain", "-uall"])?;
-        let committed_names = run_git(&handle.path, &["diff", "--name-only", &handle.base_commit])
-            .unwrap_or_default();
+        let committed_names =
+            run_git(&handle.path, &["diff", "--name-only", &effective_base]).unwrap_or_default();
         let mut changed_files = Vec::new();
         for name in committed_names.lines() {
             let trimmed = name.trim();
@@ -187,7 +200,7 @@ impl WorktreeManager {
                 changed_files.push(trimmed.to_string());
             }
         }
-        let mut unified_diff = run_git(&handle.path, &["diff", &handle.base_commit])?;
+        let mut unified_diff = run_git(&handle.path, &["diff", &effective_base])?;
 
         for line in status_out.lines() {
             let (Some(code), Some(rest)) = (line.get(..2), line.get(3..)) else {
@@ -309,6 +322,105 @@ impl WorktreeManager {
             }
         }
         Ok((applied, backups))
+    }
+
+    /// Applies verified changes from `wt_path` onto `self.repo_root` combining `explicit_files`
+    /// (`receipt.files_changed`) with `diff_worktree`, ensuring committed worktree snapshots
+    /// and reused interactive worktree turns always update the user's working files reliably.
+    #[allow(clippy::type_complexity)]
+    pub fn apply_files_from_worktree_path_with_backup(
+        &self,
+        wt_path: &Path,
+        explicit_files: &[String],
+        base_commit_hint: Option<&str>,
+    ) -> Result<(Vec<String>, Vec<(String, Option<Vec<u8>>)>)> {
+        let base = base_commit_hint
+            .filter(|b| !b.trim().is_empty() && !b.trim().eq_ignore_ascii_case("HEAD"))
+            .map(str::to_string)
+            .or_else(|| self.head_commit_sha().ok())
+            .unwrap_or_else(|| "HEAD".into());
+        let probe = WorktreeHandle {
+            session_id: String::new(),
+            agent_id: String::new(),
+            branch: String::new(),
+            path: wt_path.to_path_buf(),
+            base_commit: base,
+        };
+        let mut candidates: Vec<String> = explicit_files
+            .iter()
+            .filter(|f| !f.trim().is_empty() && !is_ephemeral_runtime_artifact(f))
+            .cloned()
+            .collect();
+        if let Ok(diff) = self.diff_worktree(&probe) {
+            for f in diff.changed_files {
+                if !candidates.contains(&f) {
+                    candidates.push(f);
+                }
+            }
+        }
+        candidates.sort();
+
+        let mut applied = Vec::new();
+        let mut backups = Vec::new();
+        for rel in &candidates {
+            if rel.contains("..") || Path::new(rel).is_absolute() {
+                continue;
+            }
+            let src = wt_path.join(rel);
+            let dst = self.repo_root.join(rel);
+            let prev_bytes = if dst.is_file() {
+                std::fs::read(&dst).ok()
+            } else {
+                None
+            };
+            if src.is_file() {
+                let new_bytes = std::fs::read(&src)?;
+                if prev_bytes.as_deref() == Some(new_bytes.as_slice()) {
+                    continue;
+                }
+                backups.push((rel.clone(), prev_bytes));
+                if let Some(parent) = dst.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&dst, &new_bytes)?;
+                applied.push(rel.clone());
+            } else if dst.is_file() {
+                backups.push((rel.clone(), prev_bytes));
+                std::fs::remove_file(&dst)?;
+                applied.push(rel.clone());
+            }
+        }
+        Ok((applied, backups))
+    }
+
+    fn sync_dirty_working_tree_into(&self, wt_path: &Path) -> Result<()> {
+        let status_out = run_git(&self.repo_root, &["status", "--porcelain", "-uall"])?;
+        for line in status_out.lines() {
+            let (Some(code), Some(rest)) = (line.get(..2), line.get(3..)) else {
+                continue;
+            };
+            let raw_rel = rest.split(" -> ").last().unwrap_or(rest).trim();
+            let unquoted = raw_rel.trim_matches('"');
+            if unquoted.is_empty()
+                || unquoted.contains("..")
+                || is_ephemeral_runtime_artifact(unquoted)
+            {
+                continue;
+            }
+            let src = self.repo_root.join(unquoted);
+            let dst = wt_path.join(unquoted);
+            if code.contains('D') && !src.exists() {
+                if dst.is_file() {
+                    let _ = std::fs::remove_file(&dst);
+                }
+            } else if src.is_file() {
+                if let Some(parent) = dst.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::copy(&src, &dst);
+            }
+        }
+        Ok(())
     }
 
     /// Restores working files in `repo_root` back to a captured pre-apply backup snapshot.

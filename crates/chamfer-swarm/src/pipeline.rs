@@ -12,7 +12,11 @@ use chamfer_core::{
     SessionEvent, SpecContract, StreamChunk, ThinkingMode, TokenBreakdown, TokenUsage,
     TurnRewardAnnotation, VerificationSummary,
 };
-use chamfer_llm::{PricingRegistry, VllmMlxManager};
+use chamfer_llm::{
+    PricingRegistry, ProviderRouter, RoutingPolicy, SmartModelRouter, TaskRoutingSignals,
+    VllmMlxManager, detect_configured_cloud_model, detect_midstream_repetition_loop,
+    is_offline_mode_configured,
+};
 use chamfer_patch::{
     apply_operation_to_buffer, commit_patch_set_to_disk, compute_static_code_metrics,
     extract_public_interface_signatures, parse_edits, parse_need_context_directives,
@@ -74,6 +78,12 @@ pub struct AgentRunRequest {
     pub auto_dream_threshold: Option<usize>,
     /// Explicit Best-of-N parallel candidate sampling override (`1` = auto policy, `2..=4` = forced `--boost`).
     pub boost_samples: u8,
+    /// Model routing policy (`LocalOnly` air-gapped $0, `Hybrid` local-first with cloud burst on UT fail, `Auto`).
+    pub routing_policy: RoutingPolicy,
+    /// Optional resolved cloud burst tier used when `routing_policy` escalates after local verification fails.
+    pub hybrid_cloud_tier: Option<CascadeTier>,
+    /// Enables Gate-1 pre-emptive skip of Turn-0 zero-thinking tier when AST/task difficulty >= 0.52.
+    pub enable_smart_gate1_skip: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,8 +118,32 @@ impl Default for AgentRunRequest {
             interactive_chat_enabled: false,
             auto_dream_threshold: Some(5),
             boost_samples: 1,
+            routing_policy: std::env::var("CHAMFER_ROUTING_POLICY")
+                .map(|s| RoutingPolicy::parse_str(&s))
+                .unwrap_or(RoutingPolicy::LocalOnly),
+            hybrid_cloud_tier: resolve_env_hybrid_cloud_tier(),
+            enable_smart_gate1_skip: std::env::var("CHAMFER_NO_SMART_ROUTE")
+                .map(|v| v != "1" && !v.eq_ignore_ascii_case("true"))
+                .unwrap_or(true),
         }
     }
+}
+
+fn resolve_env_hybrid_cloud_tier() -> Option<CascadeTier> {
+    let pol = std::env::var("CHAMFER_ROUTING_POLICY")
+        .map(|s| RoutingPolicy::parse_str(&s))
+        .unwrap_or(RoutingPolicy::LocalOnly);
+    let offline = is_offline_mode_configured(false);
+    if !pol.allows_cloud_burst(offline) {
+        return None;
+    }
+    let cloud_spec = detect_configured_cloud_model()?;
+    let router = ProviderRouter::new(PricingRegistry::default(), None).with_offline(offline);
+    let provider = router.resolve(&cloud_spec).ok()?;
+    Some(CascadeTier {
+        model_spec: cloud_spec,
+        provider,
+    })
 }
 
 pub struct RuntimeDeps {
@@ -430,6 +464,21 @@ pub async fn run_single_agent_pipeline(
     let mut last_model_spec_used = req.model_spec.clone();
     let mut verified_reproducer: Option<(String, String, String)> = None; // (rel_path, source, run_cmd)
     let mut last_turn_was_zero_diff = false;
+    let mut fast_tier_skipped_on_turn0 = false;
+    let local_tier_specs: Vec<String> = if !req.cascade_chain.is_empty() {
+        req.cascade_chain
+            .iter()
+            .map(|c| c.model_spec.clone())
+            .collect()
+    } else {
+        vec![req.model_spec.clone()]
+    };
+    let smart_router = SmartModelRouter::new(
+        req.routing_policy,
+        is_offline_mode_configured(false),
+        local_tier_specs,
+        req.hybrid_cloud_tier.as_ref().map(|c| c.model_spec.clone()),
+    );
 
     deps.bus.clear_agent_cancelled(&req.agent_id);
     while func_attempt <= req.max_retries && turn_idx < max_total_turns {
@@ -438,9 +487,115 @@ pub async fn run_single_agent_pipeline(
             break;
         }
 
-        // Resolve active model & provider for this turn (supporting speculative `--cascade` escalation!)
+        // Re-index & re-slice fresh from current worktree state (preserving `repomap_block` for prefix KV-cache stability!)
+        let current_index = if turn_idx == 0 && expansions_used == 0 {
+            repo_index.clone()
+        } else {
+            RepoIndex::build(&wt.path)?
+        };
+        let slice_budget = if current_index.files.len() >= 120 {
+            2400
+        } else {
+            3600
+        };
+        let mut bundle = build_surgical_context(
+            &wt.path,
+            &current_index,
+            &query_text,
+            &target_files,
+            &ranked_files,
+            repomap_block.clone(),
+            slice_budget,
+        )?;
+        if turn_idx == 0 && expansions_used == 0 {
+            prompt_files_used = bundle.editable_files.clone();
+            prompt_files_used.extend(bundle.dependency_files.clone());
+        }
+
+        // Fetch path-scoped Dream rules (merging SQLite personal rules + git-tracked `.chamfer/rules.toml`) <= 200 tokens
+        let (dream_rules, _) = deps
+            .ledger
+            .select_scoped_rules_within_budget_in_repo(
+                Some(deps.worktrees.repo_root()),
+                &bundle.editable_files,
+                DEFAULT_MAX_DREAM_RULE_TOKENS,
+            )
+            .unwrap_or_default();
+
+        // 3-Gate Native Rust Smart Router (Gate 1 pre-generation AST/difficulty selection + Gate 3 local/hybrid escalation!)
+        let mut target_loc_sum = 0usize;
+        let mut target_max_cc = 1i32;
+        for rel_f in &bundle.editable_files {
+            if let Ok(src_f) = std::fs::read_to_string(wt.path.join(rel_f)) {
+                target_loc_sum += src_f.lines().count();
+                let sm = chamfer_patch::compute_static_code_metrics(rel_f, &src_f);
+                target_max_cc = target_max_cc.max(sm.cyclomatic_complexity);
+            }
+        }
+        let primary_lang = bundle
+            .editable_files
+            .first()
+            .and_then(|f| std::path::Path::new(f).extension())
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let diag_str = repair_diagnostic.as_deref().unwrap_or("");
+        let has_borrow_diag = diag_str.contains("E0382")
+            || diag_str.contains("E0502")
+            || diag_str.contains("E0594")
+            || diag_str.contains("E0277")
+            || diag_str.contains("E0499");
+        let routing_decision =
+            if req.enable_smart_gate1_skip || req.routing_policy != RoutingPolicy::LocalOnly {
+                let sig = TaskRoutingSignals {
+                    prompt_text: format!("{}\n{diag_str}", req.task_prompt),
+                    repo_file_count: current_index.files.len(),
+                    editable_file_count: bundle.editable_files.len(),
+                    target_total_loc: target_loc_sum,
+                    max_cyclomatic_complexity: target_max_cc,
+                    primary_language: primary_lang,
+                    turn_index: turn_idx,
+                    has_compiler_or_test_failure: turn_idx >= 1 || !diag_str.is_empty(),
+                    has_borrow_or_trait_error: has_borrow_diag,
+                    dream_rules_count: dream_rules.len(),
+                    is_migration_wave: req.task_prompt.contains("LONG-HORIZON MIGRATION"),
+                    historical_fast_pass_rate: None,
+                };
+                Some(smart_router.select_for_turn(&sig, fast_tier_skipped_on_turn0))
+            } else {
+                None
+            };
+
         let (turn_model_spec, turn_llm): (String, Arc<dyn LlmProvider>) =
-            if !req.cascade_chain.is_empty() {
+            if let Some(ref dec) = routing_decision {
+                if turn_idx == 0 && dec.tier_index > 0 && !dec.is_cloud_burst {
+                    fast_tier_skipped_on_turn0 = true;
+                }
+                if dec.is_cloud_burst
+                    && let Some(ref cloud_tier) = req.hybrid_cloud_tier
+                {
+                    deps.bus.publish(SessionEvent::StatusMessage {
+                        message: format!(
+                            "SmartRouter [{}]: {} -> {}",
+                            dec.tier_role, dec.reason, cloud_tier.model_spec
+                        ),
+                    });
+                    (cloud_tier.model_spec.clone(), cloud_tier.provider.clone())
+                } else if !req.cascade_chain.is_empty() {
+                    let tier = &req.cascade_chain[dec.tier_index.min(req.cascade_chain.len() - 1)];
+                    if req.cascade_chain.len() > 1 {
+                        deps.bus.publish(SessionEvent::StatusMessage {
+                            message: format!(
+                                "SmartRouter [{}]: {} -> {}",
+                                dec.tier_role, dec.reason, tier.model_spec
+                            ),
+                        });
+                    }
+                    (tier.model_spec.clone(), tier.provider.clone())
+                } else {
+                    (req.model_spec.clone(), llm.clone())
+                }
+            } else if !req.cascade_chain.is_empty() {
                 let tier = &req.cascade_chain[(turn_idx as usize).min(req.cascade_chain.len() - 1)];
                 (tier.model_spec.clone(), tier.provider.clone())
             } else {
@@ -453,26 +608,6 @@ pub async fn run_single_agent_pipeline(
             turn_profile.preferred_edit_format = learned.preferred_edit_format;
             turn_profile.temperature = learned.temperature;
             turn_profile.default_num_ctx = learned.num_ctx;
-        }
-
-        // Re-index & re-slice fresh from current worktree state (preserving `repomap_block` for prefix KV-cache stability!)
-        let current_index = if turn_idx == 0 && expansions_used == 0 {
-            repo_index.clone()
-        } else {
-            RepoIndex::build(&wt.path)?
-        };
-        let mut bundle = build_surgical_context(
-            &wt.path,
-            &current_index,
-            &query_text,
-            &target_files,
-            &ranked_files,
-            repomap_block.clone(),
-            3600,
-        )?;
-        if turn_idx == 0 && expansions_used == 0 {
-            prompt_files_used = bundle.editable_files.clone();
-            prompt_files_used.extend(bundle.dependency_files.clone());
         }
 
         // Auto-select WholeFile format on Turn 0 stubs (<=85 lines), OR on Turn >= 1 whenever unmigrated
@@ -501,15 +636,6 @@ pub async fn run_single_agent_pipeline(
             edit_format
         };
 
-        // Fetch path-scoped Dream rules (merging SQLite personal rules + git-tracked `.chamfer/rules.toml`) <= 200 tokens
-        let (dream_rules, _) = deps
-            .ledger
-            .select_scoped_rules_within_budget_in_repo(
-                Some(deps.worktrees.repo_root()),
-                &bundle.editable_files,
-                DEFAULT_MAX_DREAM_RULE_TOKENS,
-            )
-            .unwrap_or_default();
         let dream_block = if dream_rules.is_empty() {
             String::new()
         } else {
@@ -667,7 +793,7 @@ pub async fn run_single_agent_pipeline(
 
         // 6-Tier Adaptive Thinking Budget Controller + Prefix-Cached Continuous-Batched Best-of-N Funnel!
         let prev_is_compile = is_compile_or_import_failure(&last_verification);
-        let active_thinking = select_adaptive_thinking_budget(
+        let mut active_thinking = select_adaptive_thinking_budget(
             turn_profile.supports_thinking,
             req.thinking_override,
             turn_idx,
@@ -677,6 +803,14 @@ pub async fn run_single_agent_pipeline(
             &last_verification,
             prev_is_compile,
         );
+        if req.thinking_override.is_none()
+            && turn_profile.supports_thinking
+            && let Some(ref dec) = routing_decision
+            && dec.tier_role == "local-reasoner-skip-t0"
+            && let Some(rec_th) = dec.recommended_thinking
+        {
+            active_thinking = rec_th;
+        }
         let max_out = if turn_idx >= 1 && active_edit_format == EditFormatKind::SearchReplace {
             1664
         } else {
@@ -774,6 +908,33 @@ pub async fn run_single_agent_pipeline(
             turn_usage.accumulate(&r.usage);
         }
         let stage_label = if turn_idx == 0 { "generate" } else { "repair" };
+
+        // Gate 2: Mid-stream degeneracy / n-gram repetition loop guard -> escalate immediately without burning compiler cycles!
+        if detect_midstream_repetition_loop(&lead_resp.content) {
+            let _ = deps.ledger.record_turn(
+                &req.session_id,
+                &req.agent_id,
+                turn_idx,
+                stage_label,
+                &breakdown,
+                &turn_usage,
+                &lead_resp.wire,
+            );
+            cumulative_usage.accumulate(&turn_usage);
+            repair_diagnostic = Some(
+                "Previous generation entered a repetitive line loop. Emit ONLY a concise, non-repetitive file edit block.".into(),
+            );
+            last_verification.syntax_ok = false;
+            last_verification.distilled_failure = repair_diagnostic.clone();
+            advance_repair_counters(
+                true,
+                &mut compile_repairs_used,
+                max_compile_repairs,
+                &mut func_attempt,
+                &mut turn_idx,
+            );
+            continue;
+        }
 
         // Check if the lead candidate requested on-demand AST/file expansion (`NEED_CONTEXT: <path>`) — capped at 1!
         let requested_ctx = parse_need_context_directives(&lead_resp.content);
@@ -1676,9 +1837,9 @@ pub fn classify_prompt_intent(req: &AgentRunRequest) -> PromptExecutionKind {
         return PromptExecutionKind::FolderInquiry;
     }
 
-    // 5) In interactive mode, if the prompt contains NO code-editing verbs at all (e.g. "Hello friend",
-    //    "architecture details", "thoughts on this repo"), answer conversationally instead of failing codegen!
-    if req.interactive_chat_enabled && !has_edit_verb {
+    // 5) In interactive mode, if the prompt contains NO code-editing verbs and NO explicit `@file` pins,
+    //    answer conversationally (e.g. "Hello friend", "architecture details") instead of failing codegen!
+    if req.interactive_chat_enabled && !has_edit_verb && req.explicit_files.is_empty() {
         return PromptExecutionKind::FolderInquiry;
     }
 
@@ -1733,6 +1894,45 @@ fn has_code_edit_verb(words: &[String]) -> bool {
         "prevent",
         "allow",
         "configure",
+        "make",
+        "set",
+        "improve",
+        "insert",
+        "append",
+        "prepend",
+        "drop",
+        "adjust",
+        "extend",
+        "include",
+        "ensure",
+        "wrap",
+        "unwrap",
+        "document",
+        "comment",
+        "uncomment",
+        "switch",
+        "use",
+        "integrate",
+        "connect",
+        "hook",
+        "style",
+        "align",
+        "polish",
+        "harden",
+        "validate",
+        "sanitize",
+        "sort",
+        "filter",
+        "debounce",
+        "throttle",
+        "cache",
+        "log",
+        "export",
+        "import",
+        "install",
+        "pin",
+        "restore",
+        "revert",
     ];
     words.iter().any(|w| EDIT_VERBS.contains(&w.as_str()))
 }

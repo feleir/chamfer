@@ -156,12 +156,18 @@ def run_sandboxed_cmd(cmd: list[str], cwd: str, env: dict, timeout_s: int = 45) 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default="ollama/qwen3.5:9b")
+    parser.add_argument("--cascade", default="", help="Optional comma-separated cascade model specs (overrides --model)")
     parser.add_argument("--instances", default="", help="Comma-separated SWE-bench Verified instance IDs")
     parser.add_argument("--limit", type=int, default=10)
     parser.add_argument("--max-retries", type=int, default=1)
     parser.add_argument("--budget", type=int, default=20000)
+    parser.add_argument("--routing-policy", default="local-only")
+    parser.add_argument("--hybrid-model", default="")
+    parser.add_argument("--no-smart-route", action="store_true")
     parser.add_argument("--out-json", default="eval/results/swebench_verified_qwen35_9b.json")
     args = parser.parse_args()
+    if args.cascade.strip():
+        args.model = args.cascade.strip()
 
     repo_root = Path(__file__).resolve().parents[1]
     chamfer_bin = str(repo_root / "target" / "release" / "chamfer")
@@ -240,11 +246,19 @@ def main() -> None:
             print(f"[SWE-bench {idx+1}/{len(wanted_ids)}] solving {iid} ({repo}, diff={item['difficulty']}) on {args.model} ...", flush=True)
             receipt = {}
             try:
-                exec_proc = subprocess.run(
+                swe_cmd = [
+                    chamfer_bin,
+                    "--repo",
+                    wt,
+                    "--routing-policy",
+                    args.routing_policy,
+                ]
+                if args.hybrid_model.strip():
+                    swe_cmd.extend(["--hybrid-model", args.hybrid_model.strip()])
+                if args.no_smart_route:
+                    swe_cmd.append("--no-smart-route")
+                swe_cmd.extend(
                     [
-                        chamfer_bin,
-                        "--repo",
-                        wt,
                         "exec",
                         "--stdin",
                         "--model",
@@ -258,7 +272,10 @@ def main() -> None:
                         "--apply",
                         "--output",
                         "json",
-                    ],
+                    ]
+                )
+                exec_proc = subprocess.run(
+                    swe_cmd,
                     input=prompt_text,
                     env=dict(os.environ, CHAMFER_DISABLE_AUTO_DREAM="1"),
                     capture_output=True,
@@ -282,6 +299,8 @@ def main() -> None:
             files_changed = receipt.get("files_changed", [])
             diff_unified = receipt.get("diff_unified", "") or ""
             retries_used = int(receipt.get("retries_used", 0))
+            cost_usd = float(receipt.get("cost_usd", 0.0))
+            winning_model = f"{receipt.get('provider', '')}/{receipt.get('model', '')}".strip("/")
 
             # If Chamfer wrote an AST-valid patch inside its isolated worktree that wasn't auto-applied
             # because pre-patch tests exited non-zero, apply `diff_unified` so official SWE-bench test_patch can score it!
@@ -339,6 +358,8 @@ def main() -> None:
                 "code_output_tokens": code_tok,
                 "reasoning_tokens": reason_tok,
                 "total_tokens": total_tok,
+                "cost_usd": cost_usd,
+                "winning_model": winning_model,
                 "elapsed_ms": elapsed_ms,
                 "quality": qual,
                 "failure_diagnostic": None if resolved else eval_diag,
@@ -356,10 +377,12 @@ def main() -> None:
     tot_tok = sum(r["total_tokens"] for r in results)
     tot_in = sum(r["input_tokens"] for r in results)
     tot_out = sum(r["code_output_tokens"] + r["reasoning_tokens"] for r in results)
+    tot_cost = sum(float(r.get("cost_usd", 0.0)) for r in results)
 
     summary = {
         "benchmark": "SWE-bench Verified (princeton-nlp/SWE-bench_Verified)",
         "model": args.model,
+        "routing_policy": args.routing_policy,
         "total_instances": len(results),
         "resolved_count": resolved_cnt,
         "resolved_pct": round((resolved_cnt / n) * 100.0, 2),
@@ -369,6 +392,7 @@ def main() -> None:
         "total_output_tokens": tot_out,
         "total_tokens": tot_tok,
         "avg_tokens_per_issue": round(tot_tok / n, 1),
+        "total_cost_usd": round(tot_cost, 6),
         "total_elapsed_secs": round(time.time() - suite_t0, 2),
         "instances": results,
     }

@@ -612,6 +612,20 @@ fn apply_search_replace_buffer(
         return Ok(patched);
     }
 
+    // Tier 3.9: Tree-Sitter Unique AST Function/Method Symbol-Replacement Fallback + 0-ms AST Syntax Gate!
+    // Rescues full-method SEARCH/REPLACE blocks in 2,500-line files when middle SEARCH lines had minor drift,
+    // while enforcing uniqueness, whole-function completeness, docstring preservation, and valid AST syntax.
+    if let Some(patched) = try_apply_ast_symbol_replacement(
+        source,
+        &src_lines,
+        &search_lines,
+        &replace_lines,
+        file_path,
+        trailing_newline,
+    ) {
+        return Ok(patched);
+    }
+
     // Tier 4: Small-file complete-module replacement fallback
     if src_lines.len() <= 90
         && replace_lines.len() >= 3
@@ -1025,6 +1039,247 @@ fn try_apply_fuzzy_anchored_match(
     let adjusted = reindent_replace_lines(window, search_lines, replace_lines);
     let candidate = splice_lines(src_lines, start, w_len, &adjusted, trailing_newline);
     if crate::syntax::validate_file_syntax(file_path, &candidate).is_empty() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn extract_leading_fn_signature(lines: &[&str], file_path: &str) -> Option<(String, usize, bool)> {
+    let is_py = file_path.ends_with(".py") || file_path.ends_with(".pyi");
+    let is_rs = file_path.ends_with(".rs");
+    if !is_py && !is_rs {
+        return None;
+    }
+    let mut saw_decorator_or_attr = false;
+    for (idx, raw) in lines.iter().enumerate() {
+        if is_pure_comment_or_blank(raw, file_path) || is_elision_marker_line(raw) {
+            continue;
+        }
+        let tr = raw.trim();
+        if is_py && tr.starts_with('@') {
+            saw_decorator_or_attr = true;
+            continue;
+        }
+        if is_rs && tr.starts_with("#[") {
+            saw_decorator_or_attr = true;
+            continue;
+        }
+        if is_py {
+            let rest = tr
+                .strip_prefix("async def ")
+                .or_else(|| tr.strip_prefix("def "))?;
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() {
+                return Some((name, idx, saw_decorator_or_attr));
+            }
+            return None;
+        }
+        if is_rs {
+            let tokens: Vec<&str> = tr.split_whitespace().collect();
+            let fn_pos = tokens.iter().position(|&t| t == "fn")?;
+            if fn_pos > 4 {
+                return None;
+            }
+            let after = tokens.get(fn_pos + 1)?;
+            let name: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() {
+                return Some((name, idx, saw_decorator_or_attr));
+            }
+            return None;
+        }
+        return None;
+    }
+    None
+}
+
+fn last_non_comment_code_line<'a>(ls: &[&'a str], file_path: &str) -> Option<&'a str> {
+    ls.iter()
+        .rev()
+        .copied()
+        .find(|l| !is_pure_comment_or_blank(l, file_path) && !is_elision_marker_line(l))
+}
+
+fn try_apply_ast_symbol_replacement(
+    source: &str,
+    src_lines: &[&str],
+    search_lines: &[&str],
+    replace_lines: &[&str],
+    file_path: &str,
+    trailing_newline: bool,
+) -> Option<String> {
+    let is_py = file_path.ends_with(".py") || file_path.ends_with(".pyi");
+    let (search_fn, search_sig_idx, search_has_attr) =
+        extract_leading_fn_signature(search_lines, file_path)?;
+    let (replace_fn, _, _) = extract_leading_fn_signature(replace_lines, file_path)?;
+    if search_fn != replace_fn {
+        return None;
+    }
+
+    let mut spans = crate::syntax::find_ast_function_spans(file_path, source, &search_fn);
+    if spans.is_empty() {
+        return None;
+    }
+
+    let search_sig_line = search_lines[search_sig_idx];
+    if spans.len() > 1 {
+        let search_indent = search_sig_line.len() - search_sig_line.trim_start().len();
+        let filtered: Vec<_> = spans
+            .iter()
+            .filter(|sp| {
+                let disk_sig = src_lines
+                    .get(sp.signature_start_line)
+                    .copied()
+                    .unwrap_or("");
+                let disk_indent = disk_sig.len() - disk_sig.trim_start().len();
+                disk_indent == search_indent
+                    && normalized_line_similarity(disk_sig, search_sig_line) >= 0.86
+            })
+            .cloned()
+            .collect();
+        if filtered.len() == 1 {
+            spans = filtered;
+        } else {
+            return None;
+        }
+    }
+
+    let span = &spans[0];
+    let disk_sig = src_lines.get(span.signature_start_line).copied()?;
+    if normalized_line_similarity(disk_sig, search_sig_line) < 0.80 {
+        return None;
+    }
+
+    let orig_start = if search_has_attr {
+        span.start_line
+    } else {
+        span.signature_start_line
+    };
+    let orig_end = span.end_line;
+    if orig_end < orig_start || orig_end >= src_lines.len() {
+        return None;
+    }
+    let disk_window = &src_lines[orig_start..=orig_end];
+    if disk_window.len() < 3 {
+        return None;
+    }
+
+    // Completeness Gate: ensure `SEARCH` & `REPLACE` target the ENTIRE function body rather than
+    // a 2-line top-of-function prefix (preventing accidental truncation of the bottom of a method!).
+    let disk_last = last_non_comment_code_line(disk_window, file_path)?;
+    let search_last = last_non_comment_code_line(search_lines, file_path)?;
+    let tail_matches = normalized_line_similarity(disk_last, search_last) >= 0.82;
+
+    let complete_body = if is_py {
+        let count_exec = |ls: &[&str]| -> usize {
+            let docs = find_python_multiline_docstrings(ls);
+            ls.iter()
+                .enumerate()
+                .filter(|(idx, l)| {
+                    let in_doc = docs
+                        .iter()
+                        .any(|d| *idx >= d.doc_open_idx && *idx <= d.doc_close_idx);
+                    !in_doc && !is_pure_comment_or_blank(l, file_path) && !is_elision_marker_line(l)
+                })
+                .count()
+        };
+        let disk_exec = count_exec(disk_window);
+        let search_exec = count_exec(search_lines);
+        let repl_exec = count_exec(replace_lines);
+        tail_matches
+            || (disk_exec >= 3
+                && search_exec.saturating_mul(5) >= disk_exec.saturating_mul(3)
+                && repl_exec >= 2)
+    } else {
+        let braces_balanced = |ls: &[&str]| -> bool {
+            let mut open = 0usize;
+            let mut close = 0usize;
+            for l in ls {
+                if is_pure_comment_or_blank(l, file_path) {
+                    continue;
+                }
+                for ch in l.chars() {
+                    if ch == '{' {
+                        open += 1;
+                    } else if ch == '}' {
+                        close += 1;
+                    }
+                }
+            }
+            open > 0 && open == close
+        };
+        (tail_matches && braces_balanced(replace_lines))
+            || (braces_balanced(search_lines) && braces_balanced(replace_lines))
+    };
+
+    if !complete_body {
+        return None;
+    }
+
+    let mut adjusted = reindent_replace_lines(disk_window, search_lines, replace_lines);
+
+    // Preserve multi-line Python docstrings on disk if omitted or abridged in `REPLACE`!
+    if is_py {
+        let disk_docs = find_python_multiline_docstrings(disk_window);
+        if let Some(dd) = disk_docs.first()
+            && dd.header_end_idx <= 10
+        {
+            let disk_doc_len = dd.doc_close_idx + 1 - dd.doc_open_idx;
+            let preserved: Vec<String> = disk_window[dd.doc_open_idx..=dd.doc_close_idx]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+            let adj_refs: Vec<&str> = adjusted.iter().map(String::as_str).collect();
+            let repl_docs = find_python_multiline_docstrings(&adj_refs);
+            if let Some(rd) = repl_docs.first() {
+                let repl_doc_len = rd.doc_close_idx + 1 - rd.doc_open_idx;
+                if repl_doc_len < disk_doc_len {
+                    adjusted.splice(rd.doc_open_idx..=rd.doc_close_idx, preserved);
+                }
+            } else {
+                let mut hdr_end_in_repl = None;
+                for (j, rline) in adj_refs.iter().enumerate().take(12) {
+                    let tr = rline.trim();
+                    if (tr.starts_with("def ")
+                        || tr.starts_with("async def ")
+                        || hdr_end_in_repl.is_some())
+                        && rline
+                            .split('#')
+                            .next()
+                            .unwrap_or("")
+                            .trim_end()
+                            .ends_with(':')
+                    {
+                        hdr_end_in_repl = Some(j);
+                        break;
+                    }
+                    if tr.starts_with("def ") || tr.starts_with("async def ") {
+                        hdr_end_in_repl = Some(j);
+                    }
+                }
+                if let Some(he) = hdr_end_in_repl {
+                    adjusted.splice((he + 1)..(he + 1), preserved);
+                }
+            }
+        }
+    }
+
+    let remove_len = orig_end + 1 - orig_start;
+    let candidate = splice_lines(
+        src_lines,
+        orig_start,
+        remove_len,
+        &adjusted,
+        trailing_newline,
+    );
+    if candidate != source && crate::syntax::validate_file_syntax(file_path, &candidate).is_empty()
+    {
         Some(candidate)
     } else {
         None

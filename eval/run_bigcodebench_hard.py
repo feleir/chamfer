@@ -303,6 +303,9 @@ def run_chamfer_exec_bcb(
     code_prompt: str,
     test_code: str,
     max_retries: int = 1,
+    routing_policy: str = "local-only",
+    hybrid_model: str = "",
+    no_smart_route: bool = False,
 ) -> tuple[str, bool, bool, dict]:
     with tempfile.TemporaryDirectory() as td:
         canon_td = os.path.realpath(td)
@@ -333,26 +336,37 @@ def run_chamfer_exec_bcb(
         t0 = time.time()
         receipt = {}
         model_arg = model_tag if "/" in model_tag else f"ollama/{model_tag}"
+        cmd = [
+            chamfer_bin,
+            "--repo",
+            canon_td,
+            "--routing-policy",
+            routing_policy,
+        ]
+        if hybrid_model.strip():
+            cmd.extend(["--hybrid-model", hybrid_model.strip()])
+        if no_smart_route:
+            cmd.append("--no-smart-route")
+        cmd.extend(
+            [
+                "exec",
+                "--stdin",
+                "--files",
+                "solution.py",
+                "--model",
+                model_arg,
+                "--verify-cmd",
+                verify_cmd,
+                "--max-retries",
+                str(max_retries),
+                "--apply",
+                "--output",
+                "json",
+            ]
+        )
         try:
             proc = subprocess.run(
-                [
-                    chamfer_bin,
-                    "--repo",
-                    canon_td,
-                    "exec",
-                    "--stdin",
-                    "--files",
-                    "solution.py",
-                    "--model",
-                    model_arg,
-                    "--verify-cmd",
-                    verify_cmd,
-                    "--max-retries",
-                    str(max_retries),
-                    "--apply",
-                    "--output",
-                    "json",
-                ],
+                cmd,
                 input=task_prompt,
                 env=dict(os.environ, CHAMFER_DISABLE_AUTO_DREAM="1"),
                 capture_output=True,
@@ -388,6 +402,8 @@ def run_chamfer_exec_bcb(
                 "total_tokens": in_tok + reason_tok + code_tok,
                 "retries_used": retries_used,
                 "elapsed_ms": elapsed_ms,
+                "cost_usd": float(receipt.get("cost_usd", 0.0)),
+                "cloud_equiv_usd": float(receipt.get("cloud_equiv_usd", 0.0)),
                 "winning_model": f"{receipt.get('provider', '')}/{receipt.get('model', '')}".strip("/"),
             },
         )
@@ -450,8 +466,14 @@ def summarize_bcb(name: str, rows: list[dict]) -> dict:
     tot_code = sum(r["code_output_tokens"] for r in rows)
     tot_tok = sum(r["total_tokens"] for r in rows)
     tot_ms = sum(r["elapsed_ms"] for r in rows)
+    tot_cost = sum(float(r.get("cost_usd", 0.0)) for r in rows)
     avg_cc = sum(r["quality"]["max_cc"] for r in rows) / n
     tot_warns = sum(r["quality"]["ruff_warnings"] for r in rows)
+    tier_wins: dict[str, int] = {}
+    for r in rows:
+        if r["pass_at_2"]:
+            wm = r.get("winning_model") or "unknown"
+            tier_wins[wm] = tier_wins.get(wm, 0) + 1
 
     return {
         "arm": name,
@@ -469,6 +491,8 @@ def summarize_bcb(name: str, rows: list[dict]) -> dict:
         "total_tokens": tot_tok,
         "avg_tokens_per_task": round(tot_tok / n, 1),
         "effective_tokens_per_solved": round(tot_tok / max(p2, 1), 1),
+        "total_cost_usd": round(tot_cost, 6),
+        "solved_by_tier": tier_wins,
         "total_wall_secs": round(tot_ms / 1000.0, 2),
         "samples": rows,
     }
@@ -483,6 +507,10 @@ def main() -> None:
     parser.add_argument("--proxy-bind", default="127.0.0.1:18791")
     parser.add_argument("--auto-serve", action="store_true")
     parser.add_argument("--use-exec", action="store_true", help="Use full `chamfer exec` v0.2 worktree & sandboxed UT pipeline")
+    parser.add_argument("--max-retries", type=int, default=1)
+    parser.add_argument("--routing-policy", default="local-only")
+    parser.add_argument("--hybrid-model", default="")
+    parser.add_argument("--no-smart-route", action="store_true")
     parser.add_argument("--out-json", default="eval/results/bigcodebench_hard_qwen35_9b.json")
     args = parser.parse_args()
 
@@ -550,15 +578,26 @@ def main() -> None:
 
             if args.use_exec:
                 final_code, p1_ok, p2_ok, stats = run_chamfer_exec_bcb(
-                    chamfer_bin, py_bin, args.model_tag, instruct, cprompt, test_src, max_retries=1
+                    chamfer_bin,
+                    py_bin,
+                    args.model_tag,
+                    instruct,
+                    cprompt,
+                    test_src,
+                    max_retries=args.max_retries,
+                    routing_policy=args.routing_policy,
+                    hybrid_model=args.hybrid_model,
+                    no_smart_route=args.no_smart_route,
                 )
                 final_q = score_python_quality(final_code, ruff_bin)
                 in_tok = stats["input_tokens"]
                 reason_tok = stats["reasoning_tokens"]
                 out_tok = stats["code_output_tokens"]
                 elapsed_ms = stats["elapsed_ms"]
+                cost_usd = stats.get("cost_usd", 0.0)
                 win_model = stats.get("winning_model", args.model_tag)
             else:
+                cost_usd = 0.0
                 # Chamfer Attempt 1 (Pass@1)
                 base_prompt = (
                     "Implement the complete Python solution satisfying all library, return-type, and edge-case requirements. "
@@ -614,6 +653,7 @@ def main() -> None:
                     "code_output_tokens": out_tok,
                     "total_tokens": in_tok + reason_tok + out_tok,
                     "elapsed_ms": elapsed_ms,
+                    "cost_usd": cost_usd,
                     "winning_model": win_model if args.use_exec else f"ollama/{args.model_tag}",
                 }
             )
@@ -630,8 +670,9 @@ def main() -> None:
             except Exception:
                 serve_proc.kill()
 
-    ch_full = summarize_bcb(f"Chamfer (ollama/{args.model_tag}, {len(chamfer_rows)} BigCodeBench-Hard tasks)", chamfer_rows)
-    ch_ab = summarize_bcb(f"Chamfer (ollama/{args.model_tag}, matched {len(raw_rows)}-task A/B)", chamfer_rows[: len(raw_rows)])
+    label_spec = args.model_tag if "/" in args.model_tag else f"ollama/{args.model_tag}"
+    ch_full = summarize_bcb(f"Chamfer ({label_spec}, {len(chamfer_rows)} BigCodeBench-Hard tasks)", chamfer_rows)
+    ch_ab = summarize_bcb(f"Chamfer ({label_spec}, matched {len(raw_rows)}-task A/B)", chamfer_rows[: len(raw_rows)])
     raw_ab = summarize_bcb(f"Raw Ollama ({args.model_tag}, {len(raw_rows)}-task A/B)", raw_rows)
 
     report = {

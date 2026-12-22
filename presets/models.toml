@@ -98,6 +98,30 @@ output_cost_per_1m_usd = 0.0
 
 # --- Local Apple Silicon vLLM-MLX Profiles (16 GB Unified Memory Tier — Qwen 3.5 Optimized) ---
 
+[models."vllm/chamfer-qwen3.5-4b-patch-v1"]
+provider = "vllm"
+model_name = "chamfer-qwen3.5-4b-patch-v1"
+preferred_edit_format = "search_replace"
+default_num_ctx = 16384
+temperature = 0.05
+supports_thinking = true
+default_thinking = false
+input_cost_per_1m_usd = 0.0
+cached_input_cost_per_1m_usd = 0.0
+output_cost_per_1m_usd = 0.0
+
+[models."vllm/chamfer-qwen3.5-4b-reasoner-v1"]
+provider = "vllm"
+model_name = "chamfer-qwen3.5-4b-reasoner-v1"
+preferred_edit_format = "search_replace"
+default_num_ctx = 16384
+temperature = 0.05
+supports_thinking = true
+default_thinking = false
+input_cost_per_1m_usd = 0.0
+cached_input_cost_per_1m_usd = 0.0
+output_cost_per_1m_usd = 0.0
+
 [models."vllm/mlx-community/Qwen3.5-4B-MLX-4bit"]
 provider = "vllm"
 model_name = "mlx-community/Qwen3.5-4B-MLX-4bit"
@@ -319,6 +343,30 @@ default_thinking = false
 input_cost_per_1m_usd = 0.10
 cached_input_cost_per_1m_usd = 0.025
 output_cost_per_1m_usd = 0.40
+
+[models."gemini/gemini-flash-lite-latest"]
+provider = "gemini"
+model_name = "gemini-flash-lite-latest"
+preferred_edit_format = "search_replace"
+default_num_ctx = 64000
+temperature = 0.1
+supports_thinking = true
+default_thinking = false
+input_cost_per_1m_usd = 0.10
+cached_input_cost_per_1m_usd = 0.025
+output_cost_per_1m_usd = 0.40
+
+[models."gemini/gemini-4-helium"]
+provider = "gemini"
+model_name = "gemini-4-helium"
+preferred_edit_format = "search_replace"
+default_num_ctx = 64000
+temperature = 0.1
+supports_thinking = true
+default_thinking = false
+input_cost_per_1m_usd = 0.30
+cached_input_cost_per_1m_usd = 0.075
+output_cost_per_1m_usd = 2.50
 
 [models."gemini/gemini-3-flash-preview"]
 provider = "gemini"

@@ -270,9 +270,9 @@ impl VllmMlxManager {
         let hw = probe_hardware();
         let mut opts =
             build_tuned_serve_options(&hf_model, auto_unload, self.embedding_override, &hw);
-        let serve_target = if let Some(opt_dir) = resolve_textonly_optimized_cache_dir(&hf_model) {
+        let serve_target = if let Some(opt_dir) = resolve_local_fused_or_textonly_dir(&hf_model) {
             on_progress(&format!(
-                "Using optimized text-only MLX checkpoint ({})",
+                "Using local 4-bit text-only MLX checkpoint ({})",
                 opt_dir.display()
             ));
             opts.served_model_alias = Some(hf_model.clone());
@@ -405,7 +405,14 @@ impl VllmMlxManager {
         let yaml_path = write_models_config_yaml(self.port, &hf_models, auto_unload, &hw)?;
         let opts =
             build_tuned_serve_options(&hf_models[0], auto_unload, self.embedding_override, &hw);
+        let cascade_cache_mb = if hw.total_ram_gb >= 24.0 { 1536 } else { 512 };
 
+        // CRITICAL APPLE SILICON MULTI-MODEL INVARIANT:
+        // Running two `BatchedEngine` background threads simultaneously inside one `vllm-mlx` process
+        // causes Metal `BatchGenerator` GPU stream collisions (`RuntimeError: There is no Stream(gpu, 10)`)
+        // and `SSDCacheTier` lock contention when alternating between `4B` and `9B`.
+        // Using `SimpleEngine` (`continuous_batching: false`) + `--prefix-trie-cache` gives fast
+        // prefix-cached sequential execution across co-resident `4B + 9B` models with zero background thread spin.
         let mut args = vec![
             "serve".to_string(),
             "--models-config".to_string(),
@@ -414,14 +421,29 @@ impl VllmMlxManager {
             "127.0.0.1".to_string(),
             "--port".to_string(),
             self.port.to_string(),
+            "--prefix-trie-cache".to_string(),
+            "--prefix-trie-cache-memory-mb".to_string(),
+            cascade_cache_mb.to_string(),
+            "--stream-interval".to_string(),
+            "4".to_string(),
         ];
+        if let Some(secs) = auto_unload {
+            args.push("--auto-unload-idle-seconds".to_string());
+            args.push(secs.to_string());
+        }
+        let any_qwen = hf_models.iter().any(|m| {
+            let l = m.to_ascii_lowercase();
+            l.contains("qwen3") || l.contains("qwen4")
+        });
+        if any_qwen {
+            args.push("--reasoning-parser".to_string());
+            args.push("qwen3".to_string());
+            args.push("--default-chat-template-kwargs".to_string());
+            args.push("{\"enable_thinking\": false}".to_string());
+        }
         if opts.enable_embedding && !opts.embedding_model.is_empty() {
             args.push("--embedding-model".to_string());
             args.push(opts.embedding_model.clone());
-        }
-        if let Some(ref ssd) = opts.ssd_cache_dir {
-            args.push("--ssd-cache-dir".to_string());
-            args.push(ssd.to_string_lossy().into_owned());
         }
         if opts.offline {
             args.push("--offline".to_string());
@@ -716,9 +738,17 @@ pub fn build_vllm_mlx_serve_args_with_options(
         "8".to_string(),
         "--chunked-prefill-tokens".to_string(),
         "2048".to_string(),
+        "--stream-interval".to_string(),
+        "4".to_string(),
         "--max-num-seqs".to_string(),
         opts.max_num_seqs.to_string(),
     ];
+    if opts.ssd_cache_dir.is_some()
+        && let Some(warm_p) = ensure_vllm_warm_prompts_file()
+    {
+        args.push("--warm-prompts".to_string());
+        args.push(warm_p.to_string_lossy().into_owned());
+    }
     if let Some(ref alias) = opts.served_model_alias {
         args.push("--served-model-name".to_string());
         args.push(alias.clone());
@@ -772,21 +802,57 @@ fn default_vllm_ssd_cache_dir() -> Option<PathBuf> {
     if dir.is_dir() { Some(dir) } else { None }
 }
 
-fn resolve_textonly_optimized_cache_dir(hf_model: &str) -> Option<PathBuf> {
+fn ensure_vllm_warm_prompts_file() -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    let dir = PathBuf::from(home).join(".cache/chamfer");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("vllm-warm-prompts.json");
+    if !path.is_file() {
+        let sr_sys = "You are Chamfer, a software coding agent editing files in this local workspace. Emit ONLY plain-text file edits—no prose, no JSON.\nIf a needed file is missing from context, emit ONLY: NEED_CONTEXT: <relative_path>\nFor each edit, write the relative file path on its own line followed immediately by:\n<<<<<<< SEARCH\n<only the 3-8 changed lines + 2 context lines; never full file>\n=======\n<replacement lines>\n>>>>>>> REPLACE";
+        let wf_sys = "You are Chamfer, a software coding agent editing files in this local workspace. Emit ONLY complete file blocks—no prose, no JSON.\nIf a needed file is missing from context, emit ONLY: NEED_CONTEXT: <relative_path>\nFor each modified or created file:\nFILE: <relative_path>\n```\n<full idiomatic file source>\n```";
+        let payload = serde_json::json!([
+            [{"role": "system", "content": sr_sys}, {"role": "user", "content": "FILE: a.py\n```\nx = 1\n```\nTASK: warm"}],
+            [{"role": "system", "content": wf_sys}, {"role": "user", "content": "FILE: a.py\n```\nx = 1\n```\nTASK: warm"}]
+        ]);
+        let _ = std::fs::write(&path, payload.to_string());
+    }
+    if path.is_file() { Some(path) } else { None }
+}
+
+pub fn is_valid_mlx_checkpoint_dir(dir: &Path) -> bool {
+    if !dir.join("config.json").is_file() {
+        return false;
+    }
+    if dir.join("model.safetensors").is_file() || dir.join("model.safetensors.index.json").is_file()
+    {
+        return true;
+    }
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".safetensors"))
+    })
+}
+
+/// Resolves either a custom fine-tuned MLX checkpoint (`~/.cache/chamfer/fused/<name>`)
+/// or a text-only stripped checkpoint (`~/.cache/chamfer/fused/textonly-<slug>`),
+/// supporting both single-shard (`4B`) and multi-shard (`9B`) `.safetensors` layouts.
+pub fn resolve_local_fused_or_textonly_dir(hf_model: &str) -> Option<PathBuf> {
     let clean = normalize_hf_model_id(hf_model);
-    if Path::new(&clean).exists() {
-        return None;
+    let direct = Path::new(&clean);
+    if direct.is_dir() && is_valid_mlx_checkpoint_dir(direct) {
+        return Some(direct.to_path_buf());
     }
     let home = std::env::var("HOME").ok()?;
+    let fused_root = PathBuf::from(home).join(".cache/chamfer/fused");
     let slug = clean.replace('/', "--").to_ascii_lowercase();
-    let dir = PathBuf::from(home)
-        .join(".cache/chamfer/fused")
-        .join(format!("textonly-{slug}"));
-    if dir.join("config.json").is_file() && dir.join("model.safetensors").is_file() {
-        Some(dir)
-    } else {
-        None
-    }
+    [
+        fused_root.join(&clean),
+        fused_root.join(&slug),
+        fused_root.join(format!("textonly-{slug}")),
+    ]
+    .into_iter()
+    .find(|cand| is_valid_mlx_checkpoint_dir(cand))
 }
 
 fn checkpoint_has_mtp_weights(hf_model: &str) -> bool {
@@ -822,7 +888,7 @@ fn checkpoint_has_mtp_weights(hf_model: &str) -> bool {
     lower.contains("mtp")
 }
 
-fn write_models_config_yaml(
+pub fn write_models_config_yaml(
     port: u16,
     hf_models: &[String],
     auto_unload: Option<u32>,
@@ -833,8 +899,8 @@ fn write_models_config_yaml(
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(format!("vllm-models-{port}.yaml"));
 
-    // On 16 GB M2: 8.8 GB weight residency budget lets 4B (3.0 GB) + 9B-MLX-4bit (5.57 GB) stay
-    // simultaneously resident, while 9B-OptiQ (7.65 GB) cleanly LRU-evicts 4B in <1.8s!
+    // On 16 GB M2: 8.8 GB weight residency budget lets text-only 4B (2.21 GB) + text-only 9B-MLX-4bit (4.75 GB)
+    // stay simultaneously resident (`2.55 + 5.10 = 7.65 GB <= 8.8 GB`), while 9B-OptiQ cleanly LRU-evicts in <1.8s!
     let budget_gb = if hw.total_ram_gb >= 30.0 {
         (hw.total_ram_gb * 0.62).max(18.0)
     } else if hw.total_ram_gb >= 15.0 {
@@ -844,26 +910,37 @@ fn write_models_config_yaml(
     };
     let unload_secs = auto_unload.unwrap_or(900);
     let mut yaml = format!(
-        "memory_budget_gb: {budget_gb:.1}\ndefault_model: {}\nauto_unload_idle_seconds: {unload_secs}\nengine_defaults:\n  continuous_batching: true\n  enable_prefix_cache: true\n  kv_cache_quantization: true\n  kv_cache_quantization_bits: 8\n  chunked_prefill_tokens: 2048\n  reasoning_parser: qwen3\nmodels:\n",
-        hf_models[0]
+        "manager:\n  memory_budget_gb: {budget_gb:.1}\n  idle_unload_seconds: {unload_secs}\n  contention_policy:\n    strategy: wait_then_preempt\n    wait_timeout_s: 30.0\nmodels:\n"
     );
-    for m in hf_models {
+    for (idx, m) in hf_models.iter().enumerate() {
         let lower = m.to_ascii_lowercase();
-        let (max_seqs, cache_mb) = if lower.contains("optiq") && hw.total_ram_gb < 22.0 {
-            (1, 512)
-        } else if lower.contains("9b") && hw.total_ram_gb < 22.0 {
-            (2, 512)
-        } else {
-            (3, 512)
-        };
-        let mtp_line = if checkpoint_has_mtp_weights(m) {
-            "    enable_mtp: true\n"
-        } else {
-            ""
-        };
+        let preload = idx == 0;
+        let (source_str, is_textonly_local, est_gb) =
+            if let Some(local_dir) = resolve_local_fused_or_textonly_dir(m) {
+                let bytes = compute_resolved_dir_bytes(&local_dir);
+                let gb = ((bytes as f64) / (1024.0_f64.powi(3)) + 0.35).max(1.2);
+                (local_dir.to_string_lossy().into_owned(), true, gb)
+            } else {
+                let fallback_gb = if lower.contains("optiq") {
+                    7.9
+                } else if lower.contains("9b") {
+                    5.8
+                } else if lower.contains("8b") {
+                    5.0
+                } else {
+                    3.1
+                };
+                (m.clone(), false, fallback_gb)
+            };
         yaml.push_str(&format!(
-            "  {m}:\n    max_num_seqs: {max_seqs}\n    cache_memory_mb: {cache_mb}\n{mtp_line}"
+            "  - name: \"{m}\"\n    path: \"{source_str}\"\n    preload: {preload}\n    continuous_batching: false\n    estimated_memory_gb: {est_gb:.2}\n"
         ));
+        if is_textonly_local {
+            yaml.push_str("    mllm: false\n");
+        }
+        if checkpoint_has_mtp_weights(m) {
+            yaml.push_str("    enable_mtp: true\n");
+        }
     }
     std::fs::write(&path, yaml)?;
     Ok(path)
@@ -936,6 +1013,33 @@ pub fn discover_mlx_models(custom_hf_hub_dir: Option<&Path>) -> Vec<VllmMlxCandi
                 cached_bytes: if bytes > 0 { Some(bytes) } else { None },
                 recommended_note: None,
             });
+        }
+    }
+
+    if let Some(home) = std::env::var("HOME")
+        .ok()
+        .filter(|_| custom_hf_hub_dir.is_none())
+    {
+        let fused_root = PathBuf::from(home).join(".cache/chamfer/fused");
+        if let Ok(entries) = std::fs::read_dir(fused_root) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("textonly-") || name.starts_with('.') {
+                    continue;
+                }
+                let p = entry.path();
+                if p.is_dir() && is_valid_mlx_checkpoint_dir(&p) {
+                    let bytes = compute_resolved_dir_bytes(&p);
+                    models.push(VllmMlxCandidateModel {
+                        hf_id: name,
+                        cached_bytes: if bytes > 0 { Some(bytes) } else { None },
+                        recommended_note: Some(
+                            "Chamfer fine-tuned 4-bit text-only MLX checkpoint (0ms LoRA overhead)"
+                                .into(),
+                        ),
+                    });
+                }
+            }
         }
     }
 

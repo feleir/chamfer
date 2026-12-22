@@ -2,6 +2,7 @@ pub mod cloud;
 pub mod hardware;
 pub mod ollama;
 pub mod pricing;
+pub mod smart_router;
 pub mod vllm_mlx;
 
 pub use cloud::{AnthropicProvider, GeminiProvider, MockLlmProvider, OpenAiCompatProvider};
@@ -12,11 +13,16 @@ pub use hardware::{
 };
 pub use ollama::{OllamaProvider, OllamaRunningModel};
 pub use pricing::{DefaultsConfig, ModelProfile, PricingRegistry};
+pub use smart_router::{
+    RoutingDecision, RoutingPolicy, SmartModelRouter, TaskRoutingSignals,
+    detect_configured_cloud_model, detect_midstream_repetition_loop, is_local_provider_spec,
+};
 pub use vllm_mlx::{
     DEFAULT_VLLM_EMBEDDING_MODEL, DEFAULT_VLLM_MLX_MODEL, DEFAULT_VLLM_MLX_PORT,
     VllmMlxCandidateModel, VllmMlxManager, VllmMlxServerStatus, VllmServeOptions,
     build_tuned_serve_options, build_vllm_mlx_serve_args, build_vllm_mlx_serve_args_with_options,
-    discover_mlx_models, find_vllm_mlx_binary, normalize_hf_model_id,
+    discover_mlx_models, find_vllm_mlx_binary, is_valid_mlx_checkpoint_dir, normalize_hf_model_id,
+    resolve_local_fused_or_textonly_dir, write_models_config_yaml,
 };
 
 use anyhow::{Context, Result};
@@ -306,5 +312,110 @@ mod tests {
         );
         assert_eq!(th, "Checking off-by-one boundary");
         assert!(clean.starts_with("src/lib.rs\n"));
+
+        // Verify `write_models_config_yaml` emits valid `vllm-mlx 0.6+` `manager:` + `models:` list schema
+        let yaml_p = write_models_config_yaml(
+            18999,
+            &[
+                "chamfer-qwen3.5-4b-patch-v1".to_string(),
+                "mlx-community/Qwen3.5-9B-MLX-4bit".to_string(),
+            ],
+            Some(600),
+            &m2_16gb,
+        )
+        .unwrap();
+        let yaml_txt = std::fs::read_to_string(&yaml_p).unwrap();
+        let _ = std::fs::remove_file(&yaml_p);
+        assert!(yaml_txt.contains("manager:\n  memory_budget_gb: 8.8"));
+        assert!(yaml_txt.contains("models:\n  - name: \"chamfer-qwen3.5-4b-patch-v1\""));
+        assert!(yaml_txt.contains("preload: true"));
+        assert!(yaml_txt.contains("- name: \"mlx-community/Qwen3.5-9B-MLX-4bit\""));
+        assert!(yaml_txt.contains("preload: false"));
+    }
+
+    #[test]
+    fn smart_3gate_router_skips_fast_tier_on_hard_tasks_and_escalates_hybrid_cloud_only_on_local_fail()
+     {
+        let router = SmartModelRouter::new(
+            RoutingPolicy::Hybrid,
+            false,
+            vec![
+                "vllm/chamfer-qwen3.5-4b-patch-v1".into(),
+                "vllm/mlx-community/Qwen3.5-9B-MLX-4bit".into(),
+            ],
+            Some("gemini/gemini-flash-latest".into()),
+        );
+
+        // 1) Simple surgical single-file Python edit -> Gate 1 selects fast Turn-0 patch specialist (`ThinkingMode::Off`)
+        let easy_sig = TaskRoutingSignals {
+            prompt_text: "Strip trailing hyphens in make_slug".into(),
+            repo_file_count: 12,
+            editable_file_count: 1,
+            target_total_loc: 80,
+            max_cyclomatic_complexity: 4,
+            primary_language: "py".into(),
+            turn_index: 0,
+            ..Default::default()
+        };
+        let d0 = router.select_for_turn(&easy_sig, false);
+        assert_eq!(d0.selected_model, "vllm/chamfer-qwen3.5-4b-patch-v1");
+        assert_eq!(d0.tier_index, 0);
+        assert!(!d0.is_cloud_burst);
+        assert_eq!(
+            d0.recommended_thinking,
+            Some(chamfer_core::ThinkingMode::Off)
+        );
+
+        // 2) Complex C-to-Safe-Rust migration or multi-library scientific puzzle -> Gate 1 skips 0-think tier directly to 9B!
+        let hard_sig = TaskRoutingSignals {
+            prompt_text: "LONG-HORIZON MIGRATION WAVE: Translate C alphametics backtracking solver into safe Rust".into(),
+            repo_file_count: 25,
+            editable_file_count: 2,
+            target_total_loc: 240,
+            max_cyclomatic_complexity: 14,
+            primary_language: "rs".into(),
+            turn_index: 0,
+            is_migration_wave: true,
+            ..Default::default()
+        };
+        let d_skip = router.select_for_turn(&hard_sig, false);
+        assert_eq!(
+            d_skip.selected_model,
+            "vllm/mlx-community/Qwen3.5-9B-MLX-4bit"
+        );
+        assert_eq!(d_skip.tier_role, "local-reasoner-skip-t0");
+        assert!(!d_skip.is_cloud_burst);
+
+        // 3) Gate 3: if Turn 0 already ran 9B (`fast_tier_already_skipped_on_turn0 = true`) and failed Seatbelt UTs,
+        //    Turn 1 bursts to Hybrid Cloud! Whereas in `--offline` mode, cloud burst is strictly blocked.
+        let mut fail_turn1 = hard_sig.clone();
+        fail_turn1.turn_index = 1;
+        fail_turn1.has_compiler_or_test_failure = true;
+        let d_burst = router.select_for_turn(&fail_turn1, true);
+        assert_eq!(d_burst.selected_model, "gemini/gemini-flash-latest");
+        assert!(d_burst.is_cloud_burst);
+
+        let airgapped_router = SmartModelRouter::new(
+            RoutingPolicy::Hybrid,
+            true,
+            vec![
+                "vllm/chamfer-qwen3.5-4b-patch-v1".into(),
+                "vllm/mlx-community/Qwen3.5-9B-MLX-4bit".into(),
+            ],
+            Some("gemini/gemini-flash-latest".into()),
+        );
+        let d_offline = airgapped_router.select_for_turn(&fail_turn1, true);
+        assert!(!d_offline.is_cloud_burst);
+        assert_eq!(
+            d_offline.selected_model,
+            "vllm/mlx-community/Qwen3.5-9B-MLX-4bit"
+        );
+
+        // 4) Gate 2 mid-stream repetition loop detector
+        let repeated = "    let x = compute_value(a, b);\n".repeat(30);
+        assert!(detect_midstream_repetition_loop(&repeated));
+        assert!(!detect_midstream_repetition_loop(
+            "pub fn ok() -> i32 {\n    42\n}\n"
+        ));
     }
 }

@@ -229,4 +229,38 @@ mod tests {
                 .contains("+        200")
         );
     }
+
+    #[test]
+    fn committed_worktree_snapshot_applies_to_working_folder_even_with_head_base_and_syncs_dirty_edits()
+     {
+        let repo_dir = init_temp_git_repo();
+        let mgr = WorktreeManager::discover(repo_dir.path(), None).unwrap();
+        let wt = mgr
+            .open_or_create_worktree("ws-live", "main", None, false)
+            .unwrap();
+        std::fs::write(
+            wt.path.join("src/lib.rs"),
+            "pub fn base_fn() -> i32 {\n    777\n}\n",
+        )
+        .unwrap();
+        // Pipeline commits snapshot inside worktree (moving worktree HEAD forward!)
+        mgr.commit_worktree_snapshot(&wt, "verified edit").unwrap();
+
+        // Regression test for `base_commit: "HEAD"` auto-apply bug: must STILL apply `777` onto `repo_root`!
+        let handle_with_head = WorktreeHandle {
+            base_commit: "HEAD".into(),
+            ..wt.clone()
+        };
+        let (applied, _backups) = mgr.apply_worktree_with_backup(&handle_with_head).unwrap();
+        assert_eq!(applied, vec!["src/lib.rs".to_string()]);
+        let on_disk = std::fs::read_to_string(repo_dir.path().join("src/lib.rs")).unwrap();
+        assert!(on_disk.contains("777"));
+
+        // Follow-up new worktree must inherit uncommitted `777` from `repo_root` instead of reverting to old `1`!
+        let wt_followup = mgr
+            .open_or_create_worktree("ws-live", "subagent-1", None, false)
+            .unwrap();
+        let sub_disk = std::fs::read_to_string(wt_followup.path.join("src/lib.rs")).unwrap();
+        assert!(sub_disk.contains("777"));
+    }
 }

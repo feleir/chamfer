@@ -1,7 +1,7 @@
 # Chamfer
 
 [![CI](https://github.com/feleir/chamfer/actions/workflows/ci.yml/badge.svg)](https://github.com/feleir/chamfer/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.4.1-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.5.0-blue.svg)](CHANGELOG.md)
 [![Rust 2024](https://img.shields.io/badge/rust-1.87%2B%20(2024)-orange.svg)](Cargo.toml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](LICENSE-MIT)
 
@@ -129,12 +129,13 @@ mkdir -p ~/.config/chamfer
 # Direct online generation (e.g. Google Gemini 3.8 Flash via `gemini-flash-latest`)
 ./target/release/chamfer run "Implement feature" --model gemini/gemini-flash-latest
 
-# Hybrid Local -> Cloud Cascade: local 9B tries Turn 0 ($0.00); escalates to Gemini/DeepSeek ONLY on failure!
-./target/release/chamfer exec \
-  --prompt "Fix edge case" \
-  --cascade ollama/qwen3.5:9b,gemini/gemini-flash-latest \
-  --verify-cmd "pytest -q" \
-  --output json
+# Hybrid Local -> Cloud Smart Router: local fine-tuned 4B tries Turn 0 ($0.00, ~20s); bursts to cloud ONLY on UT failure!
+./target/release/chamfer --routing-policy hybrid --hybrid-model gemini/gemini-3.1-flash-lite \
+  run "Fix edge case" --model vllm/chamfer-qwen3.5-4b-reasoner-v1
+
+# OpenAI-compatible 3-Gate Smart Routing Gateway (`"model": "auto"` + `/v1/chamfer/scorecard`)
+./target/release/chamfer --routing-policy hybrid --hybrid-model gemini/gemini-3.1-flash-lite \
+  serve --bind 127.0.0.1:8787 --model vllm/chamfer-qwen3.5-4b-reasoner-v1,vllm/mlx-community/Qwen3.5-9B-MLX-4bit
 ```
 
 Because Chamfer averages **~4.8k–12k tokens** and **~1.15 API requests per task**, an entire 25-task `BigCodeBench-Hard` or 12-repo `SWE-bench Verified` evaluation costs **`$0.00` on Free Tiers** or **`~$0.04–$0.07` total** on paid DeepSeek / Qwen3-Coder / Gemini Flash / GPT-4.1-mini APIs.
@@ -156,7 +157,9 @@ Because Chamfer averages **~4.8k–12k tokens** and **~1.15 API requests per tas
 
 See **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for full methodology, static code-quality scoring (`cargo clippy`, `ruff`, McCabe Cyclomatic Complexity), zero-overfitting fast development validation, multi-model local evaluations (`2.205 GB` text-only `vllm/mlx-community/Qwen3.5-4B-MLX-4bit` + co-served `bge-small-en-v1.5-4bit`, `ollama/qwen3.5:4b → qwen3.5:9b` Speculative Cascade, `ollama/qwen3.5:9b`, Xiaomi `ollama/mimo-v2.6:9b`, Google `ollama/gemma4:e4b`, and Raw Ollama), comparisons against **published leaderboards & SWE-bench harness token studies**, and Chamfer's **`v0.1 → v0.2 → v0.3 → v0.4` benchmark-driven upgrades**:
 
-- **RepoMap + AST Span Slicing (`chamfer bench repomap`):** **`100%` (`4/4`) Top-1 localization** and **`-82.2%` input token reduction** (`4,085` vs. `22,963` tokens; up to `-90.4%` on `ledger.rs`) across Chamfer's 60-file, 870-symbol (`305,895`-token) workspace at `0` LLM token cost.
+- **RepoMap + AST Span Slicing (`chamfer bench repomap`):** **`100%` (`4/4`) Top-1 localization** and **`-86.83%` input token reduction** (`3,501` vs. `26,590` naive tokens) across Chamfer's Rust workspace at `0` LLM token cost.
+- **3-Gate Verification-Gated Hybrid Routing (`--routing-policy hybrid`, `vllm/chamfer-qwen3.5-4b-reasoner-v1 → gemini/gemini-3.1-flash-lite` on UT failure):** Reached **`83.3%` (`5/6`, `96.9/100` code quality in `268s`) on `Aider Polyglot`**, **`48.0%` (`12/25`: `58%` of wins solved 100% locally at `$0.00`, `$0.033` total cloud cost in `1,137s`) on `BigCodeBench-Hard`**, and **`33.3%` (`2/6`: `django__django-17084` & `sympy__sympy-24539` for `$0.031` total) on blind `SWE-bench Verified`**—while co-resident local `4B → 9B` compressed `SWE-bench` context by **`-85.2%` (`13,061` avg tok/issue)**.
+- **44× Faster On-Device Apple M2 QLoRA + ORPO (`presets/chamfer_mlx_tuner.py`):** Trained two benchmark-disjoint compiler/UT-verified `Qwen3.5-4B` specialists locally in **`5.57–6.00 GB` peak Metal RAM (`0` swap, `0.0` anchor KL forgetting)**: zero-think `chamfer-qwen3.5-4b-patch-v1` unlocked `4B`'s first `Aider Polyglot` solve (`0% → 16.7%`, `-25.6%` faster), while `<think>`-preserved `chamfer-qwen3.5-4b-reasoner-v1` recovered **`+16.0 pts` on `BigCodeBench-Hard` (`24% → 40%`)** and **`+33.3 pts` on Offline Dreaming A/B (`0% → 33.3%` first-shot)**.
 - **`BigCodeBench-Hard v0.1.4` (`eval/run_bigcodebench_hard.py --use-exec`):** **`40.0%` Pass@1 (`10/25`) / `44.0%` Pass@2 (`11/25`) in `2.25×` less time (`-55.6%` wall-clock) on `2.205 GB` text-only 4-bit `vllm/mlx-community/Qwen3.5-4B-MLX-4bit`** (up from `24.0%` / `36.0%` in `v0.3`!), and **`52.0%` Pass@2 (`13/25`) with `--cascade ollama/qwen3.5:4b,ollama/qwen3.5:9b`** (`$0.00` offline)—meaning a **`2.21 GB` 4-bit local model beats `ollama/qwen3.5:9b` (`40.0%`), `Qwen2.5-Coder-32B` (`30.8%`), `GPT-4o` (`~31%`), `DeepSeek-V3` (`34.5%`), and `Claude 3.7 Sonnet` (`35.8%`) on first-shot `Pass@1`**.
 - **`SWE-bench Verified` (`django` & `sympy` 1,500–2,500+ file repos, zero file hints):** **`16.67%` (`2/12`) blind issues resolved on BOTH `7.64 GB` `ollama/qwen3.5:9b` AND `2.205 GB` 4-bit `vllm/mlx-community/Qwen3.5-4B-MLX-4bit` (`2.0×` jump from `8.33%` in `v0.3`!)**, resolving **`4` distinct blind issues** across `v0.2`–`v0.4` (**`django__django-17084`**, **`sympy__sympy-24213`**, **`sympy__sympy-24539`**, and **`sympy__sympy-23950`** in **`5,278` tok / `42.5s`**!) at **`83×–250×` fewer tokens/issue** than `Claude Code` (`1M–3M+`) and `OpenHands` (`1M–2.5M`).
 - **`Aider Polyglot` (`Rust` + `Python`, `chamfer bench polyglot`):** Local `qwen3.5` achieved **`16.7%` Pass@1 / `33.3%` Pass@2** (`100.0 / 100` quality, `25.6%` MLX KV-cache reuse at `$0.00`), while online **Google `gemini-3.8-flash` (`gemini/gemini-flash-latest`, `$0.00` AI Studio Free Tier)** jumped from **`66.7%` Pass@1 → `83.3%` (`5/6`) Pass@2** (**`100.0%` [`3/3`] on Rust**, rescuing `rust::alphametics` via Chamfer's sandboxed `cargo test` repair turn and solving `python::book-store` single-shot in **`5,528` avg tokens / `~1.15` API requests per task**).
@@ -187,7 +190,7 @@ chmod +x eval/lm_eval/run_lm_eval_ab.sh
 - **[docs/BENCHMARKS.md](docs/BENCHMARKS.md):** Full `v0.1 → v0.2 → v0.3 → v0.4` benchmark tables, static code quality scoring, and external leaderboard & SWE-bench harness token comparisons.
 - **[CONTRIBUTING.md](CONTRIBUTING.md):** Zero-Prompt-Bloat & Zero-Overfitting engineering invariants, local dev checks, and extension seams.
 - **[SECURITY.md](SECURITY.md):** macOS Seatbelt / Linux Landlock defense-in-depth boundaries and private vulnerability reporting.
-- **[CHANGELOG.md](CHANGELOG.md):** Semantic release history (`v0.1.0` → `v0.4.1`).
+- **[CHANGELOG.md](CHANGELOG.md):** Semantic release history (`v0.1.0` → `v0.5.0`).
 
 ## License
 

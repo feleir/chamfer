@@ -3,6 +3,23 @@
 All notable changes to **Chamfer** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-22
+
+### Added
+- **3-Gate Rust Smart Model Router, Hybrid Local-to-Cloud Burst Policy & `"model": "auto"` Gateway (`chamfer-llm`, `chamfer-swarm`, `chamfer-cli`):**
+  - Added sub-millisecond deterministic 3-Gate model routing (`crates/chamfer-llm/src/smart_router.rs`) supporting `--routing-policy local-only` (`$0.00` default), `--routing-policy hybrid` (`--hybrid-model <provider/model>`), and `--routing-policy auto`: **Gate 1** scores AST/codebase/diagnostic complexity in `< 0.1 ms`, **Gate 2** aborts degenerate n-gram repetition loops mid-stream, and **Gate 3** escalates across local tiers (`4B → 9B`) and bursts to cloud *only* when `0-ms` Tree-sitter AST or kernel-sandboxed unit tests fail.
+  - Upgraded `chamfer serve` into an OpenAI-compatible Smart Routing & Hybrid Cloud-Burst Gateway exposing `"model": "auto"` on `/v1/chat/completions` and live per-tier telemetry on `/v1/chamfer/scorecard`.
+  - Validated `Hybrid` (`vllm/chamfer-qwen3.5-4b-reasoner-v1 → gemini/gemini-3.1-flash-lite` on UT failure) at **`83.3%` (`5/6`, `96.9/100` code quality in `268s`) on `Aider Polyglot`**, **`48.0%` (`12/25`: `7` solved locally at `$0.00` + `5` cloud-rescued for `$0.033` total in `1,137s`) on `BigCodeBench-Hard`**, and **`33.3%` (`2/6`: `django__django-17084` & `sympy__sympy-24539` for `$0.031` total) on `SWE-bench Verified`**.
+- **44× Faster Apple M2 Metal SIMD `GatedDeltaNet` QLoRA + ORPO Engine & Dual `4B` Specialists (`presets/chamfer_mlx_tuner.py`, `eval/build_chamfer_ft_dataset.py`):**
+  - Routed `Qwen3.5` `GatedDeltaNet` linear-attention recurrence through its native Metal SIMD kernel during LoRA backpropagation while sequentializing `chosen`/`rejected` ORPO passes via multivariable scalar chain rule (`5.57–6.00 GB` peak Metal RAM on `16 GB` M2, `0` swap, `180` compiler/unittest-verified benchmark-disjoint contrastive pairs).
+  - Uncovered and fixed the **Qwen 3.5 hybrid `<think>` chat-template prompt-masking invariant** (`enable_thinking=False` on fast-patch rows so `<think>\n\n</think>\n\n` stays inside the masked prompt + explicit `<think>...</think>` traces on repair/migration/multi-rule rows): `chamfer-qwen3.5-4b-patch-v1` unlocked `4B`'s first `Aider Polyglot` solve (`0% → 16.7%`, `-25.6%` faster), while `<think>`-preserved `chamfer-qwen3.5-4b-reasoner-v1` recovered **`+16.0 pts` on `BigCodeBench-Hard` (`24.0% → 40.0%`, `-42.3%` eff. tok/solved)** and **`+33.3 pts` on Offline Dreaming A/B (`0% → 33.3%` first-shot)**.
+- **Tier 3.9 Tree-Sitter AST Symbol-Replacement Fallback, Proportional Re-Slicing & Co-Resident `4B ↔ 9B` `vllm-mlx` Cascade (`chamfer-patch`, `chamfer-context`, `chamfer-llm`):**
+  - Added Tier 3.9 Tree-sitter function/method AST span replacement in `formats.rs` (preserving outer indentation and docstrings while blocking truncated fragments), proportional token-exact single-file re-slicing (`-86.83%` RepoMap token savings at `100%` Top-1 hit rate), and `>= 120`-file Turn-0 prefill compression (`-85.2%` tokens/issue on `SWE-bench Verified`: `88,437 → 13,061` tok).
+  - Added multi-shard `9B` text-only vision-tower stripping (`-878 MB` in `5.94s` -> `4.69 GB`) and `SimpleEngine` + `--prefix-trie-cache` co-resident `4B ↔ 9B` `--models-config` serving (`< 0.5s` tier switching in `16 GB` RAM without dual-`BatchedEngine` Metal GPU stream contention).
+
+### Fixed
+- **Interactive & CLI Working-Tree Auto-Apply (`chamfer-vcs`, `chamfer-swarm`, `chamfer-cli`):** Fixed `base_commit == "HEAD"` snapshot diffing in `WorktreeManager` so committed worktree edits reliably auto-apply to the user's working directory (with undo backup and dirty working-tree pre-sync), expanded edit-verb & `@file`-pin intent routing so code requests never fall into read-only `FolderInquiry`, and defaulted `chamfer run` to apply verified changes (`--no-apply` to opt out).
+
 ## [0.4.1] - 2026-12-20
 
 ### Added

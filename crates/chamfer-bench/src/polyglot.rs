@@ -1,7 +1,7 @@
 use crate::quality::{CodeQualityMetrics, evaluate_code_quality};
 use anyhow::{Context, Result, bail};
 use chamfer_core::LedgerStore;
-use chamfer_llm::{PricingRegistry, ProviderRouter};
+use chamfer_llm::{PricingRegistry, ProviderRouter, RoutingPolicy, detect_configured_cloud_model};
 use chamfer_sandbox::NativeOsSandbox;
 use chamfer_swarm::{AgentRunRequest, CoordinatorBus, RuntimeDeps, run_single_agent_pipeline};
 use chamfer_vcs::WorktreeManager;
@@ -21,6 +21,9 @@ pub struct PolyglotBenchConfig {
     pub limit_per_language: usize,
     pub explicit_exercises: Vec<String>,
     pub max_retries: u32,
+    pub routing_policy: RoutingPolicy,
+    pub hybrid_model_spec: Option<String>,
+    pub enable_smart_gate1_skip: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -183,6 +186,22 @@ pub async fn run_polyglot_benchmark(
             });
         }
     }
+    let hybrid_cloud_tier = if cfg.routing_policy.allows_cloud_burst(false) {
+        cfg.hybrid_model_spec
+            .clone()
+            .or_else(detect_configured_cloud_model)
+            .and_then(|spec| {
+                router
+                    .resolve(&spec)
+                    .ok()
+                    .map(|provider| chamfer_swarm::CascadeTier {
+                        model_spec: spec,
+                        provider,
+                    })
+            })
+    } else {
+        None
+    };
     let sandbox = Arc::new(NativeOsSandbox::new());
 
     let venv_pytest = repo_canon.join("eval/.venv/bin/pytest");
@@ -245,6 +264,9 @@ pub async fn run_polyglot_benchmark(
                 &ex_dir,
                 &primary_spec,
                 &cascade_chain,
+                cfg.routing_policy,
+                hybrid_cloud_tier.clone(),
+                cfg.enable_smart_gate1_skip,
                 cfg.max_retries,
                 llm.clone(),
                 sandbox.clone(),
@@ -372,6 +394,9 @@ async fn evaluate_single_polyglot_exercise(
     ex_dir: &Path,
     model_spec: &str,
     cascade_chain: &[chamfer_swarm::CascadeTier],
+    routing_policy: RoutingPolicy,
+    hybrid_cloud_tier: Option<chamfer_swarm::CascadeTier>,
+    enable_smart_gate1_skip: bool,
     max_retries: u32,
     llm: Arc<dyn chamfer_core::LlmProvider>,
     sandbox: Arc<NativeOsSandbox>,
@@ -449,6 +474,9 @@ async fn evaluate_single_polyglot_exercise(
             role: "Polyglot Benchmark Coder".into(),
             model_spec: model_spec.to_string(),
             cascade_chain: cascade_chain.to_vec(),
+            routing_policy,
+            hybrid_cloud_tier,
+            enable_smart_gate1_skip,
             task_prompt: format!(
                 "Solve this {language} programming exercise by editing ONLY the implementation file(s): {}.\n\
 Do NOT modify test files.\n\nEXERCISE SPECIFICATION:\n{}",

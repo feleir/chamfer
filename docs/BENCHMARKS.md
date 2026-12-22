@@ -1,4 +1,4 @@
-# Chamfer Empirical Benchmark & Competitive Evaluation Suite (`v0.1` → `v0.2` → `v0.3` → `v0.4` Validated)
+# Chamfer Empirical Benchmark & Competitive Evaluation Suite (`v0.1` → `v0.5` Validated)
 
 This document details **Chamfer's** modern 2025–2026 multi-horizon evaluation methodology (excluding saturated legacy benchmarks such as `HumanEval`), controlled **`v0.1` → `v0.2` → `v0.3` → `v0.4` harness & local-model stack ablations**, zero-overfitting fast development validation, multi-model local evaluations (**`vllm/mlx-community/Qwen3.5-4B-MLX-4bit` (`2.205 GB` text-only `LLM` route + co-served `bge-small-en-v1.5-4bit`)**, **`ollama/qwen3.5:4b → qwen3.5:9b` Speculative Cascade**, **`ollama/qwen3.5:9b`**, Xiaomi **`ollama/mimo-v2.6:9b`**, Google **`ollama/gemma4:e4b`**, and **Raw Ollama**), and comparisons against **published leaderboards & SWE-bench harness token studies**.
 
@@ -72,6 +72,25 @@ Deep empirical forensics of `v0.3` wire logs (`/tmp/chamfer-vllm-mlx-8000.log`) 
    - **Measured Impact (`CRUST-Bench`, `5` C → Safe Rust repos on `4B` 4-bit):** Compile pass rose from **`0.0%` (`0/5`) → `20.0%` (`1/5`, `leftpad` `compile=true` + `0 unsafe`)**, `libbeaufort` solved `1/4` modules (up from `0/3`), and Clippy warnings dropped **`-49.2%`** (`65` → `33`).
 6. **Pass-4 On-Device Apple Silicon MLX `GatedDeltaNet`-Chunked QLoRA + ORPO Weight Consolidation & Tier-A Packaging** ([lora.rs](file:///Users/feleir/workspace/harness/crates/chamfer-dream/src/lora.rs), [chamfer_mlx_tuner.py](file:///Users/feleir/workspace/harness/presets/chamfer_mlx_tuner.py)):
    - Verified live on `16 GB` Apple M2 at **`4.415 GB` peak Metal RAM** (`chunked_gated_delta: true`, `0.0` nats anchor KL drift, `0.0019` max relative Frobenius norm, `14.54 MB` adapter) vs. `13.85 GB` swap thrashing on stock `mlx_lm`, with `< 5s` `chamfer dream revert` rollback.
+
+### 2.4 `v0.5.0` Head-to-Head Evaluation: Local QLoRA+ORPO Specialists vs. `4B → 9B` Local Cascade vs. Verification-Gated Hybrid (`16 GB` Apple M2)
+
+In `v0.5.0`, we built a `180`-pair compiler/unittest-verified benchmark-disjoint ORPO dataset (`88` Python + `82` `rustc --test` + `10` `NEED_CONTEXT:`, `0` benchmark leakage), accelerated Apple Silicon `GatedDeltaNet` QLoRA+ORPO training `44×` via native Metal SIMD recurrence + scalar-chain-rule sequential ORPO (`5.57–6.00 GB` peak Metal RAM, `0.0` anchor KL forgetting), added Tier 3.9 Tree-sitter AST symbol replacement + `-86.83%` proportional RepoMap slicing, and evaluated all four routing/model architectures head-to-head:
+
+| Benchmark | Stock `Qwen3.5-4B` (`v0.4`, `$0`) | `4B-patch-v1` (Zero-Think ORPO, `$0`) | `4B-reasoner-v1` (`<think>` ORPO, **Opt 2**, `$0`) | `4B → 9B` Local Smart Cascade (**Opt 1+2**, `$0`) | **Hybrid `4B → Gemini 3.1 Flash-Lite` (Opt 1+4)** |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **RepoMap + AST Slicer** (`4` queries) | `100%` Top-1 (`-82.2%` tok) | **`100%` Top-1 (`-86.83%` tok)** | **`100%` Top-1 (`-86.83%` tok)** | **`100%` Top-1 (`-86.83%` tok)** | **`100%` Top-1 (`-86.83%` tok)** |
+| **Aider Polyglot** (`6` tasks: `3` Py + `3` Rust) | `0.0%` (`0/6`) · `883s` | **`16.7%` (`1/6`, `100/100` qual)** · **`657s` (`-25.6%`)** | `0.0%` (`0/6`) · `898s` | `0.0%` (`0/6`, `4/6` zero-lint) · `1,428s` | **`83.3%` (`5/6`, `96.9/100` qual) · `268s` (`2.9×` faster than pure cloud!)** |
+| **BigCodeBench-Hard** (`25` multi-lib tasks) | `44.0%` (`11/25`) · `1,492s` | `24.0%` (`6/25`, `0` `<think>`) · `2,208s` | **`40.0%` (`10/25`, `+16 pts` vs `patch-v1`)** · `1,771s` | `36.0%` (`9/25`: `7` `4B` + `2` `9B`) · `3,364s` | **`48.0%` (`12/25`: `7` local `$0` + `5` cloud) · `1,137s` (`3×` faster) · `$0.033` total** |
+| **SWE-bench Verified** (`6` blind `django`/`sympy` issues) | `0.0%` · `88,437` tok/issue | `0.0%` · `21,126` tok/issue (`-76.1%`) | — | `0.0%` (`16.7%` loc) · **`13,061` tok/issue (`-85.2%`)** | **`33.3%` (`2/6`: `django-17084`, `sympy-24539`) · `753s` · `$0.031` total** |
+| **Offline Dreaming A/B** (`H1..H3` held-out) | **`+33.3%`** (`0% → 33.3%`) | `0.0%` (`73`-tok rules, `0` `<think>`) | **`+33.3%` (`0% → 33.3%` first-shot in `17s`)** | — | — |
+| **Subagent Autonomy** (`5` blind scenarios) | **`100.0%` (`5/5`)** · `22.8s` | **`100.0%` (`5/5`)** · `25.7s` | **`100.0%` (`5/5`)** | — | — |
+| **CRUST-Bench** (`C → Safe Rust`) | `0%` UT (`33` warns) | `0%` UT (**`27` warns**, `CircularBuffer` `0`) | `0%` UT (`32` warns) | `0%` UT (`1/4` `libbeaufort` compiling, `bitset` `2` warns, `CircularBuffer` `0`) | — |
+
+**Key `v0.5.0` Empirical Findings:**
+1. **Qwen 3.5 Hybrid `<think>` Chat-Template Prompt-Masking Discovery:** Training on code-only responses without passing `enable_thinking=False` left `\n</think>` unmasked in `patch-v1`, teaching it to suppress Turn-1 reasoning (`BigCodeBench-Hard` `44% → 24%`) while making it a faster Turn-0 surgical patcher (`Aider Polyglot` `0% → 16.7%`). Masking `<think>\n\n</think>\n\n` cleanly + adding `110` concise `<think>...</think>` traces in `reasoner-v1` (`0.5414 → 0.1320` loss, `-75.6%`) immediately restored **`+16.0 pts` on `BigCodeBench-Hard` (`40.0%`)** and **`+33.3 pts` on Offline Dreaming A/B**.
+2. **Co-Resident Multi-Model Apple Silicon `vllm-mlx` Contention Fix:** Running two `BatchedEngine` background threads concurrently inside one `vllm-mlx` process deadlocks Metal `BatchGenerator` GPU streams (`Stream(gpu, 10)`). Configuring `--models-config` cascades with `SimpleEngine` (`continuous_batching: false`) + `--prefix-trie-cache` enabled `< 0.5s` co-resident `4B ↔ 9B` switching inside `~7.6 GB` Unified Memory with `0` swap.
+3. **Verification-Gated Hybrid Routing Is Pareto-Optimal on `16 GB` Hardware:** Letting full-speed `BatchedEngine` `4B-reasoner-v1` handle Turn 0 locally (`$0.00`, `16–25s`, solving `58%` of `BigCodeBench-Hard` wins locally) and bursting *only* deterministic UT failures to `gemini/gemini-3.1-flash-lite` achieved **`83.3%` on Aider Polyglot** (`96.9/100` quality vs. `81.8` pure cloud, `2.9×` faster), **`48.0%` on BigCodeBench-Hard for `$0.033` total**, and **`33.3%` on blind SWE-bench Verified for `$0.031` total**.
 
 ---
 

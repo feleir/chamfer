@@ -288,7 +288,25 @@ pub async fn run_checkpointed_migration(
     model_spec: &str,
     max_retries_per_step: u32,
 ) -> Result<MigrationOutcome> {
-    let llm = router.resolve(model_spec)?;
+    let specs: Vec<String> = model_spec
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let primary_model_spec = specs
+        .first()
+        .cloned()
+        .unwrap_or_else(|| model_spec.to_string());
+    let llm = router.resolve(&primary_model_spec)?;
+    let mut cascade_chain = Vec::new();
+    if specs.len() > 1 {
+        for sp in &specs {
+            cascade_chain.push(crate::pipeline::CascadeTier {
+                model_spec: sp.clone(),
+                provider: router.resolve(sp)?,
+            });
+        }
+    }
     let repo_root = deps.worktrees.repo_root();
 
     // Resume from existing checkpoint if present
@@ -452,7 +470,8 @@ Implement the complete `{target_file}` module cleanly.",
                 session_id: step_session,
                 agent_id: step_id.clone(),
                 role: format!("Migration Wave {}/{}", idx + 1, total_steps),
-                model_spec: model_spec.to_string(),
+                model_spec: primary_model_spec.clone(),
+                cascade_chain: cascade_chain.clone(),
                 task_prompt: step_prompt,
                 spec: step_spec,
                 explicit_files: vec![target_file.clone()],

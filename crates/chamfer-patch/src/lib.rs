@@ -8,9 +8,9 @@ pub use formats::{
     stage_selected_unified_hunks, system_contract_for, system_contract_for_turn,
 };
 pub use syntax::{
-    StaticCodeMetrics, SyntaxDiagnostic, ast_normalized_fingerprint, compute_static_code_metrics,
-    extract_public_interface_signatures, graft_missing_rust_skeleton_methods, validate_file_syntax,
-    verify_public_signatures_preserved,
+    AstFunctionSpan, StaticCodeMetrics, SyntaxDiagnostic, ast_normalized_fingerprint,
+    compute_static_code_metrics, extract_public_interface_signatures, find_ast_function_spans,
+    graft_missing_rust_skeleton_methods, validate_file_syntax, verify_public_signatures_preserved,
 };
 
 #[cfg(test)]
@@ -249,6 +249,42 @@ class BigService:
         ];
         let rescued = stage_operations_on_worktree(dir.path(), &multi_ops).unwrap();
         assert!(rescued.modified_files["rings.py"].contains("return 1"));
+    }
+
+    #[test]
+    fn tier39_treesitter_ast_symbol_replacement_rescues_drifted_methods_and_blocks_partial_truncation()
+     {
+        let mut big_py = String::from(
+            "class Expr:\n    def keep_before(self):\n        return 7\n\n    def _eval_power(self, expt):\n        \"\"\"Doc line 1\n",
+        );
+        for i in 2..=18 {
+            big_py.push_str(&format!("        Doc line {i}\n"));
+        }
+        big_py.push_str(
+            "        \"\"\"\n        base = self.base\n        old_mid_1 = base + 1\n        old_mid_2 = old_mid_1 * 2\n        old_mid_3 = old_mid_2 - 3\n        return old_mid_3\n\n    def keep_after(self):\n        return 9\n",
+        );
+
+        // SEARCH misquoted/omitted middle lines & docstring (so Tiers 1..3.8 miss), while replacing the full method
+        let py_patch = "sympy/core/power.py\n<<<<<<< SEARCH\n    def _eval_power(self, expt):\n        base = self.base\n        drifted_line = 999\n        return old_mid_3\n=======\n    def _eval_power(self, expt):\n        if expt == 0:\n            return 1\n        return self.base ** expt\n>>>>>>> REPLACE\n";
+        let ops = parse_edits(py_patch, EditFormatKind::SearchReplace, None).unwrap();
+        let patched_py = apply_operation_to_buffer(Some(&big_py), &ops[0]).unwrap();
+        assert!(patched_py.contains("if expt == 0:"));
+        assert!(patched_py.contains("Doc line 16"));
+        assert!(patched_py.contains("def keep_before(self):"));
+        assert!(patched_py.contains("def keep_after(self):"));
+
+        // Safety gate: a partial 2-line prefix SEARCH with drifted 2nd line MUST NOT truncate the bottom of `_eval_power`!
+        let partial_bad = "sympy/core/power.py\n<<<<<<< SEARCH\n    def _eval_power(self, expt):\n        totally_wrong_first_line = 123\n=======\n    def _eval_power(self, expt):\n        totally_wrong_first_line = 456\n>>>>>>> REPLACE\n";
+        let bad_ops = parse_edits(partial_bad, EditFormatKind::SearchReplace, None).unwrap();
+        assert!(apply_operation_to_buffer(Some(&big_py), &bad_ops[0]).is_err());
+
+        // Rust impl method symbol replacement with drifted middle lines
+        let rs_src = "struct Engine;\n\nimpl Engine {\n    pub fn helper(&self) -> i32 {\n        1\n    }\n\n    pub fn transform(&self, x: i32) -> i32 {\n        let a = x + 1;\n        let b = a * 3;\n        let c = b - 5;\n        c\n    }\n}\n";
+        let rs_patch = "src/engine.rs\n<<<<<<< SEARCH\n    pub fn transform(&self, x: i32) -> i32 {\n        let drifted = 12345;\n        c\n    }\n=======\n    pub fn transform(&self, x: i32) -> i32 {\n        x.saturating_mul(4)\n    }\n>>>>>>> REPLACE\n";
+        let rs_ops = parse_edits(rs_patch, EditFormatKind::SearchReplace, None).unwrap();
+        let patched_rs = apply_operation_to_buffer(Some(rs_src), &rs_ops[0]).unwrap();
+        assert!(patched_rs.contains("x.saturating_mul(4)"));
+        assert!(patched_rs.contains("pub fn helper(&self) -> i32"));
     }
 
     proptest! {

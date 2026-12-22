@@ -480,3 +480,261 @@ pub fn graft_missing_rust_skeleton_methods(
         None
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AstFunctionSpan {
+    pub name: String,
+    pub enclosing_scope: Option<String>,
+    /// 0-based inclusive start line (including attached decorators / outer attributes).
+    pub start_line: usize,
+    /// 0-based inclusive start line of `def`/`fn` signature itself.
+    pub signature_start_line: usize,
+    /// 0-based inclusive end line of the function body.
+    pub end_line: usize,
+}
+
+/// Locates AST function/method spans (`function_definition` in Python, `function_item` in Rust)
+/// matching `target_fn_name` in 0 ms so full-method `SEARCH/REPLACE` blocks can splice deterministically
+/// even when middle lines in a 2,500-line file had minor elision or whitespace/line drift.
+pub fn find_ast_function_spans(
+    file_path: &str,
+    source: &str,
+    target_fn_name: &str,
+) -> Vec<AstFunctionSpan> {
+    if target_fn_name.is_empty() {
+        return Vec::new();
+    }
+    let ext = Path::new(file_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let lines: Vec<&str> = source.lines().collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let mut parser = Parser::new();
+    let mut out = Vec::new();
+    match ext.as_str() {
+        "py" | "pyi" => {
+            let lang = Language::from(tree_sitter_python::LANGUAGE);
+            if parser.set_language(&lang).is_err() {
+                return Vec::new();
+            }
+            let Some(tree) = parser.parse(source, None) else {
+                return Vec::new();
+            };
+            collect_python_fn_spans(
+                tree.root_node(),
+                source.as_bytes(),
+                &lines,
+                None,
+                target_fn_name,
+                &mut out,
+            );
+        }
+        "rs" => {
+            let lang = Language::from(tree_sitter_rust::LANGUAGE);
+            if parser.set_language(&lang).is_err() {
+                return Vec::new();
+            }
+            let Some(tree) = parser.parse(source, None) else {
+                return Vec::new();
+            };
+            collect_rust_fn_spans(
+                tree.root_node(),
+                source.as_bytes(),
+                &lines,
+                None,
+                target_fn_name,
+                &mut out,
+            );
+        }
+        _ => {}
+    }
+    out
+}
+
+fn node_inclusive_end_line(node: Node<'_>, lines: &[&str]) -> usize {
+    let pos = node.end_position();
+    let mut end = if pos.column == 0 && pos.row > node.start_position().row {
+        pos.row.saturating_sub(1)
+    } else {
+        pos.row
+    };
+    end = end.min(lines.len().saturating_sub(1));
+    while end > node.start_position().row && lines[end].trim().is_empty() {
+        end -= 1;
+    }
+    end
+}
+
+fn collect_python_fn_spans(
+    node: Node<'_>,
+    src: &[u8],
+    lines: &[&str],
+    enclosing_scope: Option<&str>,
+    target_fn_name: &str,
+    out: &mut Vec<AstFunctionSpan>,
+) {
+    match node.kind() {
+        "decorated_definition" => {
+            if let Some(defn) = node.child_by_field_name("definition") {
+                if defn.kind() == "function_definition" {
+                    if let Some(name_node) = defn.child_by_field_name("name")
+                        && let Ok(fn_name) = name_node.utf8_text(src)
+                        && fn_name == target_fn_name
+                    {
+                        out.push(AstFunctionSpan {
+                            name: fn_name.to_string(),
+                            enclosing_scope: enclosing_scope.map(str::to_string),
+                            start_line: node.start_position().row,
+                            signature_start_line: defn.start_position().row,
+                            end_line: node_inclusive_end_line(defn, lines),
+                        });
+                    }
+                    if let Some(body) = defn.child_by_field_name("body") {
+                        let mut cursor = body.walk();
+                        for child in body.children(&mut cursor) {
+                            collect_python_fn_spans(
+                                child,
+                                src,
+                                lines,
+                                enclosing_scope,
+                                target_fn_name,
+                                out,
+                            );
+                        }
+                    }
+                    return;
+                } else if defn.kind() == "class_definition" {
+                    collect_python_fn_spans(defn, src, lines, enclosing_scope, target_fn_name, out);
+                    return;
+                }
+            }
+        }
+        "function_definition" => {
+            if let Some(name_node) = node.child_by_field_name("name")
+                && let Ok(fn_name) = name_node.utf8_text(src)
+                && fn_name == target_fn_name
+            {
+                out.push(AstFunctionSpan {
+                    name: fn_name.to_string(),
+                    enclosing_scope: enclosing_scope.map(str::to_string),
+                    start_line: node.start_position().row,
+                    signature_start_line: node.start_position().row,
+                    end_line: node_inclusive_end_line(node, lines),
+                });
+            }
+            if let Some(body) = node.child_by_field_name("body") {
+                let mut cursor = body.walk();
+                for child in body.children(&mut cursor) {
+                    collect_python_fn_spans(
+                        child,
+                        src,
+                        lines,
+                        enclosing_scope,
+                        target_fn_name,
+                        out,
+                    );
+                }
+            }
+            return;
+        }
+        "class_definition" => {
+            let cls_name = node
+                .child_by_field_name("name")
+                .and_then(|n| n.utf8_text(src).ok())
+                .unwrap_or("");
+            let next_scope = match (enclosing_scope, cls_name.is_empty()) {
+                (_, true) => enclosing_scope.map(str::to_string),
+                (Some(prev), false) => Some(format!("{prev}.{cls_name}")),
+                (None, false) => Some(cls_name.to_string()),
+            };
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                collect_python_fn_spans(
+                    child,
+                    src,
+                    lines,
+                    next_scope.as_deref(),
+                    target_fn_name,
+                    out,
+                );
+            }
+            return;
+        }
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_python_fn_spans(child, src, lines, enclosing_scope, target_fn_name, out);
+    }
+}
+
+fn collect_rust_fn_spans(
+    node: Node<'_>,
+    src: &[u8],
+    lines: &[&str],
+    enclosing_scope: Option<&str>,
+    target_fn_name: &str,
+    out: &mut Vec<AstFunctionSpan>,
+) {
+    match node.kind() {
+        "function_item" => {
+            if let Some(name_node) = node.child_by_field_name("name")
+                && let Ok(fn_name) = name_node.utf8_text(src)
+                && fn_name == target_fn_name
+            {
+                let mut attr_start = node.start_position().row;
+                let mut prev = node.prev_sibling();
+                while let Some(p) = prev {
+                    if p.kind() == "attribute_item" {
+                        attr_start = p.start_position().row;
+                        prev = p.prev_sibling();
+                    } else {
+                        break;
+                    }
+                }
+                out.push(AstFunctionSpan {
+                    name: fn_name.to_string(),
+                    enclosing_scope: enclosing_scope.map(str::to_string),
+                    start_line: attr_start,
+                    signature_start_line: node.start_position().row,
+                    end_line: node_inclusive_end_line(node, lines),
+                });
+            }
+            return;
+        }
+        "impl_item" => {
+            let impl_ty = node
+                .child_by_field_name("type")
+                .and_then(|t| t.utf8_text(src).ok())
+                .unwrap_or("impl")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join("");
+            let next_scope = match enclosing_scope {
+                Some(prev) => format!("{prev}::{impl_ty}"),
+                None => impl_ty,
+            };
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                collect_rust_fn_spans(
+                    child,
+                    src,
+                    lines,
+                    Some(next_scope.as_str()),
+                    target_fn_name,
+                    out,
+                );
+            }
+            return;
+        }
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_rust_fn_spans(child, src, lines, enclosing_scope, target_fn_name, out);
+    }
+}

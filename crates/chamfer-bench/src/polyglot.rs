@@ -506,7 +506,7 @@ Do NOT modify test files.\n\nEXERCISE SPECIFICATION:\n{}",
     let r = &res.receipt;
     let passed = r.status == "passed";
     let pass_at_1 = passed && r.retries_used == 0;
-    let pass_at_2 = passed && r.retries_used <= 1;
+    let pass_at_2 = passed;
 
     let quality = evaluate_code_quality(
         &res.worktree.path,

@@ -584,20 +584,26 @@ impl LlmProvider for GeminiProvider {
             gen_cfg["responseMimeType"] = serde_json::json!("application/json");
             gen_cfg["responseJsonSchema"] = schema.clone();
         }
-        if think_budget == 0 && model_name.contains("2.5-flash") {
+        let supports_gemini_thinking_cfg = model_name.contains("2.5")
+            || model_name.contains("gemini-3")
+            || model_name.contains("gemini-4")
+            || model_name.contains("flash")
+            || model_name.contains("pro")
+            || model_name.contains("helium")
+            || model_name.contains("hydrogen")
+            || model_name.contains("latest");
+        if think_budget == 0 && supports_gemini_thinking_cfg {
             gen_cfg["thinkingConfig"] = serde_json::json!({ "thinkingBudget": 0 });
-        } else if think_budget > 0
-            && (model_name.contains("2.5")
-                || model_name.contains("gemini-3")
-                || model_name.contains("gemini-4")
-                || model_name.contains("latest"))
-        {
+            gen_cfg["maxOutputTokens"] = serde_json::json!(base_max_out.max(8192));
+        } else if think_budget > 0 && supports_gemini_thinking_cfg {
             gen_cfg["thinkingConfig"] = serde_json::json!({
                 "thinkingBudget": think_budget,
                 "includeThoughts": true
             });
+            // Reserve 16,384 total output tokens on Gemini 3/4 hybrid-thinking models so 5k+ thought traces
+            // never truncate the `SEARCH/REPLACE` patch right before emission!
             gen_cfg["maxOutputTokens"] =
-                serde_json::json!(base_max_out.saturating_add(think_budget).max(6144));
+                serde_json::json!(base_max_out.saturating_add(think_budget).max(16384));
         }
 
         let mut payload = serde_json::json!({

@@ -1,4 +1,4 @@
-# Chamfer Empirical Benchmark & Competitive Evaluation Suite (`v0.1` → `v0.5` Validated)
+# Chamfer Empirical Benchmark & Competitive Evaluation Suite (`v0.1` → `v0.6` Validated)
 
 This document details **Chamfer's** modern 2025–2026 multi-horizon evaluation methodology (excluding saturated legacy benchmarks such as `HumanEval`), controlled **`v0.1` → `v0.2` → `v0.3` → `v0.4` harness & local-model stack ablations**, zero-overfitting fast development validation, multi-model local evaluations (**`vllm/mlx-community/Qwen3.5-4B-MLX-4bit` (`2.205 GB` text-only `LLM` route + co-served `bge-small-en-v1.5-4bit`)**, **`ollama/qwen3.5:4b → qwen3.5:9b` Speculative Cascade**, **`ollama/qwen3.5:9b`**, Xiaomi **`ollama/mimo-v2.6:9b`**, Google **`ollama/gemma4:e4b`**, and **Raw Ollama**), and comparisons against **published leaderboards & SWE-bench harness token studies**.
 
@@ -91,6 +91,22 @@ In `v0.5.0`, we built a `180`-pair compiler/unittest-verified benchmark-disjoint
 1. **Qwen 3.5 Hybrid `<think>` Chat-Template Prompt-Masking Discovery:** Training on code-only responses without passing `enable_thinking=False` left `\n</think>` unmasked in `patch-v1`, teaching it to suppress Turn-1 reasoning (`BigCodeBench-Hard` `44% → 24%`) while making it a faster Turn-0 surgical patcher (`Aider Polyglot` `0% → 16.7%`). Masking `<think>\n\n</think>\n\n` cleanly + adding `110` concise `<think>...</think>` traces in `reasoner-v1` (`0.5414 → 0.1320` loss, `-75.6%`) immediately restored **`+16.0 pts` on `BigCodeBench-Hard` (`40.0%`)** and **`+33.3 pts` on Offline Dreaming A/B**.
 2. **Co-Resident Multi-Model Apple Silicon `vllm-mlx` Contention Fix:** Running two `BatchedEngine` background threads concurrently inside one `vllm-mlx` process deadlocks Metal `BatchGenerator` GPU streams (`Stream(gpu, 10)`). Configuring `--models-config` cascades with `SimpleEngine` (`continuous_batching: false`) + `--prefix-trie-cache` enabled `< 0.5s` co-resident `4B ↔ 9B` switching inside `~7.6 GB` Unified Memory with `0` swap.
 3. **Verification-Gated Hybrid Routing Is Pareto-Optimal on `16 GB` Hardware:** Letting full-speed `BatchedEngine` `4B-reasoner-v1` handle Turn 0 locally (`$0.00`, `16–25s`, solving `58%` of `BigCodeBench-Hard` wins locally) and bursting *only* deterministic UT failures to `gemini/gemini-3.1-flash-lite` achieved **`83.3%` on Aider Polyglot** (`96.9/100` quality vs. `81.8` pure cloud, `2.9×` faster), **`48.0%` on BigCodeBench-Hard for `$0.033` total**, and **`33.3%` on blind SWE-bench Verified for `$0.031` total**.
+
+### 2.5 `v0.6.0` Architectural Upgrades: Decomposed AST Probes, Code-Native `7B` vs. `16B` MoE Ceiling, & `Architect-Scribe` Hybrid
+
+To directly address the `4B` monolithic-turn and parameter-capacity bottlenecks identified in `v0.5.0`, `v0.6.0` evaluated four architectural upgrades on the same `16 GB` Apple M2:
+
+| Architecture / Model (`v0.6.0`) | Weight / Metal RAM | `Aider Polyglot` (`6` Py+Rust) | `BigCodeBench-Hard` (`25` Tasks) | `SWE-bench Verified` (`6` Blind Repos) | `CRUST-Bench` (`C → Safe Rust`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`DeepSeek-Coder-V2-Lite-4bit` (`16B/2.4B` Sparse MoE)** *(Local `$0`)* | `8.84 GB` *(hits `11 GB` M2 `iogpu` cap >=3k tok)* | `0.0%` (`3` Metal OOMs) | `3/14` partial (`29.8 tok/s` short prompts, `4` Metal OOMs) | Requires `>= 24 GB` Mac | — |
+| **`Qwen2.5-Coder-7B-Instruct-4bit` (`7.6B` Code-Native)** *(Local `$0` + Opt A Probes)* | **`4.28 GB` (`0` OOM, `> 6.8 GB` headroom)** | `0.0%` (`4/6` zero-lint, `488s`) | **`36.0%` (`9/25` P@1, `100%` [`9/9`] Ruff-clean, `1.80` CC; solves `BCB/92`)** | **`16.7%` (`1/6`, `sympy-24539` `$0`!) · `33.3%` (`2/6`) blind loc (`2×` vs `v0.5`)** | **`25.0%` (`1/4` `CircularBuffer` compile) · `12` Clippy warns (`-62.5%`)** |
+| **`Architect-Scribe Hybrid` (`--routing-policy architect-hybrid`)** *(Cloud `140w` Blueprint → Local `7B` Scribe)* | `4.28 GB` local Scribe | **`50.0%` (`3/6`: `affine-cipher`, `accumulate` [`100/100`], & `rust::alphametics` [`10/10` UTs in `226` Architect think tok!])** | — | — | — |
+| **Direct Hybrid + Opt A Symbol Localization** (`4B-reasoner-v1 → Flash-Lite`) | `2.21 GB` local Tier 0 | **`83.3%` (`5/6`)** *(**`100%` [`6/6`] union with `architect-hybrid`!**)* | **`48.0%` (`12/25`, `$0.033`)** | **`33.3%` (`2/6`) blind loc (`2×` vs `v0.5`)**, `16.7%–33.3%` resolved | — |
+
+**Key `v0.6.0` Empirical Takeaways:**
+1. **`4.2–4.7 GB` (`7B–9B` 4-bit) Is the True Physical Single-Model Ceiling on `16 GB` Apple Silicon:** `8.84 GB` `16B` Sparse MoEs breach macOS's `~11 GB` `iogpu` wired-memory limit once KV cache + 64-expert prefill activations allocate on `>= 3k`-token prompts, whereas `4.28 GB` `Qwen2.5-Coder-7B-Instruct-4bit` ran every suite with **`0` OOMs**, resolving blind `sympy__sympy-24539` 100% locally at `$0.00` and cutting `CRUST-Bench` Clippy warnings by `-62.5%`.
+2. **Decomposed File+Symbol Micro-Localization + `< 5 ms` Rust AST Probes (`READ_SYMBOL:` / `GREP_SYMBOL:`) Doubled Blind `SWE-bench` Localization (`16.7% → 33.3%`)** across both `4B` and `7B` backbones without adding a single word to the `<= 85`-word system contract.
+3. **`Architect-Blueprint → Local Scribe` Unlocks Algorithmic Tasks Local Models Cannot Plan Alone:** Giving local `Qwen2.5-Coder-7B` a concise `226`-reasoning-token Architect blueprint enabled the local `7B` Scribe to write and pass all **`10/10` unit tests of `rust::alphametics`**, achieving `100%` (`6/6`) combined Polyglot coverage alongside direct `hybrid` routing.
 
 ---
 

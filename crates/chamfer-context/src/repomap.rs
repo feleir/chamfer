@@ -9,6 +9,19 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use tree_sitter::{Language, Node, Parser};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AstProbeDirective {
+    /// Inspect an exact AST function/method/class span (`path/to/file.py::Symbol` or bare `Symbol`).
+    ReadSymbol {
+        file_hint: Option<String>,
+        symbol: String,
+    },
+    /// Pure-Rust `< 5 ms` lexical search across indexed source files returning `file:line (in Symbol)`.
+    GrepSymbol { pattern: String },
+    /// Expand a source file (up to bounded line budget).
+    NeedFile { rel_path: String },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SymbolDef {
     pub name: String,
@@ -497,7 +510,7 @@ impl RepoIndex {
             });
             let syms: Vec<&str> = sorted_defs
                 .into_iter()
-                .take(8)
+                .take(10)
                 .map(|d| d.name.as_str())
                 .collect();
             if syms.is_empty() {
@@ -537,6 +550,194 @@ impl RepoIndex {
             }
         }
         picked
+    }
+
+    /// Parses optional `TARGET_SYMBOLS: sym1, sym2` (or JSON `"target_symbols": [...]`) from
+    /// Stage-1 Micro-Localization so Stage-2 AST slicing focuses directly on the target function spans!
+    pub fn parse_localized_symbols(&self, raw_response: &str, max_symbols: usize) -> Vec<String> {
+        let mut syms = Vec::new();
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_response.trim())
+            && let Some(arr) = val.get("target_symbols").and_then(|v| v.as_array())
+        {
+            for item in arr.iter().take(max_symbols) {
+                if let Some(s) = item.as_str() {
+                    let clean = s.trim().trim_matches('`').to_string();
+                    if clean.len() >= 2 && !syms.contains(&clean) {
+                        syms.push(clean);
+                    }
+                }
+            }
+        }
+        for line in raw_response.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed
+                .strip_prefix("TARGET_SYMBOLS:")
+                .or_else(|| trimmed.strip_prefix("SYMBOLS:"))
+            {
+                for tok in rest.split([',', ' ', '\t', '`', '"', '\'']) {
+                    let clean = tok.trim();
+                    if clean.len() >= 2 && !syms.contains(&clean.to_string()) {
+                        syms.push(clean.to_string());
+                        if syms.len() >= max_symbols {
+                            return syms;
+                        }
+                    }
+                }
+            }
+        }
+        syms
+    }
+
+    /// Zero-bash deterministic Rust AST probe resolver (`< 5 ms`):
+    /// - `ReadSymbol`: extracts the exact Tree-sitter AST span `[start_line..=end_line]` of a function/method/class
+    ///   (even at line 2,400 of a large module!) and returns `(Some(file_path), snippet_block)`.
+    /// - `GrepSymbol`: scans indexed source files for `pattern`, returning top `file:line (in Symbol)` matches
+    ///   plus the highest-hit production file path so `target_files` promotes it automatically.
+    /// - `NeedFile`: reads a bounded excerpt of `rel_path`.
+    pub fn resolve_ast_probe(
+        &self,
+        root: &Path,
+        probe: &AstProbeDirective,
+    ) -> Option<(Option<String>, String)> {
+        match probe {
+            AstProbeDirective::ReadSymbol { file_hint, symbol } => {
+                let sym_tail = symbol
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(symbol)
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(symbol)
+                    .trim();
+                if sym_tail.is_empty() {
+                    return None;
+                }
+                let mut best_match: Option<(&str, &SymbolDef, u8)> = None;
+                for (rel, info) in &self.files {
+                    if let Some(hint) = file_hint
+                        && rel != hint
+                        && !rel.ends_with(hint)
+                    {
+                        continue;
+                    }
+                    for def in &info.definitions {
+                        let rank = if def.name == sym_tail || def.signature.contains(symbol) {
+                            3
+                        } else if def.name.eq_ignore_ascii_case(sym_tail) {
+                            2
+                        } else if def
+                            .name
+                            .to_ascii_lowercase()
+                            .contains(&sym_tail.to_ascii_lowercase())
+                        {
+                            1
+                        } else {
+                            0
+                        };
+                        if rank > 0
+                            && best_match
+                                .as_ref()
+                                .is_none_or(|(_, _, prev_r)| rank > *prev_r)
+                        {
+                            best_match = Some((rel.as_str(), def, rank));
+                        }
+                    }
+                }
+                let (matched_rel, def, _) = best_match?;
+                let raw = std::fs::read_to_string(root.join(matched_rel)).ok()?;
+                let lines: Vec<&str> = raw.lines().collect();
+                let s_idx = def.start_line.saturating_sub(1).min(lines.len());
+                let e_idx = def.end_line.min(lines.len()).min(s_idx + 140);
+                if s_idx >= e_idx {
+                    return None;
+                }
+                let snippet = lines[s_idx..e_idx].join("\n");
+                let block = format!(
+                    "SYMBOL_PROBE: {}::{} (lines {}..{})\n```\n{}\n```\n",
+                    matched_rel,
+                    def.name,
+                    s_idx + 1,
+                    e_idx,
+                    snippet
+                );
+                Some((Some(matched_rel.to_string()), block))
+            }
+            AstProbeDirective::GrepSymbol { pattern } => {
+                let pat = pattern.trim();
+                if pat.len() < 2 {
+                    return None;
+                }
+                let pat_low = pat.to_ascii_lowercase();
+                let mut hits: Vec<(String, usize, String, String)> = Vec::new();
+                let mut file_hit_counts: HashMap<String, usize> = HashMap::new();
+                for (rel, info) in &self.files {
+                    if is_secondary_or_bundled_path_for_overview(rel) {
+                        continue;
+                    }
+                    let Ok(raw) = std::fs::read_to_string(root.join(rel)) else {
+                        continue;
+                    };
+                    for (idx, line) in raw.lines().enumerate() {
+                        if line.to_ascii_lowercase().contains(&pat_low) {
+                            let lno = idx + 1;
+                            let enclosing = info
+                                .definitions
+                                .iter()
+                                .filter(|d| lno >= d.start_line && lno <= d.end_line)
+                                .min_by_key(|d| d.end_line.saturating_sub(d.start_line))
+                                .map(|d| d.name.clone())
+                                .unwrap_or_else(|| "module".into());
+                            *file_hit_counts.entry(rel.clone()).or_insert(0) += 1;
+                            if hits.len() < 10 {
+                                hits.push((
+                                    rel.clone(),
+                                    lno,
+                                    enclosing,
+                                    truncate_utf8_chars(line.trim(), 130),
+                                ));
+                            }
+                        }
+                    }
+                }
+                if hits.is_empty() {
+                    return None;
+                }
+                let top_file = file_hit_counts
+                    .into_iter()
+                    .max_by_key(|(_, c)| *c)
+                    .map(|(f, _)| f);
+                let mut block = format!("GREP_PROBE (`{pat}`):\n");
+                for (rel, lno, sym, code) in hits {
+                    block.push_str(&format!("  {rel}:{lno} [{sym}]: {code}\n"));
+                }
+                Some((top_file, block))
+            }
+            AstProbeDirective::NeedFile { rel_path } => {
+                if let Some((f, sym)) = rel_path.split_once("::") {
+                    return self.resolve_ast_probe(
+                        root,
+                        &AstProbeDirective::ReadSymbol {
+                            file_hint: if f.trim().is_empty() {
+                                None
+                            } else {
+                                Some(f.trim().to_string())
+                            },
+                            symbol: sym.trim().to_string(),
+                        },
+                    );
+                }
+                let full = root.join(rel_path);
+                if !full.is_file() {
+                    return None;
+                }
+                let raw = std::fs::read_to_string(full).ok()?;
+                let capped: String = raw.lines().take(140).collect::<Vec<_>>().join("\n");
+                Some((
+                    Some(rel_path.clone()),
+                    format!("EXPANDED_FILE: {rel_path}\n```\n{capped}\n```\n"),
+                ))
+            }
+        }
     }
 
     /// Builds a comprehensive, token-bounded local folder overview (`file_tree_and_manifests`, `top_code_excerpts`)

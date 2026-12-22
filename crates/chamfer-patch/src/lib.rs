@@ -2,8 +2,9 @@ pub mod formats;
 pub mod syntax;
 
 pub use formats::{
-    AppliedPatchSet, DiffLine, FileEditOperation, UnifiedPatchHunk, apply_operation_to_buffer,
-    commit_patch_set_to_disk, parse_anchored_udiff, parse_edits, parse_need_context_directives,
+    AppliedPatchSet, ContextProbeSpec, DiffLine, FileEditOperation, UnifiedPatchHunk,
+    apply_operation_to_buffer, commit_patch_set_to_disk, parse_anchored_udiff,
+    parse_context_probe_directives, parse_edits, parse_need_context_directives,
     parse_search_replace, parse_unified_diff_hunks, parse_whole_file, stage_operations_on_worktree,
     stage_selected_unified_hunks, system_contract_for, system_contract_for_turn,
 };

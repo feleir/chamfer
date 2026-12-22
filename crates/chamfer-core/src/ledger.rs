@@ -1007,6 +1007,43 @@ impl LedgerStore {
         Ok(())
     }
 
+    /// Retrieves the raw assistant response (`content`) from the earliest failed generation turn
+    /// (`ut_failed`, `compile_error`, `anchor_mismatch`, or `format_parse_error`) of a later-rescued
+    /// episode, enabling zero-touch Teacher->Student contrastive ORPO dataset export!
+    pub fn get_first_failed_turn_content(&self, episode_id: &str) -> Result<Option<String>> {
+        let sha_opt: Option<String> = {
+            let conn = self.conn.lock().expect("ledger mutex poisoned");
+            conn.query_row(
+                "SELECT assembled_response_sha256 FROM turns
+                 WHERE episode_id = ?1
+                   AND assembled_response_sha256 IS NOT NULL
+                   AND verdict IN ('ut_failed', 'compile_error', 'anchor_mismatch', 'format_parse_error')
+                 ORDER BY turn_index ASC, created_at ASC LIMIT 1",
+                params![episode_id],
+                |row| row.get(0),
+            )
+            .optional()?
+        };
+        let Some(sha) = sha_opt else {
+            return Ok(None);
+        };
+        let Some(raw_json) = self.get_wire_blob(&sha)? else {
+            return Ok(None);
+        };
+        let val: serde_json::Value = serde_json::from_str(&raw_json).unwrap_or_default();
+        let content = val
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if content.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(content))
+        }
+    }
+
     pub fn annotate_episode_quality(
         &self,
         episode_id: &str,

@@ -806,10 +806,10 @@ fn ensure_vllm_warm_prompts_file() -> Option<PathBuf> {
     let home = std::env::var("HOME").ok()?;
     let dir = PathBuf::from(home).join(".cache/chamfer");
     let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join("vllm-warm-prompts.json");
+    let path = dir.join("vllm-warm-prompts-v2.json");
     if !path.is_file() {
-        let sr_sys = "You are Chamfer, a software coding agent editing files in this local workspace. Emit ONLY plain-text file edits—no prose, no JSON.\nIf a needed file is missing from context, emit ONLY: NEED_CONTEXT: <relative_path>\nFor each edit, write the relative file path on its own line followed immediately by:\n<<<<<<< SEARCH\n<only the 3-8 changed lines + 2 context lines; never full file>\n=======\n<replacement lines>\n>>>>>>> REPLACE";
-        let wf_sys = "You are Chamfer, a software coding agent editing files in this local workspace. Emit ONLY complete file blocks—no prose, no JSON.\nIf a needed file is missing from context, emit ONLY: NEED_CONTEXT: <relative_path>\nFor each modified or created file:\nFILE: <relative_path>\n```\n<full idiomatic file source>\n```";
+        let sr_sys = "You are Chamfer, a software coding agent editing files in this local workspace. Emit ONLY plain-text file edits—no prose, no JSON.\nIf a needed file is missing from context, emit ONLY: NEED_CONTEXT: <path_or_path::symbol>\nFor each edit, write the relative file path on its own line followed immediately by:\n<<<<<<< SEARCH\n<only the 3-8 changed lines + 2 context lines; never full file>\n=======\n<replacement lines>\n>>>>>>> REPLACE";
+        let wf_sys = "You are Chamfer, a software coding agent editing files in this local workspace. Emit ONLY complete file blocks—no prose, no JSON.\nIf a needed file is missing from context, emit ONLY: NEED_CONTEXT: <path_or_path::symbol>\nFor each modified or created file:\nFILE: <relative_path>\n```\n<full idiomatic file source>\n```";
         let payload = serde_json::json!([
             [{"role": "system", "content": sr_sys}, {"role": "user", "content": "FILE: a.py\n```\nx = 1\n```\nTASK: warm"}],
             [{"role": "system", "content": wf_sys}, {"role": "user", "content": "FILE: a.py\n```\nx = 1\n```\nTASK: warm"}]
@@ -1057,6 +1057,14 @@ pub fn discover_mlx_models(custom_hf_hub_dir: Option<&Path>) -> Vec<VllmMlxCandi
         (
             "mlx-community/Qwen3.5-9B-OptiQ-4bit",
             "~7.65 GB · calibrated OptiQ 4/8-bit Qwen 3.5 9B (fits 16GB M-series)",
+        ),
+        (
+            "mlx-community/Qwen2.5-Coder-7B-Instruct-4bit",
+            "~4.28 GB · Code-native 7.6B 4-bit dense coder (fits 16GB M-series at ~40 tok/s)",
+        ),
+        (
+            "mlx-community/DeepSeek-Coder-V2-Lite-Instruct-4bit-mlx",
+            "~8.84 GB · 16B/2.4B-active Sparse Code MoE + MLA (recommended 24GB+ M-series)",
         ),
         (
             "mlx-community/gemma-4-e4b-it-4bit",

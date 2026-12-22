@@ -5,7 +5,9 @@ use crate::funnel::{
     looks_like_blind_bugfix_prompt, select_adaptive_thinking_budget,
 };
 use anyhow::Result;
-use chamfer_context::{RepoIndex, build_surgical_context, count_tokens, meter_prompt_breakdown};
+use chamfer_context::{
+    AstProbeDirective, RepoIndex, build_surgical_context, count_tokens, meter_prompt_breakdown,
+};
 use chamfer_core::{
     AgentStage, ChatMessage, DEFAULT_MAX_DREAM_RULE_TOKENS, EditFormatKind, EpisodeRecord,
     ExecutionReceipt, GenerateRequest, HeadlessExitCode, LedgerStore, LlmProvider, SandboxBackend,
@@ -18,9 +20,10 @@ use chamfer_llm::{
     is_offline_mode_configured,
 };
 use chamfer_patch::{
-    apply_operation_to_buffer, commit_patch_set_to_disk, compute_static_code_metrics,
-    extract_public_interface_signatures, parse_edits, parse_need_context_directives,
-    stage_operations_on_worktree, system_contract_for_turn,
+    ContextProbeSpec, apply_operation_to_buffer, commit_patch_set_to_disk,
+    compute_static_code_metrics, extract_public_interface_signatures,
+    parse_context_probe_directives, parse_edits, stage_operations_on_worktree,
+    system_contract_for_turn,
 };
 use chamfer_sandbox::TestTamperGuard;
 use chamfer_vcs::{WorktreeHandle, WorktreeManager};
@@ -235,7 +238,7 @@ pub async fn run_single_agent_pipeline(
         target_files = s.target_files.clone();
     }
 
-    let query_text = if let Some(ref s) = req.spec {
+    let mut query_text = if let Some(ref s) = req.spec {
         format!("{} {} {}", s.title, s.intent, req.task_prompt)
     } else {
         req.task_prompt.clone()
@@ -287,13 +290,15 @@ pub async fn run_single_agent_pipeline(
 
     let mut cumulative_usage = TokenUsage::default();
     let episode_id = Uuid::new_v4().to_string();
+    let mut ast_probe_blocks: Vec<String> = Vec::new();
 
-    // Zero-Tool Micro-Localization Pass for Large Unpinned Repositories (>40 indexed files, e.g. SWE-bench):
-    // Uses `llguidance` constrained `json_schema` `enum` on `vllm`/`ollama` so invented file paths are 0.0%!
-    if target_files.is_empty() && repo_index.files.len() > 40 {
-        let menu = repo_index.render_localization_candidates(&query_text, &ranked_files, 18);
+    // Option A Decomposed Stage-1 Micro-Localization Pass for Unpinned Repositories (>25 indexed files):
+    // Localizes BOTH 1-2 `target_files` AND 1-3 `target_symbols` (`Class.method` / `fn_name`) using `llguidance`
+    // constrained `json_schema` `enum` on `vllm`/`ollama`, then pre-probes exact AST function spans!
+    if target_files.is_empty() && repo_index.files.len() > 25 {
+        let menu = repo_index.render_localization_candidates(&query_text, &ranked_files, 20);
         if !menu.is_empty() {
-            let candidate_enum: Vec<String> = ranked_files.iter().take(18).cloned().collect();
+            let candidate_enum: Vec<String> = ranked_files.iter().take(20).cloned().collect();
             let use_schema =
                 matches!(primary_prov.as_str(), "vllm" | "ollama") && !candidate_enum.is_empty();
             let loc_schema = if use_schema {
@@ -305,7 +310,7 @@ pub async fn run_single_agent_pipeline(
                         "schema": {
                             "type": "object",
                             "additionalProperties": false,
-                            "required": ["target_files"],
+                            "required": ["target_files", "target_symbols"],
                             "properties": {
                                 "target_files": {
                                     "type": "array",
@@ -314,6 +319,14 @@ pub async fn run_single_agent_pipeline(
                                     "items": {
                                         "type": "string",
                                         "enum": candidate_enum
+                                    }
+                                },
+                                "target_symbols": {
+                                    "type": "array",
+                                    "minItems": 0,
+                                    "maxItems": 3,
+                                    "items": {
+                                        "type": "string"
                                     }
                                 }
                             }
@@ -324,9 +337,9 @@ pub async fn run_single_agent_pipeline(
                 None
             };
             let loc_sys = if use_schema {
-                "You are Chamfer's fault localizer. Pick the 1 to 2 source files most likely needing edits in JSON."
+                "You are Chamfer's fault localizer. Pick the 1-2 source files and 1-3 specific function/method symbols most likely needing edits in JSON."
             } else {
-                "You are Chamfer's fault localizer. Pick the 1 to 2 source files most likely needing edits. Output ONLY: TARGET_FILES: <path1>, <path2>"
+                "You are Chamfer's fault localizer. Pick the 1-2 source files and 1-3 symbols needing edits.\nOutput:\nTARGET_FILES: <path1>, <path2>\nTARGET_SYMBOLS: <sym1>, <sym2>"
             };
             let loc_req = GenerateRequest {
                 model: req.model_spec.clone(),
@@ -339,7 +352,7 @@ pub async fn run_single_agent_pipeline(
                 ],
                 temperature: 0.0,
                 num_ctx: profile.default_num_ctx,
-                max_output_tokens: Some(128),
+                max_output_tokens: Some(160),
                 thinking: ThinkingMode::Off,
                 response_format: loc_schema,
             };
@@ -380,6 +393,28 @@ pub async fn run_single_agent_pipeline(
                 }
                 if picked.is_empty() {
                     picked = repo_index.parse_localized_targets(&loc_resp.content, 2);
+                }
+                let picked_syms = repo_index.parse_localized_symbols(&loc_resp.content, 3);
+                if !picked_syms.is_empty() {
+                    query_text.push(' ');
+                    query_text.push_str(&picked_syms.join(" "));
+                    for sym in picked_syms.iter().take(2) {
+                        let file_hint = picked.first().cloned();
+                        if let Some((Some(found_f), block)) = repo_index.resolve_ast_probe(
+                            &wt.path,
+                            &AstProbeDirective::ReadSymbol {
+                                file_hint,
+                                symbol: sym.clone(),
+                            },
+                        ) {
+                            if !picked.contains(&found_f) && picked.len() < 3 {
+                                picked.push(found_f);
+                            }
+                            if !ast_probe_blocks.contains(&block) && ast_probe_blocks.len() < 2 {
+                                ast_probe_blocks.push(block);
+                            }
+                        }
+                    }
                 }
                 if !picked.is_empty() {
                     target_files = picked;
@@ -465,6 +500,7 @@ pub async fn run_single_agent_pipeline(
     let mut verified_reproducer: Option<(String, String, String)> = None; // (rel_path, source, run_cmd)
     let mut last_turn_was_zero_diff = false;
     let mut fast_tier_skipped_on_turn0 = false;
+    let mut architect_blueprint_injected = false;
     let local_tier_specs: Vec<String> = if !req.cascade_chain.is_empty() {
         req.cascade_chain
             .iter()
@@ -566,8 +602,71 @@ pub async fn run_single_agent_pipeline(
                 None
             };
 
+        // Option D (`RoutingPolicy::ArchitectHybrid` — Architect Fix Blueprint + Local Scribe Patcher):
+        // On Turn 1 after a local verification failure, request ONLY a <= 160-word 3-bullet surgical fix
+        // blueprint from the upper/cloud Architect tier and let the local $0.00 Scribe model apply the edit!
+        if req.routing_policy.is_architect_scribe_mode()
+            && turn_idx == 1
+            && !architect_blueprint_injected
+            && let Some(ref cur_diag) = repair_diagnostic
+        {
+            let arch_tier_opt = req
+                .hybrid_cloud_tier
+                .as_ref()
+                .or_else(|| req.cascade_chain.last())
+                .filter(|t| t.model_spec != req.model_spec);
+            if let Some(arch_tier) = arch_tier_opt {
+                architect_blueprint_injected = true;
+                let arch_slice: String = bundle.editable_slices_block.chars().take(5500).collect();
+                let arch_req = GenerateRequest {
+                    model: arch_tier.model_spec.clone(),
+                    messages: vec![
+                        ChatMessage::system(
+                            "You are Chamfer's Senior Software Architect. Diagnose the root cause of the failing verification in <= 140 words using strictly 3 bullets:\n- TARGET_SYMBOL: <file::function_or_method>\n- ROOT_CAUSE: <why tests/compiler failed>\n- EXACT_CHANGE: <concise code-level fix instructions>\nDo NOT output full files.",
+                        ),
+                        ChatMessage::user(format!(
+                            "TASK:\n{}\n\nCURRENT_CODE_SLICE:\n{arch_slice}\n\nFAILING_VERIFICATION:\n{}",
+                            req.task_prompt.chars().take(1800).collect::<String>(),
+                            cur_diag.chars().take(1600).collect::<String>()
+                        )),
+                    ],
+                    temperature: 0.1,
+                    num_ctx: 16384,
+                    max_output_tokens: Some(384),
+                    thinking: ThinkingMode::Budget(512),
+                    response_format: None,
+                };
+                if let Ok(arch_resp) = arch_tier.provider.generate(arch_req).await {
+                    let _ = deps.ledger.record_turn(
+                        &req.session_id,
+                        &req.agent_id,
+                        turn_idx,
+                        "architect-blueprint",
+                        &TokenBreakdown::default(),
+                        &arch_resp.usage,
+                        &arch_resp.wire,
+                    );
+                    cumulative_usage.accumulate(&arch_resp.usage);
+                    let bp = arch_resp.content.trim();
+                    if !bp.is_empty() {
+                        deps.bus.publish(SessionEvent::StatusMessage {
+                            message: format!(
+                                "Architect-Scribe Hybrid: blueprint from {} -> local Scribe {}",
+                                arch_tier.model_spec, req.model_spec
+                            ),
+                        });
+                        repair_diagnostic = Some(format!(
+                            "{cur_diag}\n\nARCHITECT_FIX_BLUEPRINT (apply this exact fix using SEARCH/REPLACE):\n{bp}"
+                        ));
+                    }
+                }
+            }
+        }
+
         let (turn_model_spec, turn_llm): (String, Arc<dyn LlmProvider>) =
-            if let Some(ref dec) = routing_decision {
+            if req.routing_policy.is_architect_scribe_mode() && turn_idx <= 1 {
+                (req.model_spec.clone(), llm.clone())
+            } else if let Some(ref dec) = routing_decision {
                 if turn_idx == 0 && dec.tier_index > 0 && !dec.is_cloud_burst {
                     fast_tier_skipped_on_turn0 = true;
                 }
@@ -677,13 +776,21 @@ pub async fn run_single_agent_pipeline(
         let sys_contract_owned = system_contract_for_turn(active_edit_format, allow_need_context);
         let sys_contract = sys_contract_owned.as_str();
         let expanded_context_block = read_expanded_files(&wt.path, &dynamically_expanded_files);
-        let mut combined_dep_sigs = if expanded_context_block.is_empty() {
+        let probe_joined = if ast_probe_blocks.is_empty() {
+            String::new()
+        } else {
+            ast_probe_blocks.join("\n")
+        };
+        let extra_ctx = match (expanded_context_block.is_empty(), probe_joined.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => expanded_context_block,
+            (true, false) => probe_joined,
+            (false, false) => format!("{expanded_context_block}\n{probe_joined}"),
+        };
+        let mut combined_dep_sigs = if extra_ctx.is_empty() {
             bundle.dependency_signatures_block.clone()
         } else {
-            format!(
-                "{}\n{}",
-                bundle.dependency_signatures_block, expanded_context_block
-            )
+            format!("{}\n{extra_ctx}", bundle.dependency_signatures_block)
         };
 
         let effective_cap = deps
@@ -936,16 +1043,45 @@ pub async fn run_single_agent_pipeline(
             continue;
         }
 
-        // Check if the lead candidate requested on-demand AST/file expansion (`NEED_CONTEXT: <path>`) — capped at 1!
-        let requested_ctx = parse_need_context_directives(&lead_resp.content);
-        if !requested_ctx.is_empty() && raw_portfolio.len() == 1 {
-            if expansions_used < 1 {
+        // Option A Zero-Bash AST Symbol & Grep Probe Loop (`NEED_CONTEXT: path::symbol`, `READ_SYMBOL:`, `GREP_SYMBOL:`):
+        // Allows up to 2 sub-second pure-Rust AST probes on large repos (`1` on small repos) and promotes discovered files into `target_files`!
+        let requested_probes = parse_context_probe_directives(&lead_resp.content);
+        let max_probes_allowed = if current_index.files.len() > 25 { 2 } else { 1 };
+        if !requested_probes.is_empty() && raw_portfolio.len() == 1 {
+            if expansions_used < max_probes_allowed {
                 let mut added_any = false;
-                for req_path in requested_ctx {
-                    if wt.path.join(&req_path).is_file()
-                        && !dynamically_expanded_files.contains(&req_path)
+                for p_spec in requested_probes.into_iter().take(2) {
+                    let ast_dir = match p_spec {
+                        ContextProbeSpec::FileOrSymbol(rel) => {
+                            AstProbeDirective::NeedFile { rel_path: rel }
+                        }
+                        ContextProbeSpec::ReadSymbol { file_hint, symbol } => {
+                            AstProbeDirective::ReadSymbol { file_hint, symbol }
+                        }
+                        ContextProbeSpec::GrepSymbol(pat) => {
+                            AstProbeDirective::GrepSymbol { pattern: pat }
+                        }
+                    };
+                    if let Some((found_file_opt, probe_block)) =
+                        current_index.resolve_ast_probe(&wt.path, &ast_dir)
                     {
-                        dynamically_expanded_files.push(req_path);
+                        if let Some(found_f) = found_file_opt
+                            && current_index.files.contains_key(&found_f)
+                            && !target_files.contains(&found_f)
+                            && target_files.len() < 4
+                        {
+                            target_files.push(found_f);
+                            added_any = true;
+                        }
+                        if !ast_probe_blocks.contains(&probe_block) && ast_probe_blocks.len() < 4 {
+                            ast_probe_blocks.push(probe_block);
+                            added_any = true;
+                        }
+                    } else if let AstProbeDirective::NeedFile { rel_path } = ast_dir
+                        && wt.path.join(&rel_path).is_file()
+                        && !dynamically_expanded_files.contains(&rel_path)
+                    {
+                        dynamically_expanded_files.push(rel_path);
                         added_any = true;
                     }
                 }

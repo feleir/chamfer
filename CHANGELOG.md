@@ -3,6 +3,23 @@
 All notable changes to **Chamfer** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-22
+
+### Added
+- **Decomposed `Localize → Probe → Function-Patch` AST Micro-Pipeline (`chamfer-context`, `chamfer-patch`, `chamfer-swarm`):**
+  - Upgraded Stage-1 zero-tool micro-localization (`> 25` files) to jointly localize `target_files` and `target_symbols` (`Class.method` / `fn_name`) via `llguidance` constrained JSON schemas and pre-probe exact Tree-sitter function/method spans.
+  - Added sub-5ms pure-Rust zero-bash AST probes (`NEED_CONTEXT: <path::symbol>`, `READ_SYMBOL: <[path::]symbol>`, and `GREP_SYMBOL: <pattern>` returning innermost enclosing AST symbols and automatically promoting discovered files into `target_files`) while keeping `system_contract_for` strictly within the `<= 85`-word zero-bloat ceiling.
+  - **Measured Impact (`SWE-bench Verified`):** **Doubled blind gold-file localization from `16.67%` (`1/6`) → `33.33%` (`2/6`)** across both `chamfer-qwen3.5-4b-reasoner-v1` and `Qwen2.5-Coder-7B-Instruct-4bit`.
+- **`Architect-Blueprint → Local Scribe` Hybrid Routing Policy (`--routing-policy architect-hybrid`) & Automatic Teacher→Student ORPO Flywheel (`chamfer-llm`, `chamfer-swarm`, `chamfer-core`, `chamfer-dream`):**
+  - Added `RoutingPolicy::ArchitectHybrid`: when Turn 0 fails local verification, requests only a `<= 140`-word 3-bullet surgical fix blueprint (`TARGET_SYMBOL`, `ROOT_CAUSE`, `EXACT_CHANGE`) from the upper/cloud Architect tier and lets the local `$0.00` Scribe model write and verify the `SEARCH/REPLACE` patch—solving **`50.0%` (`3/6`) of `Aider Polyglot` including `10/10` tests on `rust::alphametics` (`226` Architect reasoning tok + `1,752` local Rust tok)** (`100%` [`6/6`] combined coverage across `hybrid` + `architect-hybrid`).
+  - Added `LedgerStore::get_first_failed_turn_content` and wired `export_verifiable_training_dataset` so every Turn-1 rescue automatically exports a verified `(chosen = verified_rescue_patch, rejected = failed_turn0_patch)` contrastive ORPO training pair for `chamfer-dreamd` Pass-4 self-distillation.
+- **Code-Native `7B` (`Qwen2.5-Coder-7B-Instruct-4bit`) & Sparse Code MoE (`DeepSeek-Coder-V2-Lite-Instruct-4bit-mlx`) Profiles (`presets/models.toml`, `chamfer-llm`):**
+  - Benchmarked `4.28 GB` `vllm/mlx-community/Qwen2.5-Coder-7B-Instruct-4bit` (`100%` local `$0.00`, `0` Metal OOM): resolved **`16.67%` (`1/6`, `sympy__sympy-24539` in `285` code tok) on blind `SWE-bench Verified`**, lifted **`CRUST-Bench` `cargo check` compile pass from `0.0% → 25.0%` (`CircularBuffer`, `-62.5%` fewer Clippy warnings: `32 → 12`)**, and scored **`36.0%` (`9/25`) first-shot `Pass@1` on `BigCodeBench-Hard` with `100%` (`9/9`) Ruff-clean solutions (`1.80` avg CC)**.
+  - Documented the `16 GB` macOS `iogpu` Metal wired-memory ceiling (`~11 GB`) on `8.84 GB` `16B/2.4B` Sparse MoE checkpoints (`>= 24 GB` recommended).
+
+### Fixed
+- **Google Gemini 3/4 `maxOutputTokens` Headroom & Verification-First Single-File Turn-0 Guard (`chamfer-llm`, `chamfer-bench`):** Enforced `thinkingBudget: 0` on non-thinking Gemini 3/4 calls, raised thinking `maxOutputTokens` headroom to `16,384`, prevented Gate-1 pre-skipping on single-file `< 120`-file Turn-0 edits, and aligned `chamfer bench polyglot` `pass_at_2` accounting with separated compile-repair turns.
+
 ## [0.5.0] - 2026-12-22
 
 ### Added

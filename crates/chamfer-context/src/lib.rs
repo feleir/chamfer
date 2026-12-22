@@ -4,7 +4,7 @@ pub mod slicer;
 pub mod tokenizer;
 
 pub use grounding::extract_external_dependency_stubs;
-pub use repomap::{IndexedFile, RepoIndex, SymbolDef};
+pub use repomap::{AstProbeDirective, IndexedFile, RepoIndex, SymbolDef};
 pub use slicer::{LARGE_FILE_LINE_THRESHOLD, SlicedContextBundle, build_surgical_context};
 pub use tokenizer::{count_tokens, meter_prompt_breakdown};
 
@@ -317,5 +317,45 @@ mod tests {
                 .editable_slices_block
                 .contains("Docstring verbose example line 15")
         );
+    }
+
+    #[test]
+    fn ast_symbol_and_grep_probes_locate_deep_methods_and_promote_target_files() {
+        let dir = tempdir().unwrap();
+        let pkg = dir.path().join("orm");
+        std::fs::create_dir_all(&pkg).unwrap();
+
+        let mut deep_py = String::new();
+        for i in 0..220 {
+            deep_py.push_str(&format!("def pad_fn_{i}(x):\n    return x + {i}\n\n"));
+        }
+        deep_py.push_str(
+            "class SqlCompiler:\n    def compile_window_group_by(self, frame):\n        magic_window_token = frame.extract_cols()\n        return magic_window_token\n",
+        );
+        std::fs::write(pkg.join("compiler.py"), &deep_py).unwrap();
+
+        let idx = RepoIndex::build(dir.path()).unwrap();
+        let (f_sym, block_sym) = idx
+            .resolve_ast_probe(
+                dir.path(),
+                &AstProbeDirective::ReadSymbol {
+                    file_hint: None,
+                    symbol: "compile_window_group_by".into(),
+                },
+            )
+            .expect("ReadSymbol should locate deep method past line 600");
+        assert_eq!(f_sym.as_deref(), Some("orm/compiler.py"));
+        assert!(block_sym.contains("magic_window_token = frame.extract_cols()"));
+
+        let (f_grep, block_grep) = idx
+            .resolve_ast_probe(
+                dir.path(),
+                &AstProbeDirective::GrepSymbol {
+                    pattern: "magic_window_token".into(),
+                },
+            )
+            .expect("GrepSymbol should locate exact line & enclosing symbol");
+        assert_eq!(f_grep.as_deref(), Some("orm/compiler.py"));
+        assert!(block_grep.contains("[compile_window_group_by]"));
     }
 }

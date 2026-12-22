@@ -181,11 +181,19 @@ pub fn export_verifiable_training_dataset(
         user_msg.push_str(&starter_files_block);
         user_msg.push_str(&format!("TASK: {}\n", ep.task_summary.trim()));
 
-        let rejected_opt = if rejected_blocks.is_empty() {
-            None
-        } else {
+        let rejected_opt = if !rejected_blocks.is_empty() {
             contrastive_count += 1;
             Some(rejected_blocks.join("\n"))
+        } else if ep.retry_count >= 1
+            && let Ok(Some(failed_turn0_txt)) = ledger.get_first_failed_turn_content(&ep.id)
+            && failed_turn0_txt.trim() != chosen_blocks.join("\n").trim()
+        {
+            // Automatic Teacher->Student ORPO Flywheel: Turn 0 failed verification and Turn >= 1
+            // (local 9B/MoE, Architect-guided Scribe, or Hybrid Cloud Burst) passed verification!
+            contrastive_count += 1;
+            Some(failed_turn0_txt)
+        } else {
+            None
         };
 
         let row = LoraTrainingPair {

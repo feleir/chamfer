@@ -14,6 +14,10 @@ pub enum RoutingPolicy {
     /// Local-first (`$0.00`), escalating to a configured cloud burst model ONLY when local tiers
     /// fail deterministic verification (Tree-sitter AST / kernel-sandboxed compiler & unit tests).
     Hybrid,
+    /// Minimal-token Architect-Scribe Hybrid: local model handles Turn 0 (`$0.00`); if local verification
+    /// fails, asks the upper/cloud Architect tier ONLY for a `<= 180`-token surgical fix blueprint and lets
+    /// the local Scribe model emit and verify the actual `SEARCH/REPLACE` patch locally!
+    ArchitectHybrid,
     /// Automatically enables `Hybrid` when a cloud provider API key is present and `--offline` is false,
     /// falling back cleanly to `LocalOnly` in air-gapped environments.
     Auto,
@@ -23,9 +27,16 @@ impl RoutingPolicy {
     pub fn parse_str(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "hybrid" | "hybrid-on-fail" | "hybrid_on_fail" | "cloud-burst" => Self::Hybrid,
+            "architect-hybrid" | "architect_hybrid" | "architect" | "scribe" => {
+                Self::ArchitectHybrid
+            }
             "auto" | "smart" => Self::Auto,
             _ => Self::LocalOnly,
         }
+    }
+
+    pub fn is_architect_scribe_mode(self) -> bool {
+        matches!(self, Self::ArchitectHybrid)
     }
 
     pub fn allows_cloud_burst(self, offline_only: bool) -> bool {
@@ -34,7 +45,7 @@ impl RoutingPolicy {
         }
         match self {
             Self::LocalOnly => false,
-            Self::Hybrid => true,
+            Self::Hybrid | Self::ArchitectHybrid => true,
             Self::Auto => detect_configured_cloud_model().is_some(),
         }
     }
@@ -268,8 +279,14 @@ impl SmartModelRouter {
         }
 
         // Turn 0: Fast Patch Specialist (`tier 0`, Thinking::Off) vs Pre-Emptive Skip to Local Reasoner (`tier >= 1`)!
+        // Verification-First Invariant: NEVER skip our fast Turn-0 local specialist on single-file edits in `< 120`-file
+        // repos unless an explicit compiler/test failure or multi-file migration wave is already present!
         if sig.turn_index == 0 {
-            if local_len >= 2 && difficulty >= self.skip_fast_threshold {
+            let allow_turn0_skip = sig.editable_file_count >= 2
+                || sig.repo_file_count >= 120
+                || sig.is_migration_wave
+                || sig.has_compiler_or_test_failure;
+            if local_len >= 2 && allow_turn0_skip && difficulty >= self.skip_fast_threshold {
                 let reasoner_idx = local_len - 1;
                 let budget = if difficulty >= 0.72 { 512 } else { 320 };
                 return RoutingDecision {

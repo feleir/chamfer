@@ -10,7 +10,7 @@ pub fn system_contract_for(format: EditFormatKind) -> &'static str {
     match format {
         EditFormatKind::SearchReplace => {
             "You are Chamfer, a software coding agent editing files in this local workspace. Emit ONLY plain-text file edits—no prose, no JSON.\n\
-If a needed file is missing from context, emit ONLY: NEED_CONTEXT: <relative_path>\n\
+If a needed file is missing from context, emit ONLY: NEED_CONTEXT: <path_or_path::symbol>\n\
 For each edit, write the relative file path on its own line followed immediately by:\n\
 <<<<<<< SEARCH\n\
 <only the 3-8 changed lines + 2 context lines; never full file>\n\
@@ -20,7 +20,7 @@ For each edit, write the relative file path on its own line followed immediately
         }
         EditFormatKind::AnchoredUdiff => {
             "You are Chamfer, a software coding agent editing files in this local workspace. Emit ONLY unified diffs—no prose, no JSON.\n\
-If a needed file is missing from context, emit ONLY: NEED_CONTEXT: <relative_path>\n\
+If a needed file is missing from context, emit ONLY: NEED_CONTEXT: <path_or_path::symbol>\n\
 Use exact context lines:\n\
 --- a/<relative_path>\n\
 +++ b/<relative_path>\n\
@@ -31,7 +31,7 @@ Use exact context lines:\n\
         }
         EditFormatKind::WholeFile => {
             "You are Chamfer, a software coding agent editing files in this local workspace. Emit ONLY complete file blocks—no prose, no JSON.\n\
-If a needed file is missing from context, emit ONLY: NEED_CONTEXT: <relative_path>\n\
+If a needed file is missing from context, emit ONLY: NEED_CONTEXT: <path_or_path::symbol>\n\
 For each modified or created file:\n\
 FILE: <relative_path>\n\
 ```\n\
@@ -45,6 +45,89 @@ FILE: <relative_path>\n\
 /// repair turns so `vllm-mlx` and `Ollama` preserve prefix KV-cache blocks from token #0!
 pub fn system_contract_for_turn(format: EditFormatKind, _allow_need_context: bool) -> String {
     system_contract_for(format).to_string()
+}
+
+/// Structured zero-bash context/symbol probe emitted by an agent turn (`NEED_CONTEXT:`, `READ_SYMBOL:`, `GREP_SYMBOL:`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextProbeSpec {
+    FileOrSymbol(String),
+    ReadSymbol {
+        file_hint: Option<String>,
+        symbol: String,
+    },
+    GrepSymbol(String),
+}
+
+/// Parses `NEED_CONTEXT: <path_or_path::symbol>`, `READ_SYMBOL: <[path::]symbol>`, and `GREP_SYMBOL: <pattern>`.
+pub fn parse_context_probe_directives(raw_output: &str) -> Vec<ContextProbeSpec> {
+    let mut out = Vec::new();
+    for line in raw_output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("READ_SYMBOL:") {
+            for item in rest.split(',') {
+                let clean = item.trim().trim_matches('`');
+                if clean.is_empty() || clean.contains("..") {
+                    continue;
+                }
+                let spec = if let Some((f, s)) = clean.split_once("::") {
+                    ContextProbeSpec::ReadSymbol {
+                        file_hint: if f.trim().is_empty() {
+                            None
+                        } else {
+                            Some(f.trim().to_string())
+                        },
+                        symbol: s.trim().to_string(),
+                    }
+                } else {
+                    ContextProbeSpec::ReadSymbol {
+                        file_hint: None,
+                        symbol: clean.to_string(),
+                    }
+                };
+                if !out.contains(&spec) {
+                    out.push(spec);
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("GREP_SYMBOL:") {
+            let clean = rest.trim().trim_matches('`').trim_matches('"');
+            if clean.len() >= 2 {
+                let spec = ContextProbeSpec::GrepSymbol(clean.to_string());
+                if !out.contains(&spec) {
+                    out.push(spec);
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("NEED_CONTEXT:") {
+            for item in rest.split(',') {
+                let clean = item.trim().trim_matches('`');
+                if clean.is_empty() || clean.contains("..") {
+                    continue;
+                }
+                let spec = if let Some((f, s)) = clean.split_once("::") {
+                    ContextProbeSpec::ReadSymbol {
+                        file_hint: if f.trim().is_empty() {
+                            None
+                        } else {
+                            Some(f.trim().to_string())
+                        },
+                        symbol: s.trim().to_string(),
+                    }
+                } else if !clean.contains('/') && !clean.contains('.') {
+                    ContextProbeSpec::ReadSymbol {
+                        file_hint: None,
+                        symbol: clean.to_string(),
+                    }
+                } else {
+                    ContextProbeSpec::FileOrSymbol(
+                        clean.split(':').next().unwrap_or(clean).trim().to_string(),
+                    )
+                };
+                if !out.contains(&spec) {
+                    out.push(spec);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Extracts any `NEED_CONTEXT: <relative_path>` directives requested by the LLM for on-demand AST expansion.

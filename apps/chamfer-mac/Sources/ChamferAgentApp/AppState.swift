@@ -1,0 +1,281 @@
+import Foundation
+import Observation
+import ChamferAgentCore
+
+public enum AppTab: String, CaseIterable, Identifiable, Sendable {
+    case goals = "Goals"
+    case approvals = "Approvals"
+    case connectors = "Connectors"
+    case memory = "Memory & Dream"
+    case audit = "Audit Log"
+
+    public var id: String { rawValue }
+
+    public var systemImage: String {
+        switch self {
+        case .goals: return "sparkles"
+        case .approvals: return "checkmark.shield"
+        case .connectors: return "cable.connector"
+        case .memory: return "brain.head.profile"
+        case .audit: return "list.bullet.rectangle.portrait"
+        }
+    }
+}
+
+@MainActor
+@Observable
+public final class AgentAppState {
+    public var daemonURLString: String = "http://127.0.0.1:7878"
+    public var selectedTab: AppTab = .goals
+
+    public var health: HealthResponse?
+    public var goals: [GoalRecord] = []
+    public var approvals: [ApprovalRequest] = []
+    public var connectors: [ConnectorStatus] = []
+    public var tools: [ToolSpec] = []
+    public var facts: [SemanticFact] = []
+    public var episodes: [EpisodicEntry] = []
+    public var dreamStats: DreamStats?
+    public var lastDreamReceipt: DreamPassReceipt?
+    public var auditEntries: [AuditEntry] = []
+
+    public var isConnected: Bool = false
+    public var isSubmittingGoal: Bool = false
+    public var isRunningDream: Bool = false
+    public var statusMessage: String?
+    public var errorMessage: String?
+
+    // View-local form state (kept on @Observable store so state survives tab switches
+    // and builds cleanly with plain macOS CommandLineTools without SwiftUIMacros).
+    public var quickPrompt: String = ""
+    public var goalPromptText: String = ""
+    public var expandedGoalIds: Set<String> = []
+    public var approvalDraftArgs: [String: String] = [:]
+    public var approvalNotes: [String: String] = [:]
+    public var approvalParseErrors: [String: String] = [:]
+    public var gmailTokenInput: String = ""
+    public var slackTokenInput: String = ""
+    public var showAddTomlSheet: Bool = false
+    public var newTomlFilename: String = "github_issues.toml"
+    public var newTomlContent: String = """
+    [connector]
+    id = "github_issues"
+    display_name = "GitHub Issues"
+    auth_keychain_service = "chamfer.github.token"
+    auth_header = "Authorization"
+    auth_prefix = "Bearer "
+    allowed_hosts = ["api.github.com"]
+    external_untrusted = true
+
+    [[tools]]
+    name = "github_list_issues"
+    description = "List open issues for a GitHub repository."
+    risk = "read_only"
+    method = "GET"
+    url = "https://api.github.com/repos/{owner}/{repo}/issues?state=open"
+    parameters = [
+      { name = "owner", description = "GitHub org or username", required = true },
+      { name = "repo", description = "Repository name", required = true }
+    ]
+    """
+    public var newMemoryDomain: String = "email"
+    public var newMemoryFactText: String = ""
+
+    private var sseTask: Task<Void, Never>?
+    private var pollTask: Task<Void, Never>?
+
+    public init() {}
+
+    public var pendingApprovals: [ApprovalRequest] {
+        approvals.filter { $0.status == .pending }
+    }
+
+    public var client: AgentClient {
+        let url = URL(string: daemonURLString) ?? URL(string: "http://127.0.0.1:7878")!
+        return AgentClient(baseURL: url)
+    }
+
+    public func start() {
+        Task { await refreshAll() }
+        startSSEListener()
+        startPollingLoop()
+    }
+
+    private func startSSEListener() {
+        sseTask?.cancel()
+        sseTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                let stream = self.client.eventStream()
+                for await event in stream {
+                    await self.handleEvent(event)
+                }
+                try? await Task.sleep(for: .seconds(3))
+            }
+        }
+    }
+
+    private func startPollingLoop() {
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(6))
+                guard let self else { return }
+                await self.refreshHealthAndQueues()
+            }
+        }
+    }
+
+    private func handleEvent(_ event: AgentEventEnvelope) async {
+        switch event.type {
+        case "approval_required":
+            statusMessage = "Approval needed: \(event.approval?.toolName ?? "action")"
+            selectedTab = .approvals
+            await refreshAll()
+        case "goal_updated", "approval_decided", "tool_executed", "dream_completed":
+            if let summary = event.summary {
+                statusMessage = summary
+            }
+            await refreshAll()
+        default:
+            await refreshHealthAndQueues()
+        }
+    }
+
+    public func refreshHealthAndQueues() async {
+        do {
+            let h = try await client.health()
+            health = h
+            dreamStats = h.dream
+            isConnected = true
+            approvals = try await client.listApprovals(pendingOnly: false)
+            goals = try await client.listGoals()
+        } catch {
+            isConnected = false
+        }
+    }
+
+    public func refreshAll() async {
+        do {
+            let h = try await client.health()
+            health = h
+            dreamStats = h.dream
+            isConnected = true
+            errorMessage = nil
+
+            async let g = client.listGoals()
+            async let a = client.listApprovals(pendingOnly: false)
+            async let c = client.listConnectors()
+            async let m = client.listMemory()
+            async let au = client.listAudit()
+
+            goals = try await g
+            approvals = try await a
+            let connResp = try await c
+            connectors = connResp.connectors
+            tools = connResp.tools
+            let memResp = try await m
+            facts = memResp.facts
+            episodes = memResp.episodes
+            auditEntries = try await au
+        } catch {
+            isConnected = false
+            errorMessage = "Daemon unreachable at \(daemonURLString). Launch `chamfer-agentd serve`."
+        }
+    }
+
+    public func submitGoal(_ prompt: String) async {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        isSubmittingGoal = true
+        errorMessage = nil
+        statusMessage = "Running goal on local Chamfer Assistant..."
+        defer { isSubmittingGoal = false }
+        do {
+            let goal = try await client.submitGoal(prompt: trimmed)
+            statusMessage = goal.status == .waitingApproval
+                ? "Action staged in Approval Queue for your confirmation."
+                : "Goal completed."
+            await refreshAll()
+            if goal.status == .waitingApproval {
+                selectedTab = .approvals
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func decideApproval(id: String, payload: ApprovalDecisionPayload) async {
+        errorMessage = nil
+        do {
+            let resp = try await client.decideApproval(id: id, decision: payload)
+            statusMessage = "Approval \(resp.approval.toolName): \(resp.approval.status.rawValue)"
+            await refreshAll()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func saveSecret(service: String, token: String) async {
+        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanToken.isEmpty else { return }
+        errorMessage = nil
+        do {
+            try KeychainStore.saveSecret(service: service, token: cleanToken)
+            try await client.saveConnectorSecret(keychainService: service, token: cleanToken)
+            statusMessage = "Saved credential for `\(service)` to macOS Keychain."
+            await refreshAll()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func installDeclarativeConnector(filename: String, toml: String) async {
+        errorMessage = nil
+        do {
+            try await client.installDeclarativeConnector(filename: filename, tomlContent: toml)
+            statusMessage = "Installed connector `\(filename)`."
+            await refreshAll()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func addSemanticFact(domain: String, factText: String) async {
+        let clean = factText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        errorMessage = nil
+        do {
+            _ = try await client.upsertFact(domain: domain, factText: clean)
+            statusMessage = "Saved memory rule in `\(domain)`."
+            await refreshAll()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func deleteSemanticFact(id: String) async {
+        errorMessage = nil
+        do {
+            try await client.deleteFact(id: id)
+            statusMessage = "Deleted memory rule."
+            await refreshAll()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func runDreamPass() async {
+        isRunningDream = true
+        errorMessage = nil
+        defer { isRunningDream = false }
+        do {
+            let receipt = try await client.runDreamPass()
+            lastDreamReceipt = receipt
+            statusMessage = receipt.summary
+            await refreshAll()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}

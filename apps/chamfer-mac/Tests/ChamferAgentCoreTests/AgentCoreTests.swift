@@ -1,0 +1,79 @@
+import Foundation
+import Testing
+@testable import ChamferAgentCore
+
+@Suite("ChamferAgentCore Serialization & SSE Tests")
+struct AgentCoreTests {
+    @Test("Decodes /v1/health response with DreamStats")
+    func decodesHealthResponse() throws {
+        let json = """
+        {
+          "status": "ok",
+          "service": "chamfer-agentd",
+          "model": "vllm/chamfer-assistant-30b-k64-v1",
+          "pending_approvals": 2,
+          "connectors": 3,
+          "tools": 11,
+          "dream": {
+            "total_semantic_facts": 4,
+            "total_episodic_entries": 12,
+            "total_preference_episodes": 5,
+            "undreamed_preference_episodes": 1,
+            "edited_orpo_pairs_available": 3,
+            "total_dream_runs": 2,
+            "last_dream_at": "2026-12-23T23:00:00Z"
+          }
+        }
+        """
+        let decoded = try JSONDecoder().decode(HealthResponse.self, from: Data(json.utf8))
+        #expect(decoded.status == "ok")
+        #expect(decoded.pendingApprovals == 2)
+        #expect(decoded.tools == 11)
+        #expect(decoded.dream?.editedOrpoPairsAvailable == 3)
+    }
+
+    @Test("Decodes tainted ApprovalRequest and encodes Edit decision payload")
+    func decodesApprovalAndEncodesDecision() throws {
+        let json = """
+        {
+          "id": "appr-123",
+          "goal_id": "goal-456",
+          "tool_name": "gmail_send",
+          "connector_id": "gmail",
+          "risk_tier": "external_write",
+          "reason": "External side effect requires human approval",
+          "tainted": true,
+          "taint_sources": ["gmail:msg_101"],
+          "injection_warnings": ["prompt_override_phrase"],
+          "proposed_args": {"to": "billing@cloudhost.example", "subject": "Re: INV", "body": "Confirmed"},
+          "edited_args": null,
+          "prompt_messages_json": "[]",
+          "status": "pending",
+          "decision_note": null,
+          "created_at": "2026-12-23T23:10:00Z",
+          "decided_at": null
+        }
+        """
+        let appr = try JSONDecoder().decode(ApprovalRequest.self, from: Data(json.utf8))
+        #expect(appr.tainted == true)
+        #expect(appr.riskTier == .externalWrite)
+        #expect(appr.injectionWarnings == ["prompt_override_phrase"])
+        #expect(appr.proposedArgs.stringDictionary?["to"] == "billing@cloudhost.example")
+
+        let edited = try JSONValue.parse(jsonString: #"{"to":"billing@cloudhost.example","body":"Approved."}"#)
+        let payload = ApprovalDecisionPayload.edit(editedArgs: edited, note: "Keep short")
+        let encoded = String(data: try JSONEncoder().encode(payload), encoding: .utf8)!
+        #expect(encoded.contains(#""action":"edit""#))
+        #expect(encoded.contains(#""note":"Keep short""#))
+    }
+
+    @Test("Parses live SSE data line from /v1/events")
+    func parsesSSEEventLine() {
+        let line = #"data: {"type":"goal_updated","goal_id":"goal-1","status":"completed","summary":"Done"}"#
+        let ev = AgentEventEnvelope.parseSSELine(line)
+        #expect(ev?.type == "goal_updated")
+        #expect(ev?.goalId == "goal-1")
+        #expect(ev?.summary == "Done")
+        #expect(AgentEventEnvelope.parseSSELine(": keepalive") == nil)
+    }
+}

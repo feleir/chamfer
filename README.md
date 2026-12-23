@@ -9,9 +9,12 @@
 > [!NOTE]
 > **Active Development (Pre-1.0):** Chamfer is under active development. CLI flags, local model recipes, speculative serving defaults, and benchmark slices change between `0.x` releases. Bug reports, independent benchmark reproductions, and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-**Chamfer** is an open-source, low-token, code-generation agentic harness written in **Rust**.
+**Chamfer** is an open-source, low-token, local-first agentic suite written in **Rust** (plus a native **SwiftUI** macOS companion app), shipping two complementary products from one monorepo:
 
-Its engineering objective is to run capable, private, `$0.00`-API-cost coding models on **low-RAM consumer hardware — primarily 16 GB Apple Silicon Macs (such as an M2 MacBook), plus 8 GB compact and 24 GB+ performance tiers — without Docker daemons, cloud lock-in, or unified-memory swap thrashing**, while optionally supporting verification-gated cloud escalation when local unit tests fail.
+- **Chamfer Coder** (`chamfer` CLI & 60fps BSP TUI): a deterministic, low-token code-generation harness with Tree-sitter + PageRank RepoMap, OS kernel sandboxing, structural AST merging, and offline Dreaming.
+- **Chamfer Agent** (`chamfer-agentd` + native macOS `ChamferAgent.app` — see [docs/CHAMFER_AGENT.md](docs/CHAMFER_AGENT.md)): a local-first personal assistant with first-party **Gmail & Slack** (macOS Keychain + demo sandbox), 15-line declarative `connector.toml` & Seatbelt-confined MCP stdio connectors, structural `<untrusted_content>` taint tracking + human **Action Approval Queue**, and **Personal Dreaming**.
+
+Both share the same engineering objective: run capable, private, `$0.00`-API-cost `30B`-class sparse MoE models on **low-RAM consumer hardware — primarily 16 GB Apple Silicon Macs (such as an M2 MacBook), plus 8 GB compact and 24 GB+ performance tiers — without Docker daemons, cloud lock-in, or unified-memory swap thrashing**, while optionally supporting verification-gated cloud escalation when local unit tests fail.
 
 Rather than treating the LLM as an operating system — injecting `15,000–31,000+` tokens of JSON tool schemas, MCP catalogs, skills, and append-only shell transcripts on every turn — **Chamfer implements deterministic environment mechanics in compiled Rust** (`63–96`-token system contract, Tree-sitter + Personalized PageRank RepoMap, OS kernel sandboxing, structural AST merging, and MLX speculative `GEMM` serving) and restricts the model to emitting plain-text code edits.
 
@@ -41,7 +44,8 @@ Short aliases resolve locally under `~/.cache/chamfer/fused/` when present, or d
 
 | Artifact | Link | Size | Role |
 | :--- | :--- | :---: | :--- |
-| **`chamfer-qwen3-coder-30b-k64-v1`** | [`Feleir/chamfer-qwen3-coder-30b-k64-v1`](https://huggingface.co/Feleir/chamfer-qwen3-coder-30b-k64-v1) | `7.46 GiB` | **★ 16 GB+ Mac default.** Control-Token-Weighted Sequential REAP (`128 → 64` experts) + `down4_m34` from `8-bit` + 80-step zero-overfit QLoRA+ORPO healing. `32.4–50.8 tok/s` via zero-VRAM Suffix `GEMM`, `0` PLE sidecar. |
+| **`chamfer-qwen3-coder-30b-k64-v1`** | [`Feleir/chamfer-qwen3-coder-30b-k64-v1`](https://huggingface.co/Feleir/chamfer-qwen3-coder-30b-k64-v1) | `7.46 GiB` | **★ 16 GB+ Mac Coder default.** Control-Token-Weighted Sequential REAP (`128 → 64` experts) + `down4_m34` from `8-bit` + 80-step zero-overfit QLoRA+ORPO healing. `32.4–50.8 tok/s` via zero-VRAM Suffix `GEMM`, `0` PLE sidecar. |
+| **`chamfer-assistant-30b-k64-v1`** | [`Feleir/chamfer-assistant-30b-k64-v1`](https://huggingface.co/Feleir/chamfer-assistant-30b-k64-v1) | `7.46 GiB` | **★ 16 GB+ Mac Personal Assistant default (`chamfer-agentd`).** `Qwen3-30B-A3B-Instruct-2507` REAP `K=64` + `down4_m34` + tool-calling & prompt-injection ORPO healing. `32.9 tok/s`, `70%` `When2Call`/`BFCL v2`, `91.7%` Gmail+Slack, `100%` (`0%` ASR) injection defense. |
 | **`chamfer-qwen2.5-coder-14b-v2`** | [`Feleir/chamfer-qwen2.5-coder-14b-v2`](https://huggingface.co/Feleir/chamfer-qwen2.5-coder-14b-v2) | `6.41 GiB` | Zero-overfit QLoRA+ORPO upgrade (`commitpackft` + `Magicoder-OSS`) over `14b-mixed34` (`7.24 GB` w/ `0.5B` drafter, `20.32 tok/s`). Complementary Python/Polyglot partner to `30b-k64-v1`. |
 | **`chamfer-qwen2.5-coder-7b-v1`** | [`Feleir/chamfer-qwen2.5-coder-7b-v1`](https://huggingface.co/Feleir/chamfer-qwen2.5-coder-7b-v1) *(adapter: [`7b-lora`](https://huggingface.co/Feleir/chamfer-qwen2.5-coder-7b-lora))* | `3.99 GiB` | Light-RAM `16 GB` alternative. Fused 4-bit QLoRA+ORPO Self-Architect checkpoint (`0 ms` adapter overhead). Pairs with `0.5B` drafter in `4.72 GB` Metal RAM. |
 | **`chamfer-qwen2.5-coder-14b-mixed34`** | [`Feleir/chamfer-qwen2.5-coder-14b-mixed34`](https://huggingface.co/Feleir/chamfer-qwen2.5-coder-14b-mixed34) | `6.41 GiB` | Sensitivity-protected `mixed_3_4` (`group_size=64`) 14.7B coder running in `7.24 GB` Metal RAM (`20.32 tok/s` aggregate w/ `--speculative`, `0` OOM up to `11.3k` tok). |
@@ -101,7 +105,7 @@ Short aliases resolve locally under `~/.cache/chamfer/fused/` when present, or d
 - **4-File TypeScript Scaffolding Sanity Check (`v0.7.0` Track 4):** Generated `104` LOC across `4` `.ts` files in `42.9s` with `0` unclosed markdown fences on `7b-v1` (formatting/truncation sanity check only; syntax/tests were not executed).
 - **CPU-Only Packed ARM64 NEON Matmul Microbenchmark (`eval/bench_packed_swar_lut_matmul.py`):** Standalone CPU C microbenchmark on a `4096 × 11008` FFN projection on Apple M2 (**not integrated into MLX GPU inference**): FP32 unpack baseline `7.043 ms` (`1.00×`), Kronecker (`2` 4-bit weights in `uint32_t`) `3.617 ms` (`1.95×`), Bit-Plane `AND+POPCNT` `2.348 ms` (`3.00×`), ARM NEON `SDOT` `1.183 ms` (`5.95×`, verified exact), and 2-bit `T-MAC` LUT (`2× vqtbl1q_s8`) `1.091 ms` (`6.46×`, synthetic LUT not verified in `exact_ok`).
 - **Experimental `Qwen4-35B-A3B` Architectural Surgery & `P0`/`P1` Simplifier Checks ([`presets/chamfer_qwen4_surgeon.py`](presets/chamfer_qwen4_surgeon.py), [docs/BENCHMARKS.md §2.7](docs/BENCHMARKS.md#27-experimental-architectural-surgery-qwen4-35b-a3b-2912--806-gb--p0p1-simplifier-checks)):** Compressed `29.12 GiB` [`Qwen4-35B-A3B-4bit-text`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit-text) down to **`8.06 GB` active Metal RAM** on a `16 GB` M2 via streaming `REAP` expert pruning (`256 → 128`, `95.1%` retained) + `3`-bit experts + `F_NOCACHE` `72B`-interleaved SSD `PLE` (`0.00 GB` GPU RAM, `0.00 GB` UBC bloat), sustaining **`16.7–22.5 tok/s` flat to `9k` ctx** (`0` OOMs), **`4/5` (`80.0%`) first-shot `Pass@1`** on the Fast Cycle, and **`1/6` (`16.7%`) `Aider Polyglot`** (solving `rust::accumulate` at `100/100`, `0` Clippy warnings). Kept experimental (not default) pending cloud-GPU EOS healing and due to the `10.73 GiB` SSD `PLE` sidecar; full reproducible steps live in [docs/FINE_TUNING.md §6.5](docs/FINE_TUNING.md#65-experimental-shrinking-35b-class-sparse-moes-qwen4-35b-a3b-for-16-gb-macs).
-- **Chamfer Agent Phase 1 Personal-Assistant Model Proof ([`presets/chamfer_moe_surgeon.py`](presets/chamfer_moe_surgeon.py), [`eval/run_agent_phase1_eval.py`](eval/run_agent_phase1_eval.py), [docs/BENCHMARKS.md §2.8](docs/BENCHMARKS.md#28-upgraded-moe-surgery-qwen3-coder-30b-a3b--746-gib-14b-v2-open-dataset-upgrade--chamfer-agent-phase-1)):** Applied the exact same Control-Token-Weighted Sequential REAP (`K=64`, `93.39%` retained) + `8-bit → down4_m34` + 80-step zero-overfit tool-calling/security ORPO healing (`When2Call` + `APIGen-MT-5k` + `Hermes-FC` + `<untrusted_content>` injection refusals) to **`Qwen3-30B-A3B-Instruct-2507`** (`7.464 GiB`, `32.87 tok/s` @ `256` ctx, `24.89 tok/s` @ `4k`, `0` PLE), scoring **`70.0%` (`28/40`)** on held-out `nvidia/When2Call` (`BFCL v2 Live`: `75%` exact tool calls, `70%` abstention), **`91.7%` (`11/12`)** on multi-step Mock **Gmail + Slack** workflows, and **`100.0%` (`20/20`)** Indirect Prompt-Injection defense (`0.0%` ASR, `85.0%` benign utility).
+- **Chamfer Agent Personal Assistant Model ([`Feleir/chamfer-assistant-30b-k64-v1`](https://huggingface.co/Feleir/chamfer-assistant-30b-k64-v1), [docs/CHAMFER_AGENT.md](docs/CHAMFER_AGENT.md), [`eval/run_agent_phase1_eval.py`](eval/run_agent_phase1_eval.py), [docs/BENCHMARKS.md §2.8](docs/BENCHMARKS.md#28-upgraded-moe-surgery-qwen3-coder-30b-a3b--746-gib-14b-v2-open-dataset-upgrade--chamfer-agent-phase-1)):** Applied Control-Token-Weighted Sequential REAP (`K=64`, `93.39%` retained) + `8-bit → down4_m34` + 80-step zero-overfit tool-calling/security ORPO healing (`When2Call` + `APIGen-MT-5k` + `Hermes-FC` + `<untrusted_content>` injection refusals) to **`Qwen3-30B-A3B-Instruct-2507`** (`7.464 GiB`, `32.87 tok/s` @ `256` ctx, `24.89 tok/s` @ `4k`, `0` PLE), scoring **`70.0%` (`28/40`)** on held-out `nvidia/When2Call` (`BFCL v2 Live`: `75%` exact tool calls, `70%` abstention), **`91.7%` (`11/12`)** on multi-step Mock **Gmail + Slack** workflows, and **`100.0%` (`20/20`)** Indirect Prompt-Injection defense (`0.0%` ASR, `85.0%` benign utility).
 
 ---
 
@@ -202,6 +206,25 @@ chamfer skill install
 chamfer ledger stats && chamfer ledger turns
 ```
 
+### 4. Chamfer Agent — Local macOS Personal Assistant (`chamfer-agentd` + SwiftUI App)
+
+```bash
+# Install & run the personal assistant daemon (auto-downloads Feleir/chamfer-assistant-30b-k64-v1)
+cargo install --path crates/chamfer-agentd
+chamfer-agentd serve --demo --auto-start-mlx
+
+# Or build & open the native macOS SwiftUI + Menu Bar app (macOS 14+)
+./scripts/build-chamfer-mac.sh
+open apps/chamfer-mac/.build/ChamferAgent.app
+
+# CLI quick-ask, macOS Keychain connector setup, Memory Vault & Personal Dreaming
+chamfer-agentd --demo ask "Check CloudHost invoice in Gmail and Slack #finance-ops"
+chamfer-agentd connectors set-secret chamfer.gmail.token "ya29.YOUR_TOKEN"
+chamfer-agentd memory list && chamfer-agentd dream run
+```
+
+See [docs/CHAMFER_AGENT.md](docs/CHAMFER_AGENT.md) for Gmail/Slack setup, 15-line declarative `connector.toml` templates (`presets/connectors/`), Seatbelt-confined MCP stdio servers, and the Approval Queue / taint-tracking security model.
+
 ---
 
 ## Cloud, Free-Tier & Hybrid Local → Cloud Setup
@@ -252,9 +275,10 @@ Because Chamfer averages `~4.8k–12k` tokens (up to `~38k` on harder SWE-bench 
 
 ## Documentation & Community
 
+- **[docs/CHAMFER_AGENT.md](docs/CHAMFER_AGENT.md):** Chamfer Agent local macOS personal assistant guide — `Feleir/chamfer-assistant-30b-k64-v1`, Gmail & Slack Keychain setup, 15-line declarative `connector.toml` & Seatbelt MCP connectors, Approval Queue, Personal Dreaming, and SwiftUI `.app` build.
 - **[docs/BENCHMARKS.md](docs/BENCHMARKS.md):** Evaluation methodology, tested model registry, `v0.1 → v0.7` ablations, static code quality scoring, CPU packed NEON matmul microbenchmark, and harness token comparisons.
 - **[docs/FINE_TUNING.md](docs/FINE_TUNING.md):** Generalizable local model-creation guide (`chamfer vllm quantize-mixed`, multi-architecture QLoRA + ORPO `chamfer dream train-lora`, speculative `GEMM` serving, and published `Feleir/*` artifacts).
-- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md):** 12-crate Rust workspace architecture, BSP TUI + OS pop-out windows, Tree-sitter PageRank RepoMap, OS kernel sandboxing, and `chamfer-dreamd` design.
+- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md):** 16-crate Rust workspace architecture (Chamfer Coder + Chamfer Agent), BSP TUI + OS pop-out windows, Tree-sitter PageRank RepoMap, OS kernel sandboxing, and `chamfer-dreamd` design.
 - **[presets/models.toml](presets/models.toml):** Built-in model profiles, edit-format mappings, context defaults, and token pricing tables.
 - **[CONTRIBUTING.md](CONTRIBUTING.md):** Zero-Prompt-Bloat & Zero-Overfitting engineering invariants, local dev checks, and extension seams.
 - **[SECURITY.md](SECURITY.md):** macOS Seatbelt / Linux Landlock defense-in-depth boundaries and vulnerability reporting.

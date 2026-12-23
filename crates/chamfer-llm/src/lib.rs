@@ -341,6 +341,14 @@ mod tests {
             Some("Feleir/chamfer-qwen3.5-4b-patch-v1")
         );
         assert_eq!(
+            resolve_remote_hf_alias("chamfer-assistant-30b-k64-v1"),
+            Some("Feleir/chamfer-assistant-30b-k64-v1")
+        );
+        assert_eq!(
+            infer_default_speculative_drafter("chamfer-assistant-30b-k64-v1"),
+            None
+        );
+        assert_eq!(
             resolve_remote_hf_alias("chamfer-qwen3-coder-30b-k64-v1"),
             Some("Feleir/chamfer-qwen3-coder-30b-k64-v1")
         );

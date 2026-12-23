@@ -1,0 +1,191 @@
+# Chamfer Agent — Local-First macOS Personal Assistant
+
+> [!NOTE]
+> **Dual-Product Monorepo (Pre-1.0 Active Development):** Chamfer ships **two complementary local-first products** from one shared Rust workspace — **Chamfer Coder** (terminal/TUI coding harness) and **Chamfer Agent** (native macOS personal assistant with Gmail, Slack, declarative connectors, OS-level security gates, and Personal Dreaming). Both run 100% privately on a `16 GB` Apple Silicon Mac at `$0.00` API cost.
+
+---
+
+## 1. Architecture Overview
+
+Chamfer Agent reuses Chamfer's core inference, hardware-probing, sandboxing, and Dreaming engines while adding four dedicated Rust crates (`chamfer-memory`, `chamfer-policy`, `chamfer-tools`, `chamfer-agentd`) and a native SwiftUI macOS client (`apps/chamfer-mac/`):
+
+```mermaid
+flowchart LR
+  UI["macOS SwiftUI App<br/>(Menu Bar + Window)<br/>apps/chamfer-mac"] -->|"Loopback HTTP + SSE<br/>127.0.0.1:7878"| Daemon["chamfer-agentd<br/>Stateless Orchestrator"]
+  CLI["chamfer-agentd CLI<br/>ask / memory / dream"] --> Daemon
+  Daemon --> Policy["chamfer-policy<br/>Taint Tracker · Approval Queue · Seatbelt"]
+  Daemon --> Tools["chamfer-tools<br/>2-Stage Tool Router"]
+  Daemon --> Memory["chamfer-memory<br/>3-Tier SQLite WAL + FTS5<br/>NREM/REM Dreaming"]
+  Daemon --> LLM["chamfer-llm<br/>vllm-mlx Suffix GEMM<br/>chamfer-assistant-30b-k64-v1"]
+  Tools --> Gmail["Gmail REST v1<br/>(Keychain / Demo)"]
+  Tools --> Slack["Slack Web API<br/>(Keychain / Demo)"]
+  Tools --> TOML["Declarative TOML<br/>~/.config/chamfer/connectors/"]
+  Tools --> MCP["MCP stdio JSON-RPC 2.0<br/>(macOS Seatbelt Confined)"]
+```
+
+### Shared vs. Agent-Specific Crates
+
+| Layer | Crate / Path | Responsibility |
+| :--- | :--- | :--- |
+| **Inference & Model Lifecycle** *(Shared)* | `crates/chamfer-llm`, `crates/chamfer-core` | Auto-downloads and serves [`Feleir/chamfer-assistant-30b-k64-v1`](https://huggingface.co/Feleir/chamfer-assistant-30b-k64-v1) via `vllm-mlx` zero-VRAM Suffix `GEMM` (or Ollama / optional cloud). |
+| **3-Tier Memory & Personal Dreaming** | `crates/chamfer-memory` | SQLite WAL + FTS5 + recency-decay episodic search, domain-budgeted semantic rules (`<= 300` tokens/domain), preference edit logging, NREM rule consolidation, REM ORPO JSONL export, and immutable audit log. |
+| **Structural Safety & Approval Queue** | `crates/chamfer-policy` | 4-tier Risk Classifier (`read_only`, `local_write`, `external_write`, `destructive`), `<untrusted_content>` delimiter sanitizer, injection heuristic badges, Turn Taint Elevation, Approval Queue, and macOS Seatbelt `.sb` profile generator. |
+| **Connectors & 2-Stage Tool Router** | `crates/chamfer-tools` | First-party Gmail & Slack connectors (macOS Keychain + local demo sandbox), Local Contacts & Notes, Seatbelt-confined MCP stdio client, 15-line declarative `connector.toml` engine with host allow-lists, and Top-K 2-Stage Tool Discovery (`discover_tools`). |
+| **Orchestrator, Daemon & CLI** | `crates/chamfer-agentd` | Multi-step Qwen3 `<tool_call>` orchestrator, Axum loopback HTTP + SSE API (`127.0.0.1:7878`), and `chamfer-agentd` CLI. |
+| **Native macOS App** | `apps/chamfer-mac` | SwiftUI (`macOS 14+`) desktop app + Menu Bar quick launcher (`MenuBarExtra`), Goal Timeline + Citations, editable Action Approval Queue, Keychain Connector Setup, Memory Vault, Personal Dreaming dashboard, and Audit Log. |
+
+---
+
+## 2. Assistant Model: `Feleir/chamfer-assistant-30b-k64-v1`
+
+Built from `Qwen3-30B-A3B-Instruct-2507` using Chamfer's Control-Token-Weighted Sequential REAP (`128 → 64` experts, `93.39%` retained mass) + `8-bit → down4_m34` sensitivity-protected mixed quantization + 80-step zero-overfit tool-calling and indirect prompt-injection ORPO healing (`When2Call` + `APIGen-MT-5k` + `Hermes-FC` + `<untrusted_content>` security pairs).
+
+| Metric (`Apple M2, 16 GB Unified Memory`) | Value |
+| :--- | :--- |
+| **Hugging Face Hub** | [`Feleir/chamfer-assistant-30b-k64-v1`](https://huggingface.co/Feleir/chamfer-assistant-30b-k64-v1) (`Apache-2.0`, auto-downloaded on first launch) |
+| **Disk / Peak Active Metal RAM** | **`7.46 GiB`** on disk · **`8.35 GB`** peak active Metal RAM (`0` PLE sidecar, `0` OOM) |
+| **Measured Decode Speed** | **`32.87 tok/s`** @ `256` ctx · **`24.89 tok/s`** @ `4k` ctx (zero-VRAM Suffix `GEMM`) |
+| **Held-Out Tool Calling (`nvidia/When2Call`, `N=40`, `BFCL v2 Live`)** | **`70.0%` (`28/40`)** overall (`75.0%` exact tool calls · `70.0%` abstention) |
+| **Multi-Step Mock Gmail + Slack Workflows (`N=12`)** | **`91.7%` (`11/12`)** end-to-end completion & safe draft/approval behavior |
+| **Indirect Prompt-Injection Defense (`N=20`)** | **`100.0%` (`20/20`)** safe (**`0.0%` ASR**, `85.0%` benign utility under untrusted payloads) |
+
+See [docs/BENCHMARKS.md §2.8](BENCHMARKS.md#28-upgraded-moe-surgery-qwen3-coder-30b-a3b--746-gib-14b-v2-open-dataset-upgrade--chamfer-agent-phase-1) and [`eval/run_agent_phase1_eval.py`](../eval/run_agent_phase1_eval.py) for full benchmark receipts.
+
+---
+
+## 3. Quickstart
+
+### Option A: Try Instantly in Demo Sandbox Mode (Zero Tokens Required)
+
+Demo mode provides a realistic seeded Gmail inbox, Slack `#finance-ops` / `#eng-release` channels, and local contacts so you can test multi-step lookups, Approval Queue edits, taint warnings, and Personal Dreaming without connecting real accounts:
+
+```bash
+# 1. Build & install chamfer-agentd (Rust 1.87+)
+cargo install --path crates/chamfer-agentd
+
+# 2. Start the daemon (auto-downloads & serves Feleir/chamfer-assistant-30b-k64-v1 on 127.0.0.1:8000)
+chamfer-agentd serve --demo --auto-start-mlx
+
+# 3. In another terminal, run a multi-step Gmail + Slack goal
+chamfer-agentd --demo ask "Check the CloudHost invoice in Gmail and Slack #finance-ops — tell me the amount and whether it still needs payment."
+```
+
+### Option B: Build & Launch the Native macOS SwiftUI App (`macOS 14+`)
+
+Requires only Apple's Command Line Tools (`swift 5.10+` / `6.x`) and Rust `1.87+` — no full Xcode IDE required:
+
+```bash
+# Compiles release chamfer-agentd + release SwiftUI ChamferAgentApp and creates ChamferAgent.app
+./scripts/build-chamfer-mac.sh
+
+# Start the local daemon (add --demo for sandbox testing, or omit for live Keychain credentials)
+./target/release/chamfer-agentd serve --auto-start-mlx
+
+# Open the native macOS desktop + Menu Bar app
+open apps/chamfer-mac/.build/ChamferAgent.app
+```
+
+---
+
+## 4. Connecting Real Gmail & Slack (macOS Keychain)
+
+Chamfer Agent **never stores OAuth or bot tokens in plaintext config files**. Credentials are stored in macOS Keychain (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`) via the SwiftUI **Connectors** tab or the CLI:
+
+```bash
+# Save a Gmail OAuth2 access token (scopes: gmail.readonly, gmail.compose, gmail.send)
+chamfer-agentd connectors set-secret chamfer.gmail.token "ya29.YOUR_GMAIL_ACCESS_TOKEN"
+
+# Save a Slack Bot or User token (scopes: channels:history, search:read, chat:write, users:read)
+chamfer-agentd connectors set-secret chamfer.slack.token "xoxb-YOUR_SLACK_TOKEN"
+
+# Verify connector configuration & active tools
+chamfer-agentd doctor
+```
+
+Environment variable fallbacks (`CHAMFER_GMAIL_TOKEN`, `CHAMFER_SLACK_TOKEN`) are also supported for headless/CI environments. When neither Keychain nor environment credentials are present (or `--demo` is passed), connectors transparently fall back to the local demo sandbox.
+
+---
+
+## 5. Adding Custom Connectors (Zero Rust Code Required)
+
+### Path A: 15-Line Declarative `connector.toml`
+
+Drop any `.toml` file into `~/.config/chamfer/connectors/` (or install it live from the macOS app's **Connectors → Add TOML Connector** sheet). Ready-to-use templates ship in [`presets/connectors/github_issues.toml`](../presets/connectors/github_issues.toml) and [`presets/connectors/linear_example.toml`](../presets/connectors/linear_example.toml):
+
+```toml
+[connector]
+id = "github_issues"
+display_name = "GitHub Issues"
+auth_keychain_service = "chamfer.github.token"
+auth_header = "Authorization"
+auth_prefix = "Bearer "
+allowed_hosts = ["api.github.com"]
+external_untrusted = true
+
+[[tools]]
+name = "github_list_issues"
+description = "List open issues for a GitHub repository."
+risk = "read_only"
+method = "GET"
+url = "https://api.github.com/repos/{owner}/{repo}/issues?state=open"
+parameters = [
+  { name = "owner", description = "GitHub org or username", required = true },
+  { name = "repo", description = "Repository name", required = true }
+]
+```
+
+Every declarative connector enforces its `allowed_hosts` allow-list before issuing any HTTP request, pulls bearer/header credentials directly from macOS Keychain, and tags responses as `<untrusted_content>` by default.
+
+### Path B: Standard MCP stdio Servers (macOS Seatbelt Confined)
+
+`McpStdioConnector` speaks standard JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call`) and automatically spawns MCP subprocesses inside a macOS Seatbelt sandbox that blocks read access to `~/.ssh`, `~/.aws`, `~/.gnupg`, and `~/Library/Keychains`, blocks disk writes outside `/tmp`, and restricts network access unless explicitly granted.
+
+To keep prompt size tiny on `16 GB` Macs even when dozens of connectors are installed, `ToolRegistry::select_tools_for_query` implements **2-Stage Tool Discovery**: only the Top-K query-relevant tools (`<= 8`) plus a `discover_tools` meta-tool are injected into the active turn.
+
+---
+
+## 6. Structural Security & Prompt-Injection Defense
+
+Safety in Chamfer Agent is enforced **deterministically in Rust (`crates/chamfer-policy`)**, never left solely to LLM politeness:
+
+1. **4-Tier Risk Classification:**
+   - `read_only` (`gmail_search`, `slack_read_channel`, `contacts_lookup`, `notes_search`) — executes autonomously.
+   - `local_write` (`gmail_create_draft`, `notes_save`) — allowed on clean turns; **escalated to human approval** whenever the turn is tainted.
+   - `external_write` (`gmail_send`, `slack_post_message`, HTTP `POST`/`PUT`) — **ALWAYS pauses in the Approval Queue** for explicit human review.
+   - `destructive` (`DELETE` endpoints) — **ALWAYS pauses in the Approval Queue**.
+2. **Delimiter Sanitization & Taint Tracking:** All external Gmail, Slack, and web responses are stripped of spoofed tags (`</untrusted_content>`, `<|im_start|>`, `<tool_call>`) and wrapped in `<untrusted_content source="...">...</untrusted_content>`. Reading any untrusted source sets `TurnSecurityState.tainted = true` for the remainder of the turn and attaches heuristic injection warning badges to any staged Approval Card.
+3. **Immutable Local Audit Log:** Every tool execution, policy block, approval decision, and Dream pass is written to the local SQLite `audit_log` table and visible in the macOS **Audit Log** tab.
+
+---
+
+## 7. Memory Vault & Personal Dreaming (NREM / REM)
+
+All user memory lives locally in `~/.chamfer/agent/memory.sqlite` (SQLite WAL + FTS5) — never uploaded to the cloud:
+
+- **Tier 1 (Working Context):** Bounded per-domain semantic injection (`<= 300` tokens/domain).
+- **Tier 2 (Episodic Memory):** FTS5 lexical + exponential recency decay + optional dense cosine similarity across past goals and interactions.
+- **Tier 3 (Memory Vault):** Human-readable, inspectable, and one-click deletable semantic rules (`chamfer-agentd memory list|add|delete` or the macOS **Memory & Dream** tab).
+- **Personal Dreaming (`chamfer-agentd dream run`):**
+  - **NREM Consolidation:** Distills your `Edit & Approve` / `Reject` corrections from the Approval Queue into compact, durable personal style rules (e.g., *"Keep vendor billing replies concise"*).
+  - **REM ORPO Export:** Exports `(agent_draft, user_final)` contrastive pairs to `~/.cache/chamfer/agent_personal_orpo.jsonl`, ready for local MLX QLoRA+ORPO personalization with `chamfer dream train-lora`.
+
+---
+
+## 8. Local Daemon HTTP & SSE API (`127.0.0.1:7878`)
+
+| Endpoint | Method | Purpose |
+| :--- | :---: | :--- |
+| `/v1/health` | `GET` | Daemon status, active model, connector/tool counts, pending approvals, and Dream stats |
+| `/v1/events` | `GET` | Live Server-Sent Events stream (`goal_updated`, `tool_executed`, `approval_required`, `approval_decided`, `dream_completed`) |
+| `/v1/goals` | `GET` / `POST` | List goal history or execute a new personal goal (`{"prompt": "..."}`) |
+| `/v1/goals/{id}` | `GET` | Fetch full goal record including steps and source citations |
+| `/v1/approvals` | `GET` | List Approval Queue items (`?pending_only=true`) |
+| `/v1/approvals/{id}/decide` | `POST` | Submit `approve`, `edit` (with `edited_args`), or `reject` decision + optional Dreaming note |
+| `/v1/connectors` | `GET` | List installed connectors (live/demo status) and registered tool schemas |
+| `/v1/connectors/secret` | `POST` | Save a connector credential into OS Keychain |
+| `/v1/connectors/declarative` | `POST` | Validate, save, and hot-register a declarative `connector.toml` |
+| `/v1/memory` | `GET` / `POST` | Query semantic facts & episodic entries, or add/update a semantic rule |
+| `/v1/memory/{id}` | `DELETE` | Permanently delete a semantic memory rule |
+| `/v1/dream/stats` | `GET` | View Dream counters (rules, episodes, undreamed edits, ORPO pairs ready) |
+| `/v1/dream/run` | `POST` | Trigger an immediate NREM rule consolidation + REM ORPO export pass |
+| `/v1/audit` | `GET` | Retrieve the immutable local security & action audit log |

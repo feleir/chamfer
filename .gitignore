@@ -2,6 +2,10 @@
 /target/
 **/*.rs.bk
 
+# Swift / macOS app build artifacts
+apps/chamfer-mac/.build/
+.swiftpm/
+
 # Chamfer runtime directories (ephemeral worktrees, sockets, local ledger, sandboxes)
 .chamfer/worktrees/
 .chamfer/ledger/

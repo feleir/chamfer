@@ -1027,6 +1027,9 @@ pub fn resolve_remote_hf_alias(hf_model: &str) -> Option<&'static str> {
         .to_ascii_lowercase()
         .as_str()
     {
+        "chamfer-assistant-30b-k64-v1"
+        | "feleir/chamfer-assistant-30b-k64-v1"
+        | "chamfer-assistant-30b-k64-healed" => Some("Feleir/chamfer-assistant-30b-k64-v1"),
         "chamfer-qwen3-coder-30b-k64-v1"
         | "feleir/chamfer-qwen3-coder-30b-k64-v1"
         | "chamfer-qwen3-coder-30b-k64-healed" => Some("Feleir/chamfer-qwen3-coder-30b-k64-v1"),
@@ -1317,6 +1320,10 @@ pub fn discover_mlx_models(custom_hf_hub_dir: Option<&Path>) -> Vec<VllmMlxCandi
     models.sort_by_key(|m| m.cached_bytes.unwrap_or(u64::MAX));
 
     for (rec_id, note) in [
+        (
+            "Feleir/chamfer-assistant-30b-k64-v1",
+            "~7.46 GiB · ★ Chamfer Agent Default · REAP K=64/128 pruned+healed Qwen3-30B-A3B-Instruct-2507 (32.9 tok/s, 91.7% Gmail+Slack, 100% injection defense)",
+        ),
         (
             "Feleir/chamfer-qwen3-coder-30b-k64-v1",
             "~7.46 GiB · ★ 16GB+ Default · REAP K=64/128 pruned+healed Qwen3-Coder-30B-A3B (32-51 tok/s Suffix GEMM, 0 PLE, solves rust::alphametics P@1 & 50% CRUST compile!)",

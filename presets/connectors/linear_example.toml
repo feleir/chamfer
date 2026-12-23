@@ -1,0 +1,20 @@
+# Example Declarative Connector Template for Linear Tasks
+# Copy to `~/.config/chamfer/connectors/linear.toml` and store `chamfer.connector.linear` in macOS Keychain.
+
+[connector]
+id = "linear"
+display_name = "Linear"
+description = "Query Linear issues via GraphQL."
+auth_env = "LINEAR_API_KEY"
+keychain_service = "chamfer.connector.linear"
+auth_prefix = ""
+allowed_hosts = ["api.linear.app"]
+external_untrusted = true
+
+[[tools]]
+name = "linear_graphql_query"
+description = "Run a read-only Linear GraphQL query."
+risk = "read_only"
+method = "POST"
+url = "https://api.linear.app/graphql"
+params = { query = "string!" }

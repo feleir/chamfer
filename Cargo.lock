@@ -398,6 +398,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "chamfer-agentd"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chamfer-core",
+ "chamfer-llm",
+ "chamfer-memory",
+ "chamfer-policy",
+ "chamfer-tools",
+ "chrono",
+ "clap",
+ "futures",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "chamfer-bench"
 version = "0.7.0"
 dependencies = [
@@ -537,6 +562,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "chamfer-memory"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "chamfer-patch"
 version = "0.7.0"
 dependencies = [
@@ -554,6 +592,18 @@ dependencies = [
  "tree-sitter",
  "tree-sitter-python",
  "tree-sitter-rust",
+]
+
+[[package]]
+name = "chamfer-policy"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "regex",
+ "serde",
+ "serde_json",
+ "uuid",
 ]
 
 [[package]]
@@ -595,6 +645,24 @@ dependencies = [
  "toml",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "chamfer-tools"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "chamfer-policy",
+ "chrono",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
 ]
 
 [[package]]
@@ -3883,6 +3951,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",

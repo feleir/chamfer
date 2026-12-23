@@ -1,0 +1,30 @@
+# Example Declarative Connector Template for GitHub Issues (15 lines — zero code!)
+# Drop any *.toml file into `~/.config/chamfer/connectors/` to register it automatically.
+# Store your token safely in macOS Keychain via:
+#   security add-generic-password -U -s chamfer.connector.github_issues -a chamfer -w "<TOKEN>"
+
+[connector]
+id = "github_issues"
+display_name = "GitHub Issues"
+description = "Read and comment on GitHub issues using a scoped personal access token."
+auth_env = "GITHUB_TOKEN"
+keychain_service = "chamfer.connector.github_issues"
+allowed_hosts = ["api.github.com"]
+external_untrusted = true
+
+[[tools]]
+name = "github_list_issues"
+description = "List open issues in a GitHub repository (owner/repo)."
+risk = "read_only"
+method = "GET"
+url = "https://api.github.com/repos/{owner}/{repo}/issues"
+params = { owner = "string!", repo = "string!", state = "string=open" }
+query_params = ["state"]
+
+[[tools]]
+name = "github_comment_issue"
+description = "Post a comment on a GitHub issue (external_write — ALWAYS staged for user approval)."
+risk = "external_write"
+method = "POST"
+url = "https://api.github.com/repos/{owner}/{repo}/issues/{issue_number}/comments"
+params = { owner = "string!", repo = "string!", issue_number = "int!", body = "string!" }

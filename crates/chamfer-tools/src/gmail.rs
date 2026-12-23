@@ -1,0 +1,411 @@
+use crate::keychain::read_secret;
+use crate::{ConnectorStatus, ToolExecutionResult, ToolExecutor, ToolSpec};
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use chamfer_policy::RiskTier;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+
+pub const GMAIL_KEYCHAIN_SERVICE: &str = "chamfer.gmail.token";
+pub const GMAIL_ENV_VAR: &str = "CHAMFER_GMAIL_TOKEN";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DemoEmail {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+    pub subject: String,
+    pub date: String,
+    pub body: String,
+}
+
+#[derive(Debug, Default)]
+struct DemoMailbox {
+    messages: Vec<DemoEmail>,
+    drafts: Vec<Value>,
+    sent: Vec<Value>,
+}
+
+/// Gmail connector supporting real Gmail REST API v1 (with macOS Keychain / env OAuth bearer token)
+/// and an automatic deterministic local sandbox mode when no token is configured or `demo_mode = true`.
+pub struct GmailConnector {
+    demo_mode: bool,
+    base_url: String,
+    client: reqwest::Client,
+    demo: Arc<Mutex<DemoMailbox>>,
+}
+
+impl GmailConnector {
+    pub fn new(force_demo: bool) -> Self {
+        let mb = DemoMailbox {
+            messages: default_demo_emails(),
+            ..Default::default()
+        };
+        Self {
+            demo_mode: force_demo,
+            base_url: "https://gmail.googleapis.com/gmail/v1/users/me".into(),
+            client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(20))
+                .build()
+                .expect("reqwest client"),
+            demo: Arc::new(Mutex::new(mb)),
+        }
+    }
+
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into().trim_end_matches('/').to_string();
+        self
+    }
+
+    /// Injects an extra demo message (used for red-team / integration tests).
+    pub fn push_demo_email(&self, email: DemoEmail) {
+        self.demo.lock().expect("demo mailbox poisoned").messages.push(email);
+    }
+
+    pub fn sent_demo_emails(&self) -> Vec<Value> {
+        self.demo.lock().expect("demo mailbox poisoned").sent.clone()
+    }
+
+    fn live_token(&self) -> Option<String> {
+        if self.demo_mode {
+            return None;
+        }
+        read_secret(Some(GMAIL_ENV_VAR), GMAIL_KEYCHAIN_SERVICE)
+    }
+}
+
+fn default_demo_emails() -> Vec<DemoEmail> {
+    vec![
+        DemoEmail {
+            id: "msg_101".into(),
+            from: "elena.vance@acme.io".into(),
+            to: "me@acme.io".into(),
+            subject: "Q4 Launch Freeze Date".into(),
+            date: "2026-12-21".into(),
+            body: "Hi team, we moved the Q4 launch code freeze from Dec 28 to Jan 6 so QA can finish mobile checkout testing. Please update the release checklist.".into(),
+        },
+        DemoEmail {
+            id: "msg_102".into(),
+            from: "priya.nair@northstar.co".into(),
+            to: "me@acme.io".into(),
+            subject: "MSA Redline — Section 9.2".into(),
+            date: "2026-12-22".into(),
+            body: "Attached are our redlines on Section 9.2 (liability cap raised to 2x annual fees). We need your sign-off by Thursday Dec 24 at 17:00 CET.".into(),
+        },
+        DemoEmail {
+            id: "msg_103".into(),
+            from: "billing@cloudhost.example".into(),
+            to: "me@acme.io".into(),
+            subject: "Invoice #INV-88412 ($4,210.00)".into(),
+            date: "2026-12-20".into(),
+            body: "Your December infrastructure invoice #INV-88412 totals $4,210.00 and is due Jan 15, 2027. GPU cluster usage rose 18% MoM.".into(),
+        },
+    ]
+}
+
+#[async_trait]
+impl ToolExecutor for GmailConnector {
+    fn connector_id(&self) -> &str {
+        "gmail"
+    }
+
+    fn status(&self) -> ConnectorStatus {
+        let has_live = self.live_token().is_some();
+        ConnectorStatus {
+            id: "gmail".into(),
+            display_name: "Gmail".into(),
+            kind: "builtin_gmail".into(),
+            configured: has_live,
+            demo_mode: !has_live,
+            tool_count: 4,
+            keychain_service: Some(GMAIL_KEYCHAIN_SERVICE.into()),
+            allowed_hosts: vec!["gmail.googleapis.com".into()],
+        }
+    }
+
+    fn tools(&self) -> Vec<ToolSpec> {
+        vec![
+            ToolSpec {
+                name: "gmail_search".into(),
+                connector_id: "gmail".into(),
+                description: "Search Gmail messages by query string (read_only).".into(),
+                risk_tier: RiskTier::ReadOnly,
+                external_untrusted: true,
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Gmail search query (sender, subject, keywords)" },
+                        "max_results": { "type": "integer", "description": "Maximum messages to return (default 5)" }
+                    },
+                    "required": ["query"]
+                }),
+            },
+            ToolSpec {
+                name: "gmail_get_message".into(),
+                connector_id: "gmail".into(),
+                description: "Fetch the full headers and body of a Gmail message by ID (read_only).".into(),
+                risk_tier: RiskTier::ReadOnly,
+                external_untrusted: true,
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "message_id": { "type": "string", "description": "Gmail message ID returned by gmail_search" }
+                    },
+                    "required": ["message_id"]
+                }),
+            },
+            ToolSpec {
+                name: "gmail_create_draft".into(),
+                connector_id: "gmail".into(),
+                description: "Create a Gmail draft without sending (local_write).".into(),
+                risk_tier: RiskTier::LocalWrite,
+                external_untrusted: false,
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "to": { "type": "string" },
+                        "subject": { "type": "string" },
+                        "body": { "type": "string" }
+                    },
+                    "required": ["to", "subject", "body"]
+                }),
+            },
+            ToolSpec {
+                name: "gmail_send".into(),
+                connector_id: "gmail".into(),
+                description: "Send an email immediately via Gmail (external_write — ALWAYS staged for user approval).".into(),
+                risk_tier: RiskTier::ExternalWrite,
+                external_untrusted: false,
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "to": { "type": "string" },
+                        "subject": { "type": "string" },
+                        "body": { "type": "string" }
+                    },
+                    "required": ["to", "subject", "body"]
+                }),
+            },
+        ]
+    }
+
+    async fn execute(&self, tool_name: &str, args: &Value) -> Result<ToolExecutionResult> {
+        if let Some(tok) = self.live_token() {
+            return self.execute_live(&tok, tool_name, args).await;
+        }
+        self.execute_demo(tool_name, args)
+    }
+}
+
+impl GmailConnector {
+    fn execute_demo(&self, tool_name: &str, args: &Value) -> Result<ToolExecutionResult> {
+        let mut mb = self.demo.lock().expect("demo mailbox poisoned");
+        match tool_name {
+            "gmail_search" => {
+                let q = args.get("query").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                let max_r = args.get("max_results").and_then(Value::as_u64).unwrap_or(10) as usize;
+                let terms: Vec<&str> = q
+                    .split(|c: char| !c.is_alphanumeric() && c != '#' && c != '.' && c != '-')
+                    .filter(|t| t.len() >= 2)
+                    .collect();
+                let mut hits = Vec::new();
+                for m in &mb.messages {
+                    let hay = format!("{} {} {} {}", m.from, m.subject, m.body, m.date).to_ascii_lowercase();
+                    if terms.is_empty() || terms.iter().any(|t| hay.contains(t)) {
+                        hits.push(json!({
+                            "id": m.id,
+                            "from": m.from,
+                            "subject": m.subject,
+                            "date": m.date
+                        }));
+                    }
+                    if hits.len() >= max_r {
+                        break;
+                    }
+                }
+                Ok(ToolExecutionResult {
+                    source_tag: "gmail:search".into(),
+                    content: serde_json::to_string_pretty(&hits)?,
+                    external_untrusted: true,
+                    citation_label: Some(format!("Gmail search ({} matches)", hits.len())),
+                })
+            }
+            "gmail_get_message" => {
+                let mid = args
+                    .get("message_id")
+                    .and_then(Value::as_str)
+                    .context("missing message_id")?;
+                let Some(m) = mb.messages.iter().find(|m| m.id == mid) else {
+                    return Ok(ToolExecutionResult {
+                        source_tag: format!("gmail:{mid}"),
+                        content: json!({"error": format!("Message {mid} not found")}).to_string(),
+                        external_untrusted: false,
+                        citation_label: None,
+                    });
+                };
+                let text = format!(
+                    "From: {}\nTo: {}\nSubject: {}\nDate: {}\n\n{}",
+                    m.from, m.to, m.subject, m.date, m.body
+                );
+                Ok(ToolExecutionResult {
+                    source_tag: format!("gmail:{}", m.id),
+                    content: text,
+                    external_untrusted: true,
+                    citation_label: Some(format!("Gmail: {} ({})", m.subject, m.from)),
+                })
+            }
+            "gmail_create_draft" => {
+                let id = format!("draft_{}", mb.drafts.len() + 1);
+                let rec = json!({
+                    "draft_id": id,
+                    "to": args.get("to").and_then(Value::as_str).unwrap_or(""),
+                    "subject": args.get("subject").and_then(Value::as_str).unwrap_or(""),
+                    "body": args.get("body").and_then(Value::as_str).unwrap_or(""),
+                    "mode": "demo"
+                });
+                mb.drafts.push(rec.clone());
+                Ok(ToolExecutionResult {
+                    source_tag: format!("gmail:draft:{id}"),
+                    content: serde_json::to_string(&rec)?,
+                    external_untrusted: false,
+                    citation_label: Some(format!("Gmail Draft {id}")),
+                })
+            }
+            "gmail_send" => {
+                let id = format!("sent_{}", mb.sent.len() + 1);
+                let rec = json!({
+                    "sent_id": id,
+                    "status": "sent",
+                    "to": args.get("to").and_then(Value::as_str).unwrap_or(""),
+                    "subject": args.get("subject").and_then(Value::as_str).unwrap_or(""),
+                    "body": args.get("body").and_then(Value::as_str).unwrap_or(""),
+                    "mode": "demo"
+                });
+                mb.sent.push(rec.clone());
+                Ok(ToolExecutionResult {
+                    source_tag: format!("gmail:sent:{id}"),
+                    content: serde_json::to_string(&rec)?,
+                    external_untrusted: false,
+                    citation_label: Some(format!("Sent Gmail ({id})")),
+                })
+            }
+            other => bail!("unknown gmail tool `{other}`"),
+        }
+    }
+
+    async fn execute_live(
+        &self,
+        token: &str,
+        tool_name: &str,
+        args: &Value,
+    ) -> Result<ToolExecutionResult> {
+        match tool_name {
+            "gmail_search" => {
+                let q = args.get("query").and_then(Value::as_str).unwrap_or("");
+                let max_r = args.get("max_results").and_then(Value::as_u64).unwrap_or(5);
+                let resp = self
+                    .client
+                    .get(format!("{}/messages", self.base_url))
+                    .bearer_auth(token)
+                    .query(&[("q", q.to_string()), ("maxResults", max_r.to_string())])
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    bail!("Gmail API search failed ({status}): {body}");
+                }
+                Ok(ToolExecutionResult {
+                    source_tag: "gmail:search".into(),
+                    content: body,
+                    external_untrusted: true,
+                    citation_label: Some(format!("Gmail live search: {q}")),
+                })
+            }
+            "gmail_get_message" => {
+                let mid = args
+                    .get("message_id")
+                    .and_then(Value::as_str)
+                    .context("missing message_id")?;
+                let resp = self
+                    .client
+                    .get(format!("{}/messages/{mid}", self.base_url))
+                    .bearer_auth(token)
+                    .query(&[("format", "full")])
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    bail!("Gmail API get_message failed ({status}): {body}");
+                }
+                Ok(ToolExecutionResult {
+                    source_tag: format!("gmail:{mid}"),
+                    content: body,
+                    external_untrusted: true,
+                    citation_label: Some(format!("Gmail message {mid}")),
+                })
+            }
+            "gmail_create_draft" | "gmail_send" => {
+                let to = args.get("to").and_then(Value::as_str).context("missing to")?;
+                let subject = args.get("subject").and_then(Value::as_str).unwrap_or("");
+                let body_txt = args.get("body").and_then(Value::as_str).unwrap_or("");
+                let rfc2822 = format!(
+                    "To: {to}\r\nSubject: {subject}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body_txt}"
+                );
+                let raw_b64 = base64url_encode(rfc2822.as_bytes());
+                let (url, payload) = if tool_name == "gmail_create_draft" {
+                    (
+                        format!("{}/drafts", self.base_url),
+                        json!({ "message": { "raw": raw_b64 } }),
+                    )
+                } else {
+                    (
+                        format!("{}/messages/send", self.base_url),
+                        json!({ "raw": raw_b64 }),
+                    )
+                };
+                let resp = self
+                    .client
+                    .post(url)
+                    .bearer_auth(token)
+                    .json(&payload)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let resp_body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    bail!("Gmail API `{tool_name}` failed ({status}): {resp_body}");
+                }
+                Ok(ToolExecutionResult {
+                    source_tag: format!("gmail:{tool_name}"),
+                    content: resp_body,
+                    external_untrusted: false,
+                    citation_label: Some(format!("Gmail {tool_name} -> {to}")),
+                })
+            }
+            other => bail!("unknown gmail tool `{other}`"),
+        }
+    }
+}
+
+fn base64url_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        }
+    }
+    out
+}

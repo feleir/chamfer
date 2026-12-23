@@ -13,6 +13,10 @@ members = [
     "crates/chamfer-tui",
     "crates/chamfer-cli",
     "crates/chamfer-bench",
+    "crates/chamfer-memory",
+    "crates/chamfer-policy",
+    "crates/chamfer-tools",
+    "crates/chamfer-agentd",
 ]
 
 [workspace.package]
@@ -45,6 +49,9 @@ chamfer-swarm = { version = "0.7.0", path = "crates/chamfer-swarm" }
 chamfer-dream = { version = "0.7.0", path = "crates/chamfer-dream" }
 chamfer-tui = { version = "0.7.0", path = "crates/chamfer-tui" }
 chamfer-bench = { version = "0.7.0", path = "crates/chamfer-bench" }
+chamfer-memory = { version = "0.7.0", path = "crates/chamfer-memory" }
+chamfer-policy = { version = "0.7.0", path = "crates/chamfer-policy" }
+chamfer-tools = { version = "0.7.0", path = "crates/chamfer-tools" }
 
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
@@ -55,7 +62,7 @@ async-trait = "0.1"
 clap = { version = "4.5", features = ["derive", "env"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-reqwest = { version = "0.13", features = ["json", "stream"] }
+reqwest = { version = "0.13", features = ["json", "stream", "query"] }
 futures = "0.3"
 bytes = "1"
 rusqlite = { version = "0.44", features = ["bundled"] }

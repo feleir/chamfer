@@ -1,0 +1,166 @@
+import Foundation
+
+public enum AgentClientError: LocalizedError, Sendable {
+    case invalidURL(String)
+    case httpError(Int, String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidURL(let url):
+            return "Invalid Chamfer daemon URL: \(url)"
+        case .httpError(let code, let body):
+            return "Chamfer daemon returned HTTP \(code): \(body)"
+        }
+    }
+}
+
+/// Async/await HTTP + SSE client talking exclusively to the loopback `chamfer-agentd` daemon.
+public struct AgentClient: Sendable {
+    public let baseURL: URL
+    private let session: URLSession
+
+    public init(baseURL: URL = URL(string: "http://127.0.0.1:7878")!, session: URLSession = .shared) {
+        self.baseURL = baseURL
+        self.session = session
+    }
+
+    private func makeRequest(path: String, method: String = "GET", body: Data? = nil) throws -> URLRequest {
+        guard let url = URL(string: path, relativeTo: baseURL) else {
+            throw AgentClientError.invalidURL(path)
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.timeoutInterval = 180
+        if let body {
+            req.httpBody = body
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        return req
+    }
+
+    private func perform<T: Decodable>(_ req: URLRequest) async throws -> T {
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            let msg = String(data: data, encoding: .utf8) ?? ""
+            throw AgentClientError.httpError(http.statusCode, msg)
+        }
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    public func health() async throws -> HealthResponse {
+        try await perform(try makeRequest(path: "/v1/health"))
+    }
+
+    public func listGoals() async throws -> [GoalRecord] {
+        let resp: GoalsListResponse = try await perform(try makeRequest(path: "/v1/goals"))
+        return resp.goals
+    }
+
+    public func submitGoal(prompt: String) async throws -> GoalRecord {
+        let body = try JSONEncoder().encode(["prompt": prompt])
+        return try await perform(try makeRequest(path: "/v1/goals", method: "POST", body: body))
+    }
+
+    public func listApprovals(pendingOnly: Bool = false) async throws -> [ApprovalRequest] {
+        let q = pendingOnly ? "/v1/approvals?pending_only=true" : "/v1/approvals"
+        let resp: ApprovalsListResponse = try await perform(try makeRequest(path: q))
+        return resp.approvals
+    }
+
+    public func decideApproval(id: String, decision: ApprovalDecisionPayload) async throws -> ApprovalDecisionResponse {
+        let body = try JSONEncoder().encode(decision)
+        return try await perform(try makeRequest(path: "/v1/approvals/\(id)/decide", method: "POST", body: body))
+    }
+
+    public func listConnectors() async throws -> ConnectorsResponse {
+        try await perform(try makeRequest(path: "/v1/connectors"))
+    }
+
+    public func saveConnectorSecret(keychainService: String, token: String) async throws {
+        let payload = ["keychain_service": keychainService, "token": token]
+        let body = try JSONEncoder().encode(payload)
+        let req = try makeRequest(path: "/v1/connectors/secret", method: "POST", body: body)
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw AgentClientError.httpError(http.statusCode, String(data: data, encoding: .utf8) ?? "")
+        }
+    }
+
+    public func installDeclarativeConnector(filename: String, tomlContent: String) async throws {
+        let payload = ["filename": filename, "toml_content": tomlContent]
+        let body = try JSONEncoder().encode(payload)
+        let req = try makeRequest(path: "/v1/connectors/declarative", method: "POST", body: body)
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw AgentClientError.httpError(http.statusCode, String(data: data, encoding: .utf8) ?? "")
+        }
+    }
+
+    public func listMemory(domain: String? = nil, query: String? = nil) async throws -> MemoryResponse {
+        var comps = URLComponents(url: baseURL.appendingPathComponent("v1/memory"), resolvingAgainstBaseURL: false)
+        var items: [URLQueryItem] = []
+        if let domain, !domain.isEmpty { items.append(URLQueryItem(name: "domain", value: domain)) }
+        if let query, !query.isEmpty { items.append(URLQueryItem(name: "q", value: query)) }
+        if !items.isEmpty { comps?.queryItems = items }
+        guard let url = comps?.url else {
+            throw AgentClientError.invalidURL("/v1/memory")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        return try await perform(req)
+    }
+
+    public func upsertFact(domain: String, factText: String) async throws -> SemanticFact {
+        let body = try JSONEncoder().encode(["domain": domain, "fact_text": factText])
+        return try await perform(try makeRequest(path: "/v1/memory", method: "POST", body: body))
+    }
+
+    public func deleteFact(id: String) async throws {
+        let req = try makeRequest(path: "/v1/memory/\(id)", method: "DELETE")
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw AgentClientError.httpError(http.statusCode, String(data: data, encoding: .utf8) ?? "")
+        }
+    }
+
+    public func dreamStats() async throws -> DreamStats {
+        try await perform(try makeRequest(path: "/v1/dream/stats"))
+    }
+
+    public func runDreamPass() async throws -> DreamPassReceipt {
+        try await perform(try makeRequest(path: "/v1/dream/run", method: "POST"))
+    }
+
+    public func listAudit() async throws -> [AuditEntry] {
+        let resp: AuditListResponse = try await perform(try makeRequest(path: "/v1/audit"))
+        return resp.audit
+    }
+
+    /// Streams live Server-Sent Events from `/v1/events`.
+    public func eventStream() -> AsyncStream<AgentEventEnvelope> {
+        let req = try? makeRequest(path: "/v1/events")
+        let session = self.session
+        return AsyncStream { continuation in
+            let task = Task {
+                guard let req else {
+                    continuation.finish()
+                    return
+                }
+                do {
+                    let (bytes, _) = try await session.bytes(for: req)
+                    for try await line in bytes.lines {
+                        if let ev = AgentEventEnvelope.parseSSELine(line) {
+                            continuation.yield(ev)
+                        }
+                    }
+                } catch {
+                    // Stream closed or daemon offline; caller handles reconnect
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+}

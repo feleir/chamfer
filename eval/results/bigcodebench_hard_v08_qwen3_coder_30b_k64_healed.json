@@ -1,0 +1,521 @@
+{
+  "benchmark": "BigCodeBench-Hard (v0.1.4)",
+  "total_tasks": 25,
+  "ab_tasks": 0,
+  "chamfer_full": {
+    "arm": "Chamfer (vllm/chamfer-qwen3-coder-30b-k64-healed, 25 BigCodeBench-Hard tasks)",
+    "tasks": 25,
+    "pass_at_1_count": 8,
+    "pass_at_1_pct": 32.0,
+    "pass_at_2_count": 9,
+    "pass_at_2_pct": 36.0,
+    "lint_clean_solved": 7,
+    "total_ruff_warnings": 4,
+    "avg_cyclomatic_complexity": 2.32,
+    "total_input_tokens": 90939,
+    "total_reasoning_tokens": 0,
+    "total_code_output_tokens": 25650,
+    "total_tokens": 116589,
+    "avg_tokens_per_task": 4663.6,
+    "effective_tokens_per_solved": 12954.3,
+    "total_cost_usd": 0.0,
+    "solved_by_tier": {
+      "vllm/chamfer-qwen3-coder-30b-k64-healed": 9
+    },
+    "total_wall_secs": 1749.84,
+    "samples": [
+      {
+        "task_id": "BigCodeBench/13",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 5,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 5210,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 1271,
+        "total_tokens": 6481,
+        "elapsed_ms": 75988,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen3-coder-30b-k64-healed"
+      },
+      {
+        "task_id": "BigCodeBench/15",
+        "pass_at_1": true,
+        "pass_at_2": true,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 30,
+          "max_cc": 8,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 1546,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 345,
+        "total_tokens": 1891,
+        "elapsed_ms": 26780,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen3-coder-30b-k64-healed"
+      },
+      {
+        "task_id": "BigCodeBench/17",
+        "pass_at_1": false,
+        "pass_at_2": true,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 16,
+          "max_cc": 4,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 2133,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 622,
+        "total_tokens": 2755,
+        "elapsed_ms": 40954,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen3-coder-30b-k64-healed"
+      },
+      {
+        "task_id": "BigCodeBench/19",
+        "pass_at_1": true,
+        "pass_at_2": true,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 14,
+          "max_cc": 4,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 1197,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 183,
+        "total_tokens": 1380,
+        "elapsed_ms": 18229,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen3-coder-30b-k64-healed"
+      },
+      {
+        "task_id": "BigCodeBench/34",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 5,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 7039,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 4538,
+        "total_tokens": 11577,
+        "elapsed_ms": 232941,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen3-coder-30b-k64-healed"
+      },
+      {
+        "task_id": "BigCodeBench/37",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 6,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 3454,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 1283,
+        "total_tokens": 4737,
+        "elapsed_ms": 111089,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen3-coder-30b-k64-healed"
+      },
+      {
+        "task_id": "BigCodeBench/82",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 13,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 6035,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 2281,
+        "total_tokens": 8316,
+        "elapsed_ms": 105754,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen3-coder-30b-k64-healed"
+      },
+      {
+        "task_id": "BigCodeBench/89",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 6,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 2785,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 1234,
+        "total_tokens": 4019,
+        "elapsed_ms": 84327,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen3-coder-30b-k64-healed"
+      },
+      {
+        "task_id": "BigCodeBench/92",
+        "pass_at_1": true,
+        "pass_at_2": true,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 20,
+          "max_cc": 5,
+          "ruff_warnings": 1
+        },
+        "input_tokens": 996,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 308,
+        "total_tokens": 1304,
+        "elapsed_ms": 33725,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen3-coder-30b-k64-healed"
+      },
+      {
+        "task_id": "BigCodeBench/93",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 6,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 3062,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 870,
+        "total_tokens": 3932,
+        "elapsed_ms": 71700,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen3-coder-30b-k64-healed"
+      },
+      {
+        "task_id": "BigCodeBench/99",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 6,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 2907,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 402,
+        "total_tokens": 3309,
+        "elapsed_ms": 36075,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen3-coder-30b-k64-healed"
+      },
+      {
+        "task_id": "BigCodeBench/100",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 6,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 4036,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 1486,
+        "total_tokens": 5522,
+        "elapsed_ms": 73785,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen3-coder-30b-k64-healed"
+      },
+      {
+        "task_id": "BigCodeBench/101",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 6,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 8054,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 677,
+        "total_tokens": 8731,
+        "elapsed_ms": 120247,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen3-coder-30b-k64-healed"
+      },
+      {
+        "task_id": "BigCodeBench/108",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 5,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 5132,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 1089,
+        "total_tokens": 6221,
+        "elapsed_ms": 101159,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen3-coder-30b-k64-healed"
+      },
+      {
+        "task_id": "BigCodeBench/120",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 5,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 11439,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 1074,
+        "total_tokens": 12513,
+        "elapsed_ms": 143178,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen3-coder-30b-k64-healed"
+      },
+      {
+        "task_id": "BigCodeBench/123",
+        "pass_at_1": true,
+        "pass_at_2": true,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 19,
+          "max_cc": 4,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 1241,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 267,
+        "total_tokens": 1508,
+        "elapsed_ms": 19533,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen3-coder-30b-k64-healed"
+      },
+      {
+        "task_id": "BigCodeBench/124",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 5,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 4288,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 1881,
+        "total_tokens": 6169,
+        "elapsed_ms": 101008,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen3-coder-30b-k64-healed"
+      },
+      {
+        "task_id": "BigCodeBench/129",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 5,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 3466,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 1168,
+        "total_tokens": 4634,
+        "elapsed_ms": 60480,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen3-coder-30b-k64-healed"
+      },
+      {
+        "task_id": "BigCodeBench/139",
+        "pass_at_1": true,
+        "pass_at_2": true,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 20,
+          "max_cc": 5,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 1136,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 202,
+        "total_tokens": 1338,
+        "elapsed_ms": 31330,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen3-coder-30b-k64-healed"
+      },
+      {
+        "task_id": "BigCodeBench/147",
+        "pass_at_1": true,
+        "pass_at_2": true,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 23,
+          "max_cc": 4,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 997,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 154,
+        "total_tokens": 1151,
+        "elapsed_ms": 13215,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen3-coder-30b-k64-healed"
+      },
+      {
+        "task_id": "BigCodeBench/161",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 5,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 2917,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 1294,
+        "total_tokens": 4211,
+        "elapsed_ms": 57900,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen3-coder-30b-k64-healed"
+      },
+      {
+        "task_id": "BigCodeBench/162",
+        "pass_at_1": true,
+        "pass_at_2": true,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 16,
+          "max_cc": 4,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 1220,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 234,
+        "total_tokens": 1454,
+        "elapsed_ms": 31161,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen3-coder-30b-k64-healed"
+      },
+      {
+        "task_id": "BigCodeBench/177",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 5,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 4457,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 1055,
+        "total_tokens": 5512,
+        "elapsed_ms": 50453,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen3-coder-30b-k64-healed"
+      },
+      {
+        "task_id": "BigCodeBench/184",
+        "pass_at_1": true,
+        "pass_at_2": true,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 33,
+          "max_cc": 4,
+          "ruff_warnings": 1
+        },
+        "input_tokens": 2002,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 767,
+        "total_tokens": 2769,
+        "elapsed_ms": 50992,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen3-coder-30b-k64-healed"
+      },
+      {
+        "task_id": "BigCodeBench/187",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 5,
+          "max_cc": 1,
+          "ruff_warnings": 2
+        },
+        "input_tokens": 4190,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 965,
+        "total_tokens": 5155,
+        "elapsed_ms": 57834,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen3-coder-30b-k64-healed"
+      }
+    ]
+  },
+  "chamfer_ab_slice": {
+    "arm": "Chamfer (vllm/chamfer-qwen3-coder-30b-k64-healed, matched 0-task A/B)",
+    "tasks": 0,
+    "pass_at_1_count": 0,
+    "pass_at_1_pct": 0.0,
+    "pass_at_2_count": 0,
+    "pass_at_2_pct": 0.0,
+    "lint_clean_solved": 0,
+    "total_ruff_warnings": 0,
+    "avg_cyclomatic_complexity": 0.0,
+    "total_input_tokens": 0,
+    "total_reasoning_tokens": 0,
+    "total_code_output_tokens": 0,
+    "total_tokens": 0,
+    "avg_tokens_per_task": 0.0,
+    "effective_tokens_per_solved": 0.0,
+    "total_cost_usd": 0,
+    "solved_by_tier": {},
+    "total_wall_secs": 0.0,
+    "samples": []
+  },
+  "raw_ollama_ab_slice": {
+    "arm": "Raw Ollama (vllm/chamfer-qwen3-coder-30b-k64-healed, 0-task A/B)",
+    "tasks": 0,
+    "pass_at_1_count": 0,
+    "pass_at_1_pct": 0.0,
+    "pass_at_2_count": 0,
+    "pass_at_2_pct": 0.0,
+    "lint_clean_solved": 0,
+    "total_ruff_warnings": 0,
+    "avg_cyclomatic_complexity": 0.0,
+    "total_input_tokens": 0,
+    "total_reasoning_tokens": 0,
+    "total_code_output_tokens": 0,
+    "total_tokens": 0,
+    "avg_tokens_per_task": 0.0,
+    "effective_tokens_per_solved": 0.0,
+    "total_cost_usd": 0,
+    "solved_by_tier": {},
+    "total_wall_secs": 0.0,
+    "samples": []
+  }
+}

@@ -1,0 +1,50 @@
+{
+  "model": "chamfer-assistant-30b-k64-healed",
+  "load_sec": 2.53,
+  "active_metal_gb": 7.464,
+  "peak_metal_gb": 8.35,
+  "ctx_scaling": {
+    "256": {
+      "prefill_tok_per_sec": 205.4,
+      "decode_ms_per_tok": 30.43,
+      "decode_tok_per_sec": 32.87
+    },
+    "2048": {
+      "prefill_tok_per_sec": 217.9,
+      "decode_ms_per_tok": 37.84,
+      "decode_tok_per_sec": 26.43
+    },
+    "4096": {
+      "prefill_tok_per_sec": 196.4,
+      "decode_ms_per_tok": 40.17,
+      "decode_tok_per_sec": 24.89
+    }
+  },
+  "coding_agg_tok_per_sec": 30.96,
+  "workloads": [
+    {
+      "id": "W1_surgical_search_replace_python",
+      "stopped_eos": false,
+      "prefill_sec": 3.012,
+      "output_tokens": 384,
+      "decode_tok_per_sec": 29.82,
+      "preview": "FILE: src/order_ledger.py\n```\n<<<<<<< SEARCH\n    def subtotal_cents(self) -> int:\n        gross = self.quantity * self.unit_cents\n        discount = (gross * self.discount_bps) // 10000\n        return gross - discount\n=======\n    def subtotal_cents(self) -> int:\n        if self.quantity < 0:\n            raise ValueError(\"quantity must be >= 0\")\n        if se"
+    },
+    {
+      "id": "W2_rust_trait_impl_refactor",
+      "stopped_eos": true,
+      "prefill_sec": 1.854,
+      "output_tokens": 366,
+      "decode_tok_per_sec": 30.56,
+      "preview": "FILE: src/telemetry_ring.rs\n```\n<<<<<<< SEARCH\n    pub fn push(&mut self, sample: MetricSample) {\n        todo!()\n    }\n=======\n    pub fn push(&mut self, sample: MetricSample) {\n        let idx = self.head;\n        self.buf[idx] = Some(sample);\n        self.head = (self.head + 1) % self.buf.len();\n        self.len = self.len + 1;\n    }\n=======\n<<<<<<< SEARC"
+    },
+    {
+      "id": "W3_greenfield_shop_cart_module",
+      "stopped_eos": true,
+      "prefill_sec": 0.914,
+      "output_tokens": 377,
+      "decode_tok_per_sec": 32.64,
+      "preview": "FILE: store/cart.js\n```\nexport function createCart() {\n  let items = [];\n  let subtotal = 0;\n  let discount = 0;\n  let total = 0;\n\n  function addItem(product, qty) {\n    const item = { sku: product.sku, name: product.name, price: product.price, qty };\n    items.push(item);\n    updateTotals();\n  }\n\n  function removeItem(sku) {\n    const index = items.findInde"
+    }
+  ]
+}

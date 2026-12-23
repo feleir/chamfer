@@ -1,0 +1,201 @@
+{
+  "benchmark_name": "CRUST-Bench (C-to-Safe-Rust Repository Migration)",
+  "model": "vllm/chamfer-qwen3-coder-30b-k64-healed",
+  "total_repos": 4,
+  "compile_pass_count": 2,
+  "compile_pass_pct": 50.0,
+  "test_pass_count": 0,
+  "test_pass_pct": 0.0,
+  "safe_rust_pass_count": 0,
+  "safe_rust_pass_pct": 0.0,
+  "avg_quality_score_on_solved": 0.0,
+  "max_peak_step_input_tokens": 9169,
+  "total_tokens": 99964,
+  "avg_tokens_per_repo": 24991.0,
+  "total_elapsed_secs": 1115.621733792,
+  "repos": [
+    {
+      "project": "leftpad",
+      "modules_total": 1,
+      "modules_completed": 0,
+      "compile_pass": true,
+      "test_pass": false,
+      "zero_unsafe": true,
+      "unsafe_blocks_found": 0,
+      "tests_passed": 0,
+      "tests_failed": 1,
+      "peak_single_step_input_tokens": 1739,
+      "total_input_tokens": 3479,
+      "total_output_tokens": 1103,
+      "total_tokens": 4582,
+      "elapsed_ms": 73903,
+      "quality": {
+        "language": "rust",
+        "total_loc": 36,
+        "function_count": 1,
+        "max_fn_lines": 48,
+        "max_cyclomatic_complexity": 9,
+        "avg_cyclomatic_complexity": 9.0,
+        "linter_warnings": 1,
+        "anti_pattern_count": 0,
+        "quality_score": 0.0
+      },
+      "steps": [
+        {
+          "step_id": "mig-leftpad",
+          "target_file": "src/leftpad.rs",
+          "passed": false,
+          "retries_used": 1,
+          "input_tokens": 3479,
+          "output_tokens": 1103,
+          "checkpoint_commit": null
+        }
+      ],
+      "failure_reason": "thread 'tests::test_leftpad' (9309374) panicked at src/leftpad.rs:24:39:\n  L20: while dest_len < npad && dest_len < dest.len() - 1 {\n  L21: if i >= padding_chars.len() {\n  L22: i = 0;\n  L23: }\n  L24: dest[dest_len] = padding_chars[i] as u8;\nerror: test failed, to rerun pass `--bin tests`"
+    },
+    {
+      "project": "CircularBuffer",
+      "modules_total": 1,
+      "modules_completed": 0,
+      "compile_pass": false,
+      "test_pass": false,
+      "zero_unsafe": true,
+      "unsafe_blocks_found": 0,
+      "tests_passed": 0,
+      "tests_failed": 1,
+      "peak_single_step_input_tokens": 9169,
+      "total_input_tokens": 27509,
+      "total_output_tokens": 6827,
+      "total_tokens": 34336,
+      "elapsed_ms": 357596,
+      "quality": {
+        "language": "rust",
+        "total_loc": 172,
+        "function_count": 11,
+        "max_fn_lines": 64,
+        "max_cyclomatic_complexity": 16,
+        "avg_cyclomatic_complexity": 3.8181818181818183,
+        "linter_warnings": 0,
+        "anti_pattern_count": 0,
+        "quality_score": 0.0
+      },
+      "steps": [
+        {
+          "step_id": "mig-circular_buffer",
+          "target_file": "src/circular_buffer.rs",
+          "passed": false,
+          "retries_used": 2,
+          "input_tokens": 27509,
+          "output_tokens": 6827,
+          "checkpoint_commit": null
+        }
+      ],
+      "failure_reason": "src/circular_buffer.rs:43:26: syntax error (unexpected token near `self are char`)\nsrc/circular_buffer.rs: missing required public function `pub fn inter_read(&mut self, length: usize, data_out: &mut [u8], reset_head: bool) -> usize`"
+    },
+    {
+      "project": "bitset",
+      "modules_total": 1,
+      "modules_completed": 0,
+      "compile_pass": true,
+      "test_pass": false,
+      "zero_unsafe": true,
+      "unsafe_blocks_found": 0,
+      "tests_passed": 5,
+      "tests_failed": 7,
+      "peak_single_step_input_tokens": 4034,
+      "total_input_tokens": 8069,
+      "total_output_tokens": 2798,
+      "total_tokens": 10867,
+      "elapsed_ms": 166691,
+      "quality": {
+        "language": "rust",
+        "total_loc": 113,
+        "function_count": 14,
+        "max_fn_lines": 21,
+        "max_cyclomatic_complexity": 6,
+        "avg_cyclomatic_complexity": 2.142857142857143,
+        "linter_warnings": 9,
+        "anti_pattern_count": 0,
+        "quality_score": 0.0
+      },
+      "steps": [
+        {
+          "step_id": "mig-bitset",
+          "target_file": "src/bitset.rs",
+          "passed": false,
+          "retries_used": 1,
+          "input_tokens": 8069,
+          "output_tokens": 2798,
+          "checkpoint_commit": null
+        }
+      ],
+      "failure_reason": "thread 'test_bitset_count' (9323301) panicked at src/bitset.rs:67:23:\n  L63: } else {\n  L64: self.array[byte_index] &= !bit_mask;\n  L65: }\n  L66: let current_count = self.array[byte_index].count_ones() as usize;\n  L67: self.count += (current_count - previous_count) - previous_count;\nthread 'test_bitset_any' (9323300) panicked at src/bin/test_bitset.rs:104:5:\n  L100: \n  L101: for i in 0..8 {\n  L102: bs.set(i, false);\n  L103: }\n  L104: assert_eq!(bs.any(), false);\nleft: true\nright: false\nthread 'test_bitset_none' (9323304) panicked at src/bin/test_bitset.rs:127:5:\n  L123: \n  L124: for i in 0..8 {\n  L125: bs.set(i, false);\n  L126: }\n   ...[truncated]"
+    },
+    {
+      "project": "libbeaufort",
+      "modules_total": 4,
+      "modules_completed": 1,
+      "compile_pass": false,
+      "test_pass": false,
+      "zero_unsafe": true,
+      "unsafe_blocks_found": 0,
+      "tests_passed": 0,
+      "tests_failed": 1,
+      "peak_single_step_input_tokens": 7313,
+      "total_input_tokens": 42537,
+      "total_output_tokens": 7642,
+      "total_tokens": 50179,
+      "elapsed_ms": 517339,
+      "quality": {
+        "language": "rust",
+        "total_loc": 139,
+        "function_count": 8,
+        "max_fn_lines": 67,
+        "max_cyclomatic_complexity": 10,
+        "avg_cyclomatic_complexity": 3.375,
+        "linter_warnings": 2,
+        "anti_pattern_count": 7,
+        "quality_score": 0.0
+      },
+      "steps": [
+        {
+          "step_id": "mig-lib",
+          "target_file": "src/lib.rs",
+          "passed": false,
+          "retries_used": 2,
+          "input_tokens": 21941,
+          "output_tokens": 2884,
+          "checkpoint_commit": null
+        },
+        {
+          "step_id": "mig-tableau",
+          "target_file": "src/tableau.rs",
+          "passed": true,
+          "retries_used": 0,
+          "input_tokens": 2340,
+          "output_tokens": 134,
+          "checkpoint_commit": "4a6c7ef124c89b02f945edce78ded9c4c564b814"
+        },
+        {
+          "step_id": "mig-decrypt",
+          "target_file": "src/decrypt.rs",
+          "passed": false,
+          "retries_used": 2,
+          "input_tokens": 9034,
+          "output_tokens": 2412,
+          "checkpoint_commit": null
+        },
+        {
+          "step_id": "mig-encrypt",
+          "target_file": "src/encrypt.rs",
+          "passed": false,
+          "retries_used": 2,
+          "input_tokens": 9222,
+          "output_tokens": 2212,
+          "checkpoint_commit": null
+        }
+      ],
+      "failure_reason": "Previous edit was REJECTED because REPLACE was byte-identical to SEARCH (zero net diff). You MUST change the implementation logic inside REPLACE to fix the failing behavior — NEVER emit identical SEARCH and REPLACE blocks."
+    }
+  ]
+}

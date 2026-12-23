@@ -117,7 +117,7 @@ enum Commands {
     /// Launch interactive multi-window TUI workspace on the target folder (default when no subcommand is given)
     #[command(visible_alias = "tui")]
     Ui {
-        /// Model or speculative cascade (`auto` = hardware-probed Chamfer specialist, `vllm/chamfer-qwen2.5-coder-7b-v1`, etc.)
+        /// Model or speculative cascade (`auto` = hardware-probed Chamfer specialist, `vllm/chamfer-qwen3-coder-30b-k64-v1`, etc.)
         #[arg(short, long, default_value = "auto")]
         model: String,
         /// Auto-start Apple Silicon `vllm-mlx` server with this Hugging Face MLX model
@@ -2862,21 +2862,31 @@ async fn discover_interactive_model_catalog(
                     "Self-Architect 7.6B · 3.99 GiB · 35.3 tok/s (2× Speculative GEMM, needs >=12GB)",
                 ),
                 (
-                    "chamfer-qwen2.5-coder-14b-mixed34",
-                    "Feleir/chamfer-qwen2.5-coder-14b-mixed34",
-                    "14.7B mixed_3_4 Coder · 6.41 GiB · 20.3 tok/s (2× Speculative GEMM, needs >=16GB)",
+                    "chamfer-qwen3-coder-30b-k64-v1",
+                    "Feleir/chamfer-qwen3-coder-30b-k64-v1",
+                    "Shrunk 30.5B MoE Coder · 7.46 GiB · 32–51 tok/s Suffix GEMM (needs >=16GB)",
+                ),
+                (
+                    "chamfer-qwen2.5-coder-14b-v2",
+                    "Feleir/chamfer-qwen2.5-coder-14b-v2",
+                    "14.7B mixed_3_4 Coder v2 · 6.41 GiB · 20.3 tok/s (2× Speculative GEMM, needs >=16GB)",
                 ),
             ],
             HardwareTier::Performance24To36Gb | HardwareTier::Workstation64GbPlus => &[
                 (
-                    "chamfer-qwen2.5-coder-14b-mixed34",
-                    "Feleir/chamfer-qwen2.5-coder-14b-mixed34",
-                    "★ RECOMMENDED (24GB+ Default) · 6.41 GiB · 20.3 tok/s (2× Speculative GEMM) · Max 14.7B Capacity",
+                    "chamfer-qwen3-coder-30b-k64-v1",
+                    "Feleir/chamfer-qwen3-coder-30b-k64-v1",
+                    "★ RECOMMENDED (24GB+ Default) · 7.46 GiB · 32–51 tok/s Suffix GEMM · Pruned+Healed 30.5B MoE Coder",
+                ),
+                (
+                    "chamfer-qwen2.5-coder-14b-v2",
+                    "Feleir/chamfer-qwen2.5-coder-14b-v2",
+                    "⚡ 14.7B mixed_3_4 Coder v2 · 6.41 GiB · 20.3 tok/s (2× Speculative GEMM) · Complementary Dense Coder",
                 ),
                 (
                     "chamfer-qwen2.5-coder-7b-v1",
                     "Feleir/chamfer-qwen2.5-coder-7b-v1",
-                    "⚡ Fast 7.6B Self-Architect · 3.99 GiB · 35.3 tok/s (2× Speculative GEMM) · Best Safe-Rust",
+                    "⚡ Fast 7.6B Self-Architect · 3.99 GiB · 35.3 tok/s (2× Speculative GEMM)",
                 ),
                 (
                     "chamfer-qwen3.5-4b-reasoner-v1",
@@ -2891,14 +2901,19 @@ async fn discover_interactive_model_catalog(
             ],
             _ => &[
                 (
-                    "chamfer-qwen2.5-coder-7b-v1",
-                    "Feleir/chamfer-qwen2.5-coder-7b-v1",
-                    "★ RECOMMENDED (16GB Default) · 3.99 GiB · 35.3 tok/s (2× Speculative GEMM) · Safe-Rust & Full-Stack",
+                    "chamfer-qwen3-coder-30b-k64-v1",
+                    "Feleir/chamfer-qwen3-coder-30b-k64-v1",
+                    "★ RECOMMENDED (16GB Default) · 7.46 GiB · 32–51 tok/s Suffix GEMM · Shrunk+Healed 30.5B MoE Coder",
                 ),
                 (
-                    "chamfer-qwen2.5-coder-14b-mixed34",
-                    "Feleir/chamfer-qwen2.5-coder-14b-mixed34",
-                    "⚡ Max 14.7B Capacity (Fits 16GB) · 6.41 GiB · 20.3 tok/s (2× Speculative GEMM) · Best Algo/Polyglot",
+                    "chamfer-qwen2.5-coder-14b-v2",
+                    "Feleir/chamfer-qwen2.5-coder-14b-v2",
+                    "⚡ 14.7B mixed_3_4 Coder v2 · 6.41 GiB · 20.3 tok/s (2× Speculative GEMM) · Best Python/Polyglot Complement",
+                ),
+                (
+                    "chamfer-qwen2.5-coder-7b-v1",
+                    "Feleir/chamfer-qwen2.5-coder-7b-v1",
+                    "⚡ Fast 7.6B Self-Architect · 3.99 GiB · 35.3 tok/s (2× Speculative GEMM) · Light RAM Headroom",
                 ),
                 (
                     "chamfer-qwen3.5-4b-reasoner-v1",

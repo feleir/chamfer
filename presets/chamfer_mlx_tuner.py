@@ -136,6 +136,35 @@ def install_chunked_gated_delta_checkpoint(chunk_size: int = 256) -> bool:
     return True
 
 
+def install_qwen3_moe_stop_grad_patch() -> bool:
+    """Wraps `Qwen3MoeSparseMoeBlock` top-k `inds` in `mx.stop_gradient` so MLX `gather_axis` VJP
+    differentiates cleanly through upstream attention/MoE LoRA layers on `qwen3_moe` checkpoints."""
+    try:
+        import mlx.core as mx
+        import mlx_lm.models.qwen3_moe as q3m
+    except Exception:
+        return False
+
+    blk = q3m.Qwen3MoeSparseMoeBlock
+    if getattr(blk.__call__, "_chamfer_sg_patched", False):
+        return True
+
+    def patched_call(self, x: mx.array) -> mx.array:
+        gates = self.gate(x)
+        gates = mx.softmax(gates, axis=-1, precise=True)
+        k = self.top_k
+        inds = mx.stop_gradient(mx.argpartition(gates, kth=-k, axis=-1)[..., -k:])
+        scores = mx.take_along_axis(gates, inds, axis=-1)
+        if self.norm_topk_prob:
+            scores = scores / mx.sum(scores, axis=-1, keepdims=True)
+        y = self.switch_mlp(x, inds)
+        return (y * scores[..., None]).sum(axis=-2)
+
+    patched_call._chamfer_sg_patched = True  # type: ignore[attr-defined]
+    blk.__call__ = patched_call
+    return True
+
+
 def scrub_vlm_keys_from_config(save_dir: Path, keep_mllm_for_mtp: bool = False) -> None:
     cfg_path = save_dir / "config.json"
     if not cfg_path.is_file():
@@ -328,6 +357,7 @@ def cmd_train(args: argparse.Namespace) -> int:
     t0 = time.time()
     mx.set_cache_limit(256 * 1024 * 1024)
     chunked_ok = install_chunked_gated_delta_checkpoint(chunk_size=256)
+    install_qwen3_moe_stop_grad_patch()
 
     raw_rows = [
         json.loads(line)

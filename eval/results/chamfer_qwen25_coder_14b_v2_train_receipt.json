@@ -1,0 +1,1 @@
+{"status": "ok", "chunked_gated_delta": true, "steps": 120, "train_samples": 490, "mean_train_loss": 0.2724, "initial_20_loss": 0.3494, "final_20_loss": 0.2527, "anchor_kl_nats": 0.0, "max_rel_frobenius_norm": 0.00479, "peak_metal_gb": 9.213, "adapter_dir": "~/.cache/chamfer/adapters/chamfer-qwen25-coder-14b-open-v2-lora", "elapsed_sec": 1792.72}

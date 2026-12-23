@@ -1,0 +1,50 @@
+{
+  "model": "chamfer-qwen3-coder-30b-k72-sens12",
+  "load_sec": 3.3,
+  "active_metal_gb": 7.928,
+  "peak_metal_gb": 8.812,
+  "ctx_scaling": {
+    "256": {
+      "prefill_tok_per_sec": 152.0,
+      "decode_ms_per_tok": 29.16,
+      "decode_tok_per_sec": 34.29
+    },
+    "2048": {
+      "prefill_tok_per_sec": 218.0,
+      "decode_ms_per_tok": 37.93,
+      "decode_tok_per_sec": 26.36
+    },
+    "4096": {
+      "prefill_tok_per_sec": 195.2,
+      "decode_ms_per_tok": 48.68,
+      "decode_tok_per_sec": 20.54
+    }
+  },
+  "coding_agg_tok_per_sec": 31.36,
+  "workloads": [
+    {
+      "id": "W1_surgical_search_replace_python",
+      "stopped_eos": false,
+      "prefill_sec": 3.052,
+      "output_tokens": 384,
+      "decode_tok_per_sec": 29.82,
+      "preview": "src/order_ledger.py\n<<<<<<< SEARCH\nfrom dataclasses import dataclass, field\nfrom typing import Dict, List, Optional\n\n@dataclass\nclass LineItem:\n    sku: str\n    quantity: int\n    unit_cents: int\n    discount_bps: int = 0\n\n    def subtotal_cents(self) -> int:\n        gross = self.quantity * self.unit_cents\n        discount = (gross * self.discount_bps) // 100"
+    },
+    {
+      "id": "W2_rust_trait_impl_refactor",
+      "stopped_eos": false,
+      "prefill_sec": 1.845,
+      "output_tokens": 420,
+      "decode_tok_per_sec": 30.63,
+      "preview": "```rust\n#[derive(Debug, Clone, PartialEq, Eq)]\npub struct MetricSample {\n    pub timestamp_ms: u64,\n    pub latency_us: u32,\n    pub ok: bool,\n}\n\npub struct TelemetryRing {\n    buf: Vec<Option<MetricSample>>,\n    head: usize,\n    len: usize,\n}\n\nimpl TelemetryRing {\n    pub fn with_capacity(cap: usize) -> Self {\n        let actual = cap.max(1);\n        Self {"
+    },
+    {
+      "id": "W3_greenfield_shop_cart_module",
+      "stopped_eos": true,
+      "prefill_sec": 0.939,
+      "output_tokens": 346,
+      "decode_tok_per_sec": 34.31,
+      "preview": "FILE: store/cart.js\n```\nexport function createCart() {\n  let items = [];\n  let discount = 0;\n\n  return {\n    addItem(product, qty) {\n      const existingItem = items.find(item => item.sku === product.sku);\n      if (existingItem) {\n        existingItem.qty += qty;\n      } else {\n        items.push({\n          sku: product.sku,\n          name: product.name,\n "
+    }
+  ]
+}

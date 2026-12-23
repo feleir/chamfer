@@ -540,12 +540,32 @@ def stream_hybrid_speculative_gemm(
     }
 
 
+def _has_degenerate_token_loop(recent: List[int], min_period: int = 4, max_period: int = 64, repeats: int = 4) -> bool:
+    """Detect exact consecutive token-sequence repetition loops (impossible in valid output)."""
+    n = len(recent)
+    max_p = min(max_period, n // repeats)
+    for p in range(min_period, max_p + 1):
+        tail = recent[n - p : n]
+        ok = True
+        for r in range(2, repeats + 1):
+            if recent[n - r * p : n - (r - 1) * p] != tail:
+                ok = False
+                break
+        if ok:
+            return True
+    return False
+
+
 def consume_generator(gen) -> Tuple[List[int], Dict[str, float]]:
     toks: List[int] = []
+    stats: Dict[str, float] = {}
     try:
         while True:
             tid, _src = next(gen)
             toks.append(tid)
+            if len(toks) >= 24 and (len(toks) & 7) == 0 and _has_degenerate_token_loop(toks[-256:]):
+                gen.close()
+                break
     except StopIteration as stop:
         stats = stop.value or {}
     return toks, stats
@@ -975,11 +995,15 @@ def cmd_serve(args: argparse.Namespace) -> int:
                     self.send_header("Cache-Control", "no-cache")
                     self.end_headers()
                     out_cnt = 0
+                    recent_tids: List[int] = []
                     gen_stats: Dict[str, float] = {}
                     try:
                         while True:
                             tid, _src = next(gen)
                             out_cnt += 1
+                            recent_tids.append(tid)
+                            if len(recent_tids) > 256:
+                                recent_tids = recent_tids[-256:]
                             detok.add_token(tid)
                             seg = detok.last_segment
                             if seg:
@@ -991,6 +1015,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
                                 }
                                 self.wfile.write(f"data: {json.dumps(frame)}\n\n".encode("utf-8"))
                                 self.wfile.flush()
+                            if out_cnt >= 24 and (out_cnt & 7) == 0 and _has_degenerate_token_loop(recent_tids):
+                                gen.close()
+                                break
                     except StopIteration as stop:
                         gen_stats = stop.value or {}
                     detok.finalize()

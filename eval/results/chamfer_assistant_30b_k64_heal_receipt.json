@@ -1,0 +1,1 @@
+{"status": "ok", "chunked_gated_delta": true, "steps": 80, "train_samples": 300, "mean_train_loss": 2.0113, "initial_20_loss": 2.6655, "final_20_loss": 1.6933, "anchor_kl_nats": 0.0, "max_rel_frobenius_norm": 0.00644, "peak_metal_gb": 9.447, "adapter_dir": "~/.cache/chamfer/adapters/chamfer-assistant-30b-k64-heal-lora", "elapsed_sec": 786.91}

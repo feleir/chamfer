@@ -1,0 +1,63 @@
+{
+  "model": "vllm/chamfer-qwen3-coder-30b-k72-sens12",
+  "tasks": 5,
+  "pass_at_1": "3/5 (60.0%)",
+  "pass_at_2": "3/5 (60.0%)",
+  "total_tokens": 9318,
+  "total_sec": 383.49,
+  "results": [
+    {
+      "task": "py_order_ledger",
+      "passed": false,
+      "pass_at_1": false,
+      "retries": 1,
+      "files_changed": [
+        "src/order_ledger.py"
+      ],
+      "total_tokens": 3063,
+      "sec": 34.9
+    },
+    {
+      "task": "rs_telemetry_ring",
+      "passed": false,
+      "pass_at_1": false,
+      "error": "timeout_240s",
+      "sec": 240.03,
+      "total_tokens": 0,
+      "retries": -1
+    },
+    {
+      "task": "py_deep_quantile",
+      "passed": true,
+      "pass_at_1": true,
+      "retries": 0,
+      "files_changed": [
+        "src/analytics/aggregator.py"
+      ],
+      "total_tokens": 3385,
+      "sec": 28.55
+    },
+    {
+      "task": "bcb_oos_30_BigCodeBench/239",
+      "passed": true,
+      "pass_at_1": true,
+      "retries": 0,
+      "files_changed": [
+        "solution.py"
+      ],
+      "total_tokens": 1373,
+      "sec": 35.1
+    },
+    {
+      "task": "bcb_oos_31_BigCodeBench/241",
+      "passed": true,
+      "pass_at_1": true,
+      "retries": 0,
+      "files_changed": [
+        "solution.py"
+      ],
+      "total_tokens": 1497,
+      "sec": 44.91
+    }
+  ]
+}

@@ -1,0 +1,201 @@
+{
+  "benchmark_name": "CRUST-Bench (C-to-Safe-Rust Repository Migration)",
+  "model": "vllm/chamfer-qwen2.5-coder-14b-v2",
+  "total_repos": 4,
+  "compile_pass_count": 1,
+  "compile_pass_pct": 25.0,
+  "test_pass_count": 0,
+  "test_pass_pct": 0.0,
+  "safe_rust_pass_count": 0,
+  "safe_rust_pass_pct": 0.0,
+  "avg_quality_score_on_solved": 0.0,
+  "max_peak_step_input_tokens": 6971,
+  "total_tokens": 100158,
+  "avg_tokens_per_repo": 25039.5,
+  "total_elapsed_secs": 2642.426265084,
+  "repos": [
+    {
+      "project": "leftpad",
+      "modules_total": 1,
+      "modules_completed": 0,
+      "compile_pass": true,
+      "test_pass": false,
+      "zero_unsafe": true,
+      "unsafe_blocks_found": 0,
+      "tests_passed": 0,
+      "tests_failed": 1,
+      "peak_single_step_input_tokens": 2521,
+      "total_input_tokens": 7565,
+      "total_output_tokens": 989,
+      "total_tokens": 8554,
+      "elapsed_ms": 158310,
+      "quality": {
+        "language": "rust",
+        "total_loc": 23,
+        "function_count": 1,
+        "max_fn_lines": 26,
+        "max_cyclomatic_complexity": 5,
+        "avg_cyclomatic_complexity": 5.0,
+        "linter_warnings": 1,
+        "anti_pattern_count": 0,
+        "quality_score": 0.0
+      },
+      "steps": [
+        {
+          "step_id": "mig-leftpad",
+          "target_file": "src/leftpad.rs",
+          "passed": false,
+          "retries_used": 2,
+          "input_tokens": 7565,
+          "output_tokens": 989,
+          "checkpoint_commit": null
+        }
+      ],
+      "failure_reason": "Previous edit was REJECTED because REPLACE was byte-identical to SEARCH (zero net diff). You MUST change the implementation logic inside REPLACE to fix the failing behavior — NEVER emit identical SEARCH and REPLACE blocks."
+    },
+    {
+      "project": "CircularBuffer",
+      "modules_total": 1,
+      "modules_completed": 0,
+      "compile_pass": false,
+      "test_pass": false,
+      "zero_unsafe": true,
+      "unsafe_blocks_found": 0,
+      "tests_passed": 0,
+      "tests_failed": 1,
+      "peak_single_step_input_tokens": 6233,
+      "total_input_tokens": 18700,
+      "total_output_tokens": 2572,
+      "total_tokens": 21272,
+      "elapsed_ms": 502369,
+      "quality": {
+        "language": "rust",
+        "total_loc": 94,
+        "function_count": 11,
+        "max_fn_lines": 27,
+        "max_cyclomatic_complexity": 5,
+        "avg_cyclomatic_complexity": 1.8181818181818181,
+        "linter_warnings": 0,
+        "anti_pattern_count": 0,
+        "quality_score": 0.0
+      },
+      "steps": [
+        {
+          "step_id": "mig-circular_buffer",
+          "target_file": "src/circular_buffer.rs",
+          "passed": false,
+          "retries_used": 2,
+          "input_tokens": 18700,
+          "output_tokens": 2572,
+          "checkpoint_commit": null
+        }
+      ],
+      "failure_reason": "Previous edit was REJECTED because REPLACE was byte-identical to SEARCH (zero net diff). You MUST change the implementation logic inside REPLACE to fix the failing behavior — NEVER emit identical SEARCH and REPLACE blocks."
+    },
+    {
+      "project": "bitset",
+      "modules_total": 1,
+      "modules_completed": 0,
+      "compile_pass": false,
+      "test_pass": false,
+      "zero_unsafe": true,
+      "unsafe_blocks_found": 0,
+      "tests_passed": 0,
+      "tests_failed": 1,
+      "peak_single_step_input_tokens": 6810,
+      "total_input_tokens": 20430,
+      "total_output_tokens": 2513,
+      "total_tokens": 22943,
+      "elapsed_ms": 374645,
+      "quality": {
+        "language": "rust",
+        "total_loc": 115,
+        "function_count": 14,
+        "max_fn_lines": 18,
+        "max_cyclomatic_complexity": 6,
+        "avg_cyclomatic_complexity": 2.2857142857142856,
+        "linter_warnings": 1,
+        "anti_pattern_count": 0,
+        "quality_score": 0.0
+      },
+      "steps": [
+        {
+          "step_id": "mig-bitset",
+          "target_file": "src/bitset.rs",
+          "passed": false,
+          "retries_used": 2,
+          "input_tokens": 20430,
+          "output_tokens": 2513,
+          "checkpoint_commit": null
+        }
+      ],
+      "failure_reason": "Previous edit was REJECTED because REPLACE was byte-identical to SEARCH (zero net diff). You MUST change the implementation logic inside REPLACE to fix the failing behavior — NEVER emit identical SEARCH and REPLACE blocks."
+    },
+    {
+      "project": "libbeaufort",
+      "modules_total": 4,
+      "modules_completed": 2,
+      "compile_pass": false,
+      "test_pass": false,
+      "zero_unsafe": true,
+      "unsafe_blocks_found": 0,
+      "tests_passed": 0,
+      "tests_failed": 3,
+      "peak_single_step_input_tokens": 6971,
+      "total_input_tokens": 44989,
+      "total_output_tokens": 2400,
+      "total_tokens": 47389,
+      "elapsed_ms": 1607007,
+      "quality": {
+        "language": "rust",
+        "total_loc": 112,
+        "function_count": 8,
+        "max_fn_lines": 51,
+        "max_cyclomatic_complexity": 8,
+        "avg_cyclomatic_complexity": 3.0,
+        "linter_warnings": 13,
+        "anti_pattern_count": 5,
+        "quality_score": 0.0
+      },
+      "steps": [
+        {
+          "step_id": "mig-lib",
+          "target_file": "src/lib.rs",
+          "passed": false,
+          "retries_used": 2,
+          "input_tokens": 20915,
+          "output_tokens": 630,
+          "checkpoint_commit": null
+        },
+        {
+          "step_id": "mig-tableau",
+          "target_file": "src/tableau.rs",
+          "passed": true,
+          "retries_used": 0,
+          "input_tokens": 2340,
+          "output_tokens": 121,
+          "checkpoint_commit": "772620ba95b0ae08ce8303a464ad97b40dbec588"
+        },
+        {
+          "step_id": "mig-decrypt",
+          "target_file": "src/decrypt.rs",
+          "passed": true,
+          "retries_used": 1,
+          "input_tokens": 9041,
+          "output_tokens": 900,
+          "checkpoint_commit": "70aabd46d471417bbc82043db0dbd272626dc286"
+        },
+        {
+          "step_id": "mig-encrypt",
+          "target_file": "src/encrypt.rs",
+          "passed": false,
+          "retries_used": 2,
+          "input_tokens": 12693,
+          "output_tokens": 749,
+          "checkpoint_commit": null
+        }
+      ],
+      "failure_reason": "Previous edit was REJECTED because REPLACE was byte-identical to SEARCH (zero net diff). You MUST change the implementation logic inside REPLACE to fix the failing behavior — NEVER emit identical SEARCH and REPLACE blocks."
+    }
+  ]
+}

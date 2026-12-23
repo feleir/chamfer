@@ -361,3 +361,50 @@ CHAMFER_DISABLE_AUTO_DREAM=1 ./target/release/chamfer bench polyglot \
   --output-dir ~/.cache/chamfer/fused/chamfer-qwen4-coder-k128-healed \
   --rank 8 --num-layers 8 --router-layers 8 --iters 500
 ```
+
+### 6.6 Production `30.5B` MoE Compression (`Qwen3-Coder-30B-A3B` & `Qwen3-30B-A3B-Instruct-2507` → `7.46 GiB`, Zero `PLE`)
+
+Unlike `Qwen4-35B-A3B`, **`qwen3_moe`** models (`Qwen3-Coder-30B-A3B-Instruct` and `Qwen3-30B-A3B-Instruct-2507`) have **no `10.74 GiB` `PLE` table**, use a `151,936` vocab, and load natively inside standard `vllm-mlx` / `mlx-lm` with zero custom runtime. [`presets/chamfer_moe_surgeon.py`](../presets/chamfer_moe_surgeon.py) reproduces both [`Feleir/chamfer-qwen3-coder-30b-k64-v1`](https://huggingface.co/Feleir/chamfer-qwen3-coder-30b-k64-v1) (Chamfer Coder `16 GB+` default) and `chamfer-assistant-30b-k64-healed` (Chamfer Agent Phase 1) directly from lossless `8-bit` weights in **~13 minutes** on a `16 GB` Mac:
+
+```bash
+# 1. Build benchmark-disjoint public datasets (Coding: commitpackft + Magicoder-OSS; Agent: When2Call + APIGen-MT + Hermes-FC)
+python3 eval/build_open_coding_dataset.py
+python3 eval/build_agent_tool_dataset.py
+
+# 2. Download lossless 8-bit source (reclaim ~30.2 GiB right after export!)
+~/.local/share/uv/tools/vllm-mlx/bin/python -c '
+import os
+from huggingface_hub import snapshot_download
+snapshot_download("mlx-community/Qwen3-Coder-30B-A3B-Instruct-8bit", local_dir=os.path.expanduser("~/.cache/chamfer/qwen3-coder-30b-8bit-src"))
+'
+
+# 3. Control-Token-Weighted Sequential REAP (<= 5.06 GB peak RAM, ~3.5 min) + zero-double-quant `down4_m34` export (7.46 GiB)
+~/.local/share/uv/tools/vllm-mlx/bin/python presets/chamfer_moe_surgeon.py profile-and-prune \
+  --src ~/.cache/chamfer/qwen3-coder-30b-8bit-src \
+  --calib-jsonl ~/.cache/chamfer/open_coding_calib_v1.jsonl \
+  --seq-len 384 --num-seqs 64 --micro-batch 4 \
+  --control-boost 8.0 --sequential-k 72 \
+  --profile-out ~/.cache/chamfer/qwen3_coder_30b_reap_profile.json \
+  --exports 64:down4_m34:~/.cache/chamfer/fused/chamfer-qwen3-coder-30b-k64-down4
+
+rm -rf ~/.cache/chamfer/qwen3-coder-30b-8bit-src
+
+# 4. 80-step on-device QLoRA+ORPO healing (~8 min, 9.66 GB peak RAM, 0.00000 anchor KL) & fusion
+~/.local/share/uv/tools/vllm-mlx/bin/python presets/chamfer_mlx_tuner.py train \
+  --model ~/.cache/chamfer/fused/chamfer-qwen3-coder-30b-k64-down4 \
+  --dataset ~/.cache/chamfer/open_coding_orpo_v1.jsonl \
+  --anchor-dataset presets/lora_anchor_replay.jsonl \
+  --adapter-dir ~/.cache/chamfer/adapters/chamfer-qwen3-coder-30b-k64-heal-lora \
+  --lora-keys self_attn.q_proj,self_attn.v_proj,self_attn.o_proj \
+  --rank 8 --num-layers 6 --scale 2.0 --lr 2.0e-5 --orpo-lambda 0.15 --max-seq-len 1024 --iters 80
+
+~/.local/share/uv/tools/vllm-mlx/bin/python presets/chamfer_mlx_tuner.py fuse \
+  --model ~/.cache/chamfer/fused/chamfer-qwen3-coder-30b-k64-down4 \
+  --adapter-dir ~/.cache/chamfer/adapters/chamfer-qwen3-coder-30b-k64-heal-lora \
+  --output-dir ~/.cache/chamfer/fused/chamfer-qwen3-coder-30b-k64-v1
+
+# 5. Serve with zero-VRAM Suffix GEMM (auto-selected on sparse MoEs — 32–51 tok/s, 0 MB draft RAM!)
+chamfer vllm start chamfer-qwen3-coder-30b-k64-v1 --speculative
+```
+
+*(For Chamfer Agent Phase 1, swap the source to `mlx-community/Qwen3-30B-A3B-Instruct-2507-8bit`, use `agent_tool_calib_v1.jsonl` / `agent_tool_orpo_v1.jsonl` / `agent_anchor_replay.jsonl`, and evaluate via `python3 eval/run_agent_phase1_eval.py`.)*

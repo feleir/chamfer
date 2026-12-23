@@ -101,8 +101,9 @@ impl UserChamferConfig {
         }
         let header = "# Chamfer Local AI & Model Configuration (`chamfer setup` or `/model` in TUI)\n\
 # Built-in Chamfer Apple Silicon MLX Specialists (auto-downloaded from `Feleir/*` on Hugging Face):\n\
-#   • \"vllm/chamfer-qwen2.5-coder-7b-v1\"      — ★ 16 GB Mac Default (3.99 GiB, 35.3–40.6 tok/s w/ 2x Speculative GEMM, 4.72 GB Metal RAM)\n\
-#   • \"vllm/chamfer-qwen2.5-coder-14b-mixed34\" — ⚡ Max 14.7B Local Capacity (6.41 GiB mixed_3_4, 20.3–23.4 tok/s w/ 2x Speculative GEMM, 7.24 GB Metal RAM)\n\
+#   • \"vllm/chamfer-qwen3-coder-30b-k64-v1\"   — ★ 16 GB+ Mac Default (7.46 GiB pruned+healed 30.5B MoE, 32–51 tok/s Suffix GEMM, 0 PLE)\n\
+#   • \"vllm/chamfer-qwen2.5-coder-14b-v2\"     — ⚡ 14.7B mixed_3_4 Coder v2 (6.41 GiB, 20.3 tok/s w/ 2x Speculative GEMM, 7.24 GB Metal RAM)\n\
+#   • \"vllm/chamfer-qwen2.5-coder-7b-v1\"      — ⚡ Fast 7.6B Self-Architect (3.99 GiB, 35.3–40.6 tok/s w/ 2x Speculative GEMM, 4.72 GB Metal RAM)\n\
 #   • \"vllm/chamfer-qwen3.5-4b-reasoner-v1\"   — 🪶 8 GB–16 GB Ultra-Light <think> Reasoner (2.21 GB vision-stripped, ideal Hybrid Tier-0)\n\
 #   • \"vllm/chamfer-qwen3.5-4b-patch-v1\"      — ⚡ Zero-Think Fast Turn-0 Surgical Patcher (2.21 GB)\n\n";
         let raw = format!("{header}{}", toml::to_string_pretty(self)?);
@@ -194,14 +195,14 @@ pub fn recommend_local_config(hw: &HardwareProfile) -> RecommendedLocalConfig {
         HardwareTier::Balanced16Gb => RecommendedLocalConfig {
             engine: if is_apple_mlx { "vllm-mlx" } else { "ollama" }.into(),
             primary_model: if is_apple_mlx {
-                "vllm/chamfer-qwen2.5-coder-7b-v1".into()
+                "vllm/chamfer-qwen3-coder-30b-k64-v1".into()
             } else {
                 "ollama/qwen2.5-coder:7b".into()
             },
             cascade: Some(if is_apple_mlx {
                 vec![
-                    "vllm/chamfer-qwen2.5-coder-7b-v1".into(),
-                    "vllm/chamfer-qwen2.5-coder-14b-mixed34".into(),
+                    "vllm/chamfer-qwen3-coder-30b-k64-v1".into(),
+                    "vllm/chamfer-qwen2.5-coder-14b-v2".into(),
                 ]
             } else {
                 vec!["ollama/qwen3.5:4b".into(), "ollama/qwen2.5-coder:7b".into()]
@@ -216,14 +217,14 @@ pub fn recommend_local_config(hw: &HardwareProfile) -> RecommendedLocalConfig {
         HardwareTier::Performance24To36Gb => RecommendedLocalConfig {
             engine: if is_apple_mlx { "vllm-mlx" } else { "ollama" }.into(),
             primary_model: if is_apple_mlx {
-                "vllm/chamfer-qwen2.5-coder-14b-mixed34".into()
+                "vllm/chamfer-qwen3-coder-30b-k64-v1".into()
             } else {
                 "ollama/qwen2.5-coder:14b".into()
             },
             cascade: Some(if is_apple_mlx {
                 vec![
-                    "vllm/chamfer-qwen2.5-coder-7b-v1".into(),
-                    "vllm/chamfer-qwen2.5-coder-14b-mixed34".into(),
+                    "vllm/chamfer-qwen3-coder-30b-k64-v1".into(),
+                    "vllm/chamfer-qwen2.5-coder-14b-v2".into(),
                 ]
             } else {
                 vec![

@@ -16,7 +16,7 @@ const EMBEDDED_SPECULATIVE_SERVER_PY: &str =
     include_str!("../../../presets/chamfer_mlx_speculative.py");
 
 pub const DEFAULT_VLLM_MLX_PORT: u16 = 8000;
-pub const DEFAULT_VLLM_MLX_MODEL: &str = "chamfer-qwen2.5-coder-7b-v1";
+pub const DEFAULT_VLLM_MLX_MODEL: &str = "chamfer-qwen3-coder-30b-k64-v1";
 pub const DEFAULT_VLLM_EMBEDDING_MODEL: &str = "mlx-community/bge-small-en-v1.5-4bit";
 pub const DEFAULT_QWEN25_CODER_DRAFT_MODEL: &str = "mlx-community/Qwen2.5-Coder-0.5B-Instruct-4bit";
 
@@ -1027,6 +1027,12 @@ pub fn resolve_remote_hf_alias(hf_model: &str) -> Option<&'static str> {
         .to_ascii_lowercase()
         .as_str()
     {
+        "chamfer-qwen3-coder-30b-k64-v1"
+        | "feleir/chamfer-qwen3-coder-30b-k64-v1"
+        | "chamfer-qwen3-coder-30b-k64-healed" => Some("Feleir/chamfer-qwen3-coder-30b-k64-v1"),
+        "chamfer-qwen2.5-coder-14b-v2" | "feleir/chamfer-qwen2.5-coder-14b-v2" => {
+            Some("Feleir/chamfer-qwen2.5-coder-14b-v2")
+        }
         "chamfer-qwen3.5-4b-reasoner-v1" | "feleir/chamfer-qwen3.5-4b-reasoner-v1" => {
             Some("Feleir/chamfer-qwen3.5-4b-reasoner-v1")
         }
@@ -1047,6 +1053,12 @@ pub fn resolve_remote_hf_alias(hf_model: &str) -> Option<&'static str> {
 /// is not explicitly provided; falls back to `None` (zero-VRAM Suffix-Automaton GEMM) on hybrid SSM or unknown families.
 pub fn infer_default_speculative_drafter(hf_model: &str) -> Option<String> {
     let low = hf_model.to_ascii_lowercase();
+    // On sparse MoEs (30B-A3B / K=64), verifying 6 unrelated draft tokens activates the union of
+    // experts across all 6 tokens (3x-4x bandwidth), so zero-VRAM Suffix-Automaton GEMM (`None`)
+    // beats neural drafting (32.4-50.8 tok/s peak) with 0 MB extra Metal RAM!
+    if low.contains("a3b") || low.contains("-30b-") || low.contains("moe") || low.contains("k64") {
+        return None;
+    }
     if low.contains("qwen2.5-coder") {
         Some(DEFAULT_QWEN25_CODER_DRAFT_MODEL.to_string())
     } else if low.contains("qwen2.5") {
@@ -1305,6 +1317,14 @@ pub fn discover_mlx_models(custom_hf_hub_dir: Option<&Path>) -> Vec<VllmMlxCandi
     models.sort_by_key(|m| m.cached_bytes.unwrap_or(u64::MAX));
 
     for (rec_id, note) in [
+        (
+            "Feleir/chamfer-qwen3-coder-30b-k64-v1",
+            "~7.46 GiB · ★ 16GB+ Default · REAP K=64/128 pruned+healed Qwen3-Coder-30B-A3B (32-51 tok/s Suffix GEMM, 0 PLE, solves rust::alphametics P@1 & 50% CRUST compile!)",
+        ),
+        (
+            "Feleir/chamfer-qwen2.5-coder-14b-v2",
+            "~6.41 GiB · QLoRA+ORPO upgraded 14.7B mixed_3_4 code-native specialist (20.3 tok/s --speculative, 16GB M-series)",
+        ),
         (
             "Feleir/chamfer-qwen3.5-4b-reasoner-v1",
             "~2.21 GB · Chamfer QLoRA+ORPO <think>-preserved 4-bit text-only coding specialist (recommended 16GB M-series)",

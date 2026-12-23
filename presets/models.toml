@@ -96,7 +96,67 @@ input_cost_per_1m_usd = 0.0
 cached_input_cost_per_1m_usd = 0.0
 output_cost_per_1m_usd = 0.0
 
-# --- Local Apple Silicon vLLM-MLX Profiles (16 GB Unified Memory Tier — Qwen 3.5 Optimized) ---
+# --- Local Apple Silicon vLLM-MLX Profiles (16 GB Unified Memory Tier — Chamfer Specialists) ---
+
+[models."vllm/chamfer-qwen3-coder-30b-k64-v1"]
+provider = "vllm"
+model_name = "chamfer-qwen3-coder-30b-k64-v1"
+preferred_edit_format = "search_replace"
+default_num_ctx = 16384
+temperature = 0.05
+supports_thinking = false
+default_thinking = false
+input_cost_per_1m_usd = 0.0
+cached_input_cost_per_1m_usd = 0.0
+output_cost_per_1m_usd = 0.0
+
+[models."vllm/Feleir/chamfer-qwen3-coder-30b-k64-v1"]
+provider = "vllm"
+model_name = "Feleir/chamfer-qwen3-coder-30b-k64-v1"
+preferred_edit_format = "search_replace"
+default_num_ctx = 16384
+temperature = 0.05
+supports_thinking = false
+default_thinking = false
+input_cost_per_1m_usd = 0.0
+cached_input_cost_per_1m_usd = 0.0
+output_cost_per_1m_usd = 0.0
+
+[models."vllm/chamfer-qwen3-coder-30b-k64-healed"]
+provider = "vllm"
+model_name = "chamfer-qwen3-coder-30b-k64-healed"
+preferred_edit_format = "search_replace"
+default_num_ctx = 16384
+temperature = 0.05
+supports_thinking = false
+default_thinking = false
+input_cost_per_1m_usd = 0.0
+cached_input_cost_per_1m_usd = 0.0
+output_cost_per_1m_usd = 0.0
+
+[models."vllm/chamfer-qwen2.5-coder-14b-v2"]
+provider = "vllm"
+model_name = "chamfer-qwen2.5-coder-14b-v2"
+preferred_edit_format = "search_replace"
+default_num_ctx = 12288
+temperature = 0.05
+supports_thinking = false
+default_thinking = false
+input_cost_per_1m_usd = 0.0
+cached_input_cost_per_1m_usd = 0.0
+output_cost_per_1m_usd = 0.0
+
+[models."vllm/Feleir/chamfer-qwen2.5-coder-14b-v2"]
+provider = "vllm"
+model_name = "Feleir/chamfer-qwen2.5-coder-14b-v2"
+preferred_edit_format = "search_replace"
+default_num_ctx = 12288
+temperature = 0.05
+supports_thinking = false
+default_thinking = false
+input_cost_per_1m_usd = 0.0
+cached_input_cost_per_1m_usd = 0.0
+output_cost_per_1m_usd = 0.0
 
 [models."vllm/chamfer-qwen3.5-4b-patch-v1"]
 provider = "vllm"

@@ -1,0 +1,51 @@
+{
+  "model": "~/.cache/chamfer/fused/chamfer-qwen4-coder-k96-mixed34",
+  "mmap_ple": null,
+  "load_sec": 3.32,
+  "active_metal_gb": 6.4,
+  "peak_metal_gb": 7.789,
+  "ctx_scaling": {
+    "256": {
+      "prefill_tok_per_sec": 194.7,
+      "decode_ms_per_tok": 40.09,
+      "decode_tok_per_sec": 24.95
+    },
+    "2048": {
+      "prefill_tok_per_sec": 205.8,
+      "decode_ms_per_tok": 43.58,
+      "decode_tok_per_sec": 22.95
+    },
+    "4096": {
+      "prefill_tok_per_sec": 202.5,
+      "decode_ms_per_tok": 43.75,
+      "decode_tok_per_sec": 22.86
+    }
+  },
+  "coding_agg_tok_per_sec": 25.1,
+  "workloads": [
+    {
+      "id": "W1_surgical_search_replace_python",
+      "prefill_sec": 3.1507,
+      "decode_sec": 15.3934,
+      "output_tokens": 384,
+      "decode_tok_per_sec": 24.95,
+      "preview": "I have an expertise focus on ChatAgent (SourceBank, Comprehitions, Standard Data Structures, Handling \u2013 Pain Mat. [py3] ChatAgent 1000000\nI have these explicit concerns I was on an expertise focus on ChatAgent (SourceBank, Comprehitions, Standard Data Structures, Handling \u2013 Pain Mat. [py3] ChatAgent 1000000\nI have these explicit concerns I was on an expertise focus on ChatAgent (SourceBank, Comprehitions, Standard Data Structures, Handling \u2013 Pain"
+    },
+    {
+      "id": "W2_rust_trait_impl_refactor",
+      "prefill_sec": 2.0649,
+      "decode_sec": 16.7491,
+      "output_tokens": 420,
+      "decode_tok_per_sec": 25.08,
+      "preview": "I are an expertise agent C++anselated:Telemetry C++Telemetry C++Telemetry(Online C++Telemetry Online C++Telemetry  Online Rector 3-8 C++Telemetry  Online Rector 3-8 C++Telemetry(Online C++Telemetry  Online Rector 3-8 C++Telemetry  Online Rector 3-8 C++Telemetry  Online Rector 3-8 C++Telemetry  Online Rector 3-8 C++Telemetry  Online Rector 3-8 C++Telemetry  Online Rector 3-8 C++Telemetry  Online Rector 3-8 C++Telemetry  Online Rector 3-8 C++Teleme"
+    },
+    {
+      "id": "W3_greenfield_shop_cart_module",
+      "prefill_sec": 1.0111,
+      "decode_sec": 16.6281,
+      "output_tokens": 420,
+      "decode_tok_per_sec": 25.26,
+      "preview": "The\n\nI: store/cart.js using Lib/Checkout/API/lib/Checkout/API/v1/ipr-common-Rib/Ipr-API-CurrencyExAPI/JSON/JSONList/List/JSONList_Check.tsx$0:$608(Python3)$pylib-Library-0::JsonList(Record=0:$H188ECANXMLDOM(Standard)XMLDom.list(Standard)XMLX4 $K21778FoxNetFramework_KitManager_Dist_1078FoxNetFramework_KitManager_Dist_2178FoxNetFramework_KitManager_Dist_2178FoxNetFramework_KitManager_Dist_2178FoxNetFramework_KitManager_Dist_2178FoxNetFramework_KitM"
+    }
+  ]
+}

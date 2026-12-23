@@ -1,0 +1,51 @@
+{
+  "model": "~/.cache/chamfer/fused/chamfer-qwen4-coder-k64-4bit",
+  "mmap_ple": "~/.cache/chamfer/qwen4-src",
+  "load_sec": 2.61,
+  "active_metal_gb": 5.703,
+  "peak_metal_gb": 7.122,
+  "ctx_scaling": {
+    "256": {
+      "prefill_tok_per_sec": 196.9,
+      "decode_ms_per_tok": 40.79,
+      "decode_tok_per_sec": 24.52
+    },
+    "2048": {
+      "prefill_tok_per_sec": 199.5,
+      "decode_ms_per_tok": 44.9,
+      "decode_tok_per_sec": 22.27
+    },
+    "4096": {
+      "prefill_tok_per_sec": 199.9,
+      "decode_ms_per_tok": 45.22,
+      "decode_tok_per_sec": 22.11
+    }
+  },
+  "coding_agg_tok_per_sec": 23.2,
+  "workloads": [
+    {
+      "id": "W1_surgical_search_replace_python",
+      "prefill_sec": 8.9143,
+      "decode_sec": 16.086,
+      "output_tokens": 384,
+      "decode_tok_per_sec": 23.87,
+      "preview": "I: The file is not yet read into the context. I: The file is not yet read into the context. I: The file is not yet read into the context. I: The file is not yet read into the context. I: The file is not yet read into the context. I: The file is not yet read into the context. I: The file is not yet read into the context. I: The file is not yet read into the context. I: The file is not yet read into the context. I: The file is not yet read into the"
+    },
+    {
+      "id": "W2_rust_trait_impl_refactor",
+      "prefill_sec": 4.1562,
+      "decode_sec": 3.9557,
+      "output_tokens": 94,
+      "decode_tok_per_sec": 23.76,
+      "preview": ",\n    pub fn p95_latency_us(&self) -> Option<u32> {\n        todo!()\n    }\n}\n```\nTASK: Implement `push` (overwriting oldest entry when full), `error_rate_bps` (0 when empty, integer basis points `failed * 10000 / len`), and `p95_latency_us` (nearest-rank 95th percentile sorted ascending)."
+    },
+    {
+      "id": "W3_greenfield_shop_cart_module",
+      "prefill_sec": 1.8396,
+      "decode_sec": 18.6633,
+      "output_tokens": 420,
+      "decode_tok_per_sec": 22.5,
+      "preview": "FILE: store/cart.js\n```javascript\n// store/cart.js\n// Cart store with coupon discount logic\n\nconst COUPONS = {\n  SAVE10: 0.10,  // 10% discount\n  VIP20: 0.20,   // 20% discount\n};\n\nconst MIN_QTY_FOR_VIP20 = 50; // $50 threshold for VIP20\n\nexport function createCart() {\n  const items = [];\n\n  function addItem(product, qty) {\n    if (!product || qty === undefined || qty === null) {\n      throw new Error(\"addItem: product and qty are required\");\n   "
+    }
+  ]
+}

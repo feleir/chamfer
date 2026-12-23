@@ -1,0 +1,44 @@
+{
+  "calibration_tokens": 16896,
+  "ple_signal_stats": {
+    "layer_1": {
+      "mean_ple_rms": 0.01073,
+      "mean_h_rms": 0.0466,
+      "ple_to_h_rms_ratio": 0.2302
+    }
+  },
+  "reap_retention_by_k": {
+    "32": {
+      "mean_reap_pct": 65.58,
+      "min_layer_reap_pct": 48.47,
+      "max_layer_reap_pct": 76.34
+    },
+    "48": {
+      "mean_reap_pct": 75.74,
+      "min_layer_reap_pct": 61.13,
+      "max_layer_reap_pct": 84.7
+    },
+    "64": {
+      "mean_reap_pct": 82.29,
+      "min_layer_reap_pct": 70.61,
+      "max_layer_reap_pct": 89.96
+    },
+    "80": {
+      "mean_reap_pct": 86.94,
+      "min_layer_reap_pct": 77.8,
+      "max_layer_reap_pct": 92.95
+    },
+    "96": {
+      "mean_reap_pct": 90.45,
+      "min_layer_reap_pct": 83.38,
+      "max_layer_reap_pct": 95.1
+    },
+    "128": {
+      "mean_reap_pct": 95.1,
+      "min_layer_reap_pct": 91.59,
+      "max_layer_reap_pct": 97.66
+    }
+  },
+  "peak_profiling_metal_gb": 4.759,
+  "source_repo": "mlx-community/Qwen4-35B-A3B-4bit-text"
+}

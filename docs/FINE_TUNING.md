@@ -1,6 +1,9 @@
 # Chamfer Model Creation, Mixed Quantization, Speculative `GEMM` & QLoRA + ORPO Guide
 
-Chamfer pairs its deterministic Rust harness (`<= 85`-word zero-tool-schema prompts, Tree-sitter + Personalized PageRank `RepoMap`, `< 5 ms` AST probes, and OS kernel-sandboxed unit-test verification) with **generalizable local model-creation pipelines**—covering **sensitivity-protected `mixed_3_4` quantization (`14B` in `16 GB` RAM)**, **multi-architecture QLoRA + ORPO post-training**, **lossless `GEMV → GEMM` speculative decoding + $O(1)$ LCP prefix caching (`2.01×–2.26×` decode speedup)**, and **offline self-distillation (`chamfer-dreamd` Pass 4)**.
+> [!NOTE]
+> **Active Development (Pre-1.0):** Chamfer's training recipes, mixed-quantization presets, and speculative serving defaults are actively evolving across `0.x` releases. See [README.md](../README.md) and [BENCHMARKS.md](BENCHMARKS.md) for current `v0.7.0` evaluation results and methodology caveats.
+
+Chamfer pairs its deterministic Rust harness (`<= 85`-word zero-tool-schema prompts, Tree-sitter + Personalized PageRank `RepoMap`, `< 5 ms` AST probes, and OS kernel-sandboxed unit-test verification) with **generalizable local model-creation pipelines**—covering **sensitivity-protected `mixed_3_4` quantization (`14B` in `16 GB` RAM)**, **multi-architecture QLoRA + ORPO post-training**, **speculative `GEMV → GEMM` decoding + $O(1)$ LCP prefix caching (`~2×` decode speedup)**, and **offline self-distillation (`chamfer-dreamd` Pass 4)**.
 
 Every dataset builder, mixed-precision quantizer, multi-architecture QLoRA+ORPO trainer, LoRA fuser, and speculative `GEMM` server works out-of-the-box with **any compatible Hugging Face or local MLX base model** (`Qwen2.5`, `Qwen3`, `Qwen3.5`, `Llama-3.1/3.2/3.3`, `Gemma-3/4`, `Mistral`, `Phi-4`, `StarCoder2`, `DeepSeek-Coder-V2`) on a **single `16 GB` Apple Silicon Mac (`0` swap)** or any external CUDA GPU workstation.
 
@@ -10,14 +13,14 @@ Every dataset builder, mixed-precision quantizer, multi-architecture QLoRA+ORPO 
 
 | Artifact | Hugging Face Repository | Size | Role & When to Use |
 | :--- | :--- | :---: | :--- |
-| **`14.7B` `mixed_3_4` Sensitivity-Quantized Coder** *(Highest Local Single-Model Capacity on `16 GB`)* | [`Feleir/chamfer-qwen2.5-coder-14b-mixed34`](https://huggingface.co/Feleir/chamfer-qwen2.5-coder-14b-mixed34) | `6.41 GiB` | Sensitivity-protected `mixed_3_4` (`group_size=64`) 14.7B coder running in **`7.24 GB` Metal RAM** co-resident with its `0.5B` speculative drafter (**`20.3–23.4 tok/s` [`2.01×–2.26×` speedup]**, `0` OOM up to `11.3k` tok; **`16.7%` first-shot `Aider Polyglot`**, **`36.0%` `BigCodeBench-Hard` in `-28.6%` fewer tokens**, **`48.0%` [`12/25`] `$0` local union with `7B-v1`**). |
-| **`7.6B` Self-Architect QLoRA+ORPO Specialist** *(Best Local Safe-Rust & `35.3 tok/s` Speed)* | [`Feleir/chamfer-qwen2.5-coder-7b-v1`](https://huggingface.co/Feleir/chamfer-qwen2.5-coder-7b-v1) | `3.99 GiB` | Fused 4-bit code-native `7.6B` specialist (`0 ms` LoRA overhead). Decodes at **`35.3–40.6 tok/s` (`2.04×–2.26×` speedup)** in `4.72 GB` Metal RAM with `--speculative`; **doubled `CRUST-Bench` `libbeaufort` unit-tested module solves (`1/4 → 2/4`)**, **`36.0%` `BigCodeBench-Hard` (`8/9` Ruff-clean)**, and generated a **4-module TypeScript shop webapp in `42.9s` (`0` mid-file truncations)**. |
-| **`7.6B` Self-Architect LoRA Adapter** | [`Feleir/chamfer-qwen2.5-coder-7b-lora`](https://huggingface.co/Feleir/chamfer-qwen2.5-coder-7b-lora) | `19.6 MB` | `bf16` rank-8 top-12-layer MLX QLoRA+ORPO adapter over `mlx-community/Qwen2.5-Coder-7B-Instruct-4bit` (`0.6784 → 0.1382` ORPO loss [`-79.6%`], `0.00000` anchor KL drift, `7.62 GB` peak training RAM). |
-| **Dual-Mode `<think>` Fused `4B` Model** *(Lightest `2.21 GB` Tier-0 Reasoner)* | [`Feleir/chamfer-qwen3.5-4b-reasoner-v1`](https://huggingface.co/Feleir/chamfer-qwen3.5-4b-reasoner-v1) | `2.21 GB` | Vision-stripped (`-645 MB`, `Model route: LLM`) 4-bit MLX checkpoint with `reasoner-lora` fused in (`0 ms` adapter overhead). **`40.0%` `BigCodeBench-Hard`**, **`+33.3%` Dream A/B**, **`83.3%` Polyglot / `48.0%` BCB-Hard / `33.3%` SWE-bench** as Tier-0 of `--routing-policy hybrid`. |
-| **Zero-Think Turn-0 Patch Fused `4B` Model** | [`Feleir/chamfer-qwen3.5-4b-patch-v1`](https://huggingface.co/Feleir/chamfer-qwen3.5-4b-patch-v1) | `2.21 GB` | Vision-stripped 4-bit MLX checkpoint optimized strictly for ultra-fast, zero-thinking Turn-0 `SEARCH/REPLACE` edits (**`-25.6%` faster Turn-0 wall time**, **`16.7%` standalone `4B` Aider Polyglot**). |
-| **Dual-Mode `<think>` `4B` LoRA Adapter** | [`Feleir/chamfer-qwen3.5-4b-reasoner-lora`](https://huggingface.co/Feleir/chamfer-qwen3.5-4b-reasoner-lora) | `37.7 MB` | `bf16` rank-16 top-12-layer MLX QLoRA+ORPO adapter over `mlx-community/Qwen3.5-4B-MLX-4bit` (`0.5414 → 0.1320` ORPO loss [`-75.6%`], `0.00000` anchor KL drift). |
-| **Zero-Think Patch `4B` LoRA Adapter** | [`Feleir/chamfer-qwen3.5-4b-patch-lora`](https://huggingface.co/Feleir/chamfer-qwen3.5-4b-patch-lora) | `37.7 MB` | `bf16` rank-16 top-12-layer MLX QLoRA+ORPO adapter over `mlx-community/Qwen3.5-4B-MLX-4bit` (`0.2321 → 0.1444` ORPO loss [`-37.8%`], `0.00000` anchor KL drift). |
-| **Verified Contrastive SFT + ORPO Dataset (`v1`–`v3`)** | [`datasets/Feleir/chamfer-code-patch-orpo`](https://huggingface.co/datasets/Feleir/chamfer-code-patch-orpo) | `180` pairs × `3` variants + `24` anchors | `chamfer_coder7b_architect_orpo_v3.jsonl` (`TARGET/CAUSE/CHANGE` Self-Architect blueprints), `chamfer_reasoner_orpo_v2.jsonl`, `chamfer_patch_orpo_v1.jsonl`, and `lora_anchor_replay.jsonl` — `100%` `rustc --test` / `unittest` verified with **`0` benchmark leakage**. |
+| **`14.7B` `mixed_3_4` Sensitivity-Quantized Coder** *(Highest Local Single-Model Capacity on `16 GB`)* | [`Feleir/chamfer-qwen2.5-coder-14b-mixed34`](https://huggingface.co/Feleir/chamfer-qwen2.5-coder-14b-mixed34) | `6.41 GiB` | Sensitivity-protected `mixed_3_4` (`group_size=64`) 14.7B coder running in **`7.24 GB` Metal RAM** co-resident with [`mlx-community/Qwen2.5-Coder-0.5B-Instruct-4bit`](https://huggingface.co/mlx-community/Qwen2.5-Coder-0.5B-Instruct-4bit) (`20.32 tok/s` agg. [`2.01×`]; `23.43` `W1` [`2.09×`], `18.81` `W3` [`2.26×`], `2/3` exact greedy matches, `0` OOM up to `11.3k` tok; `16.7%` first-shot `Aider Polyglot`, `36.0%` TDD-in-repo `BigCodeBench-Hard` in `-28.6%` fewer tokens; `48.0%` [`12/25`] post-hoc oracle union with `7B-v1`). |
+| **`7.6B` Self-Architect QLoRA+ORPO Specialist** *(Best Local Safe-Rust Compile/Step Progress & `7B` Speed)* | [`Feleir/chamfer-qwen2.5-coder-7b-v1`](https://huggingface.co/Feleir/chamfer-qwen2.5-coder-7b-v1) | `3.99 GiB` | Fused 4-bit code-native `7.6B` specialist (`0 ms` LoRA overhead; same quantized topology as stock `7B` timed at `35.32 tok/s` agg. / `40.57` peak in `4.72 GB` Metal RAM with `--speculative`). Lifted `CRUST-Bench` `libbeaufort` module steps from `0/4 → 2/4` (`1/4` compile, `0/4` full-repo test pass), `36.0%` TDD-in-repo `BigCodeBench-Hard` (`8/9` Ruff-clean), and passed the 4-file TypeScript scaffolding check (`104` LOC in `42.9s`, `0` unclosed fences). |
+| **`7.6B` Self-Architect LoRA Adapter** | [`Feleir/chamfer-qwen2.5-coder-7b-lora`](https://huggingface.co/Feleir/chamfer-qwen2.5-coder-7b-lora) | `19.6 MB` | `bf16` rank-8 top-12-layer MLX QLoRA+ORPO adapter over [`mlx-community/Qwen2.5-Coder-7B-Instruct-4bit`](https://huggingface.co/mlx-community/Qwen2.5-Coder-7B-Instruct-4bit) (`0.6784 → 0.1382` ORPO loss [`-79.6%`], `0.00000` nats clamped NLL anchor regression, `7.620 GB` peak training RAM). |
+| **Dual-Mode `<think>` Fused `4B` Model** *(Lightest `2.21 GB` Tier-0 Reasoner)* | [`Feleir/chamfer-qwen3.5-4b-reasoner-v1`](https://huggingface.co/Feleir/chamfer-qwen3.5-4b-reasoner-v1) | `2.21 GB` | Vision-stripped (`-645 MB`, `Model route: LLM`) 4-bit MLX checkpoint with `reasoner-lora` fused in (`0 ms` adapter overhead). `40.0%` TDD-in-repo `BigCodeBench-Hard`, `+33.3%` Dream A/B, and Tier-0 of `--routing-policy hybrid` (`48.0%` BCB [`7/25` local], `83.3%` Polyglot [`0/6` local], `33.3%` SWE-bench [`0/6` local]). |
+| **Zero-Think Turn-0 Patch Fused `4B` Model** | [`Feleir/chamfer-qwen3.5-4b-patch-v1`](https://huggingface.co/Feleir/chamfer-qwen3.5-4b-patch-v1) | `2.21 GB` | Vision-stripped 4-bit MLX checkpoint optimized strictly for ultra-fast, zero-thinking Turn-0 `SEARCH/REPLACE` edits (`-25.6%` faster Turn-0 wall time, `16.7%` standalone `4B` Aider Polyglot). |
+| **Dual-Mode `<think>` `4B` LoRA Adapter** | [`Feleir/chamfer-qwen3.5-4b-reasoner-lora`](https://huggingface.co/Feleir/chamfer-qwen3.5-4b-reasoner-lora) | `37.7 MB` | `bf16` rank-16 top-12-layer MLX QLoRA+ORPO adapter over [`mlx-community/Qwen3.5-4B-MLX-4bit`](https://huggingface.co/mlx-community/Qwen3.5-4B-MLX-4bit) (`0.5414 → 0.1320` ORPO loss [`-75.6%`], `0.00000` nats clamped NLL anchor regression, `6.001 GB` peak training RAM). |
+| **Zero-Think Patch `4B` LoRA Adapter** | [`Feleir/chamfer-qwen3.5-4b-patch-lora`](https://huggingface.co/Feleir/chamfer-qwen3.5-4b-patch-lora) | `37.7 MB` | `bf16` rank-16 top-12-layer MLX QLoRA+ORPO adapter over [`mlx-community/Qwen3.5-4B-MLX-4bit`](https://huggingface.co/mlx-community/Qwen3.5-4B-MLX-4bit) (`0.2321 → 0.1444` ORPO loss [`-37.8%`], `0.00000` nats clamped NLL anchor regression, `5.570 GB` peak training RAM). |
+| **Verified Contrastive SFT + ORPO Dataset (`v1`–`v3`)** | [`datasets/Feleir/chamfer-code-patch-orpo`](https://huggingface.co/datasets/Feleir/chamfer-code-patch-orpo) | `180` pairs × `3` variants + `6` anchors | `chamfer_coder7b_architect_orpo_v3.jsonl` (`TARGET/CAUSE/CHANGE` Self-Architect blueprints), `chamfer_reasoner_orpo_v2.jsonl`, `chamfer_patch_orpo_v1.jsonl`, and `lora_anchor_replay.jsonl` (`6` anchor tasks) — `100%` `rustc --test` / `unittest` verified with **`0` benchmark leakage**. |
 
 ### Quickstart: Running Published Models in Chamfer
 
@@ -47,12 +50,12 @@ chamfer --routing-policy hybrid \
 
 Chamfer separates weight adaptation into two complementary tiers so general harness coding discipline never tangles with private repository conventions:
 
-1. **Tier A — Open-Source Base Harness Coding Specialists (`Feleir/chamfer-qwen3.5-4b-*`):**
-   - Teaches small `4B–9B` local models Chamfer's exact production prompt/output contract: emitting zero-prose `<<<<<<< SEARCH ... ======= ... >>>>>>> REPLACE` patches over AST-elided `# ... [elided unchanged lines Lx-Ly] ...` file slices, issuing `NEED_CONTEXT:` / `READ_SYMBOL:` / `GREP_SYMBOL:` probes when symbols are elided, preserving public signatures on C-to-Safe-Rust (`#[forbid(unsafe_code)]`) migrations, and writing concise root-cause `<think>...</think>` repairs from distilled `rustc` / `pytest` diagnostics.
+1. **Tier A — Open-Source Base Harness Coding Specialists (`Feleir/chamfer-qwen2.5-coder-{7b,14b}-*` & `Feleir/chamfer-qwen3.5-4b-*`):**
+   - Teaches small `4B–14B` local models Chamfer's exact production prompt/output contract: emitting zero-prose `<<<<<<< SEARCH ... ======= ... >>>>>>> REPLACE` patches over AST-elided `# ... [elided unchanged lines Lx-Ly] ...` file slices, issuing `NEED_CONTEXT:` / `READ_SYMBOL:` / `GREP_SYMBOL:` probes when symbols are elided, preserving public signatures on C-to-Safe-Rust (`#[forbid(unsafe_code)]`) migrations, and writing concise root-cause `<think>...</think>` repairs from distilled `rustc` / `pytest` diagnostics.
    - Trained strictly on synthetically authored, compiler/unittest-verified contrastive pairs (`eval/build_chamfer_ft_dataset.py`) audited against a strict benchmark-disjoint blacklist (`0` overlap with `BigCodeBench`, `SWE-bench`, `Aider Polyglot`, `CRUST-Bench`, `HumanEval`, or `MBPP`).
 
 2. **Tier B — Repository-Local Self-Improvement & Teacher→Student ORPO Flywheel (`chamfer-dreamd` Pass 4):**
-   - Runs offline on your machine (`crates/chamfer-dream/src/lora.rs`) once a repository accumulates `>= 60` verified green episodes or `>= 30` contrastive pairs (or on demand via `chamfer dream train-lora --force`).
+   - Runs offline on your machine (`crates/chamfer-dream/src/lora.rs`) once a repository accumulates `>= 60` verified green episodes or `>= 30` contrastive pairs (or on demand via `chamfer dream train-lora --model <base-model> --alias <alias>`).
    - Harvests three **verifiable contrastive `(chosen, rejected)` signals** directly from Chamfer's SQLite WAL + Zstd ledger without human annotation effort:
      - **Turn-1 Rescue Distillation (Automatic Teacher→Student Flywheel):** Whenever Turn 0 (`4B` student) fails kernel-sandboxed compilation/tests and Turn `>= 1` (local `7B`/`9B`, `Architect-Scribe` blueprint, or `--routing-policy hybrid` cloud burst) succeeds, `export_verifiable_training_dataset` pairs `chosen = verified_rescue_patch` (re-anchored cleanly against `git show <base_commit>:<path>`) against `rejected = failed_turn0_output` (`LedgerStore::get_first_failed_turn_content`).
      - **Per-Hunk TUI Staging (`[Space]`):** When a developer unchecks unwanted diff hunks in Chamfer's TUI before pressing `[a]` to apply, the staged subset becomes `chosen` and the full raw output becomes `rejected`.
@@ -67,7 +70,7 @@ Stock `mlx_lm.lora` cannot train `Qwen3.5` with `T = 2048–4096` context + cont
 
 ### 3.1 `44×` Faster Native Metal SIMD `GatedDeltaNet` Routing (`5.57–6.00 GB` Peak RAM)
 - `Qwen3.5` alternates standard grouped-query self-attention layers with `GatedDeltaNet` linear-attention recurrence layers (`3:1` hybrid ratio). During standard autodiff, `mlx_lm` falls back from its compiled Metal kernel (`use_kernel=True`) to an unrolled Python token loop (`for t in range(T)`), exploding compute time and activation memory.
-- `install_chunked_gated_delta_checkpoint()` routes the recurrent state scan through MLX's **`O(1)`-memory native Metal SIMD kernel** while training full exact gradients through all residual streams, `self_attn.{q,k,v,o}_proj`, `linear_attn.{in_proj_z, out_proj}`, and `mlp.{gate,up,down}_proj` across the top `12–16` layers (`SAFE_QWEN35_LORA_KEYS`).
+- `install_chunked_gated_delta_checkpoint()` detaches the recurrent state scan via `mx.stop_gradient` so it executes on MLX's **`O(1)`-memory native Metal SIMD kernel** (`use_kernel=True`) while training exact gradients through all residual streams, `self_attn.{q,k,v,o}_proj`, `linear_attn.{in_proj_z, out_proj}`, and `mlp.{gate,up,down}_proj` across the top `12–16` layers (`SAFE_QWEN35_LORA_KEYS`).
 - Frozen bottom layers stay in `.eval()` and execute inside `forward_frozen_prefix()` **outside the autodiff tape**, immediately freeing prefix activations before differentiating the active top layers.
 
 ### 3.2 `512`-Token Chunked `248,320`-Vocab Cross-Entropy & Scalar Chain-Rule Sequential ORPO
@@ -89,8 +92,8 @@ Qwen 3.5's Jinja `chat_template` pre-inserts `<think>\n\n</think>\n\n` into assi
 | Metric | Stock `Qwen3.5-4B-MLX-4bit` | `chamfer-qwen3.5-4b-patch-v1` *(Zero-Think ORPO)* | `chamfer-qwen3.5-4b-reasoner-v1` *(`<think>`-Preserved ORPO)* |
 | :--- | :---: | :---: | :---: |
 | **ORPO Loss (`Initial 20 → Final 20`)** | — | `0.2321 → 0.1444` (`-37.8%`) | **`0.5414 → 0.1320` (`-75.6%`)** |
-| **Peak Metal RAM (`16 GB` M2)** | — | **`5.568 GB`** (`0` swap) | **`5.999 GB`** (`0` swap) |
-| **Anchor Forward-KL Drift (`<= 0.15` gate)** | `0.0` | **`0.00000` nats** | **`0.00000` nats** |
+| **Peak Metal RAM (`16 GB` M2)** | — | **`5.570 GB`** (`0` swap) | **`6.001 GB`** (`0` swap) |
+| **Clamped Anchor NLL Regression (`<= 0.15` gate, `6` anchors)** | `0.0` | **`0.00000` nats** | **`0.00000` nats** |
 | **Max Relative Frobenius Norm (`<= 0.08` gate)** | `0.0` | `0.02281` | `0.02311` |
 | **Aider Polyglot (`6` Py+Rust tasks)** | `0.0%` (`883s`) | **`16.7%` (`1/6`, `657s`, `-25.6%` faster)** | `0.0%` (`898s`) |
 | **BigCodeBench-Hard (`25` multi-lib tasks)** | `44.0%` (`11/25`) | `24.0%` (`6/25`, `0` `<think>` tok) | **`40.0%` (`10/25`, `+16.0 pts`, `-42.3%` eff. tok/solved vs `patch-v1`)** |
@@ -152,7 +155,7 @@ chamfer vllm stop
 ```
 
 Training enforces two hard **Trust-Region Promotion Gates** before returning exit code `0`:
-- **`anchor_kl_nats <= 0.15`:** Forward-KL divergence on `presets/lora_anchor_replay.jsonl` (`24` general coding anchors interleaved at `25%` replay ratio) must remain near zero (`0.00000` measured).
+- **`anchor_kl_nats <= 0.15`:** One-sided clamped NLL regression guard (`mean(max(0.0, NLL_post - NLL_base))`) evaluated over the `6` general coding anchors in [`presets/lora_anchor_replay.jsonl`](../presets/lora_anchor_replay.jsonl) interleaved at `25%` replay ratio (`0.00000` nats regression measured).
 - **`max_rel_frobenius_norm <= 0.08`:** Maximum relative weight perturbation $\|\Delta W\|_F / \|W\|_F$ across all adapted projections (`0.02311` measured).
 
 ### Step 3: Fuse into a 4-Bit Text-Only MLX Checkpoint (`~4s`)
@@ -167,7 +170,7 @@ Training enforces two hard **Trust-Region Promotion Gates** before returning exi
 chamfer run "Add saturating_sub helper and unit test" --model vllm/chamfer-qwen3.5-4b-reasoner-v1
 ```
 
-*(Or run the entire Tier-B export → train → trust-region check → 4-bit fuse pipeline in one CLI command via `chamfer dream train-lora --model vllm/mlx-community/Qwen3.5-4B-MLX-4bit --force`, with instant `< 5s` rollback anytime via `chamfer dream revert`.)*
+*(Or run the entire Tier-B export → train → trust-region check → 4-bit fuse pipeline in one CLI command via `chamfer dream train-lora --model mlx-community/Qwen3.5-4B-MLX-4bit --alias my-repo-coder-v1`, with instant `< 5s` rollback anytime via `chamfer dream revert`.)*
 
 ---
 
@@ -177,9 +180,11 @@ chamfer run "Add saturating_sub helper and unit test" --model vllm/chamfer-qwen3
 On `16 GB` Macs, macOS enforces an `~11.0 GB` `iogpu` Metal wired-memory ceiling. Both `mlx-community/Qwen2.5-Coder-7B-Instruct-4bit` (`4.28 GB`) and text-only `mlx-community/Qwen3.5-9B-MLX-4bit` (`4.69 GB`) fit comfortably inside `16 GB` for QLoRA+ORPO training (`~8.1–8.9 GB` peak Metal RAM) by setting `--rank 8 --num-layers 12 --max-seq-len 2048`:
 
 ```bash
+# Use `chamfer_coder7b_architect_orpo_v3.jsonl` (`--with-architect-blueprints`) to reproduce `Feleir/chamfer-qwen2.5-coder-7b-v1`,
+# or `chamfer_patch_orpo_v1.jsonl` for zero-think Turn-0 patching:
 ~/.local/share/uv/tools/vllm-mlx/bin/python presets/chamfer_mlx_tuner.py train \
   --model mlx-community/Qwen2.5-Coder-7B-Instruct-4bit \
-  --dataset eval/datasets/chamfer_patch_orpo_v1.jsonl \
+  --dataset eval/datasets/chamfer_coder7b_architect_orpo_v3.jsonl \
   --anchor-dataset presets/lora_anchor_replay.jsonl \
   --adapter-dir ~/.cache/chamfer/adapters/chamfer-qwen25-coder-7b-lora \
   --rank 8 --num-layers 12 --lr 3e-5 --orpo-lambda 0.15 --max-seq-len 2048 --iters 180
@@ -207,7 +212,7 @@ chamfer --model vllm/<your-custom-model-name>
 Every mechanism used to build Chamfer's `4B`, `7B`, and `14B` models is fully parameterized and architecture-agnostic so you can create, quantize, fine-tune, fuse, speculatively serve, and evaluate **any** other open-weights model (`Llama-3.1/3.2/3.3`, `Qwen2.5/3/3.5`, `Gemma-3/4`, `Mistral`, `Phi-4`, `StarCoder2`, `DeepSeek-Coder-V2`, etc.).
 
 ### 6.1 Universal Multi-Architecture QLoRA + ORPO Fine-Tuning (`chamfer dream train-lora`)
-`discover_lora_target_keys()` in [chamfer_mlx_tuner.py](file:///Users/feleir/workspace/harness/presets/chamfer_mlx_tuner.py) dynamically inspects the loaded model's layers to attach LoRA adapters to every safe attention & FFN projection (`q/k/v/o_proj`, `qkv_proj`, `c_attn/c_proj/c_fc`, `gate/up/down_proj`, `gate_up_proj`, `q_a/q_b/kv_b_proj`, `switch_mlp`, `linear_attn.{in_proj_z,out_proj}`) while automatically freezing recurrent SSM scan gates (`conv1d`, `in_proj_a/b/qkv`) and scalar MoE router gates (`gate`).
+`discover_lora_target_keys()` in [`presets/chamfer_mlx_tuner.py`](../presets/chamfer_mlx_tuner.py) dynamically inspects the loaded model's layers to attach LoRA adapters to every safe attention & FFN projection (`q/k/v/o_proj`, `qkv_proj`, `c_attn/c_proj/c_fc`, `gate/up/down_proj`, `gate_up_proj`, `q_a/q_b/kv_b_proj`, `switch_mlp`, `linear_attn.{in_proj_z,out_proj}`) while automatically freezing recurrent SSM scan gates (`conv1d`, `in_proj_a/b/qkv`) and scalar MoE router gates (`gate`).
 
 ```bash
 # Step A: Build any of the 3 compiler/UT-verified ORPO dataset variants (or bring your own JSONL!)
@@ -244,8 +249,8 @@ chamfer vllm quantize-mixed mlx-community/Qwen3-14B-4bit \
   --alias my-qwen3-14b-mixed34
 ```
 
-### 6.3 Running & Benchmarking Lossless `GEMV → GEMM` Speculative Decoding on Any Model
-Because single-stream `B=1` autoregressive decoding (`y = W x`) has arithmetic intensity `~3.55 FLOPs/byte` (`20×` below Apple M2's `72 FLOPs/byte` Roofline ridge point), verifying `K + 1 = 6` draft tokens in a single batched Metal `GEMM` sweep (`Y = W X`) costs nearly the same latency as 1 token while staying **100% mathematically lossless** (`O(1)` `KVCache.offset` rewind + `O(1)` Longest-Common-Prefix `ReusablePrefixKVCache` across multi-turn edits + universal multi-architecture EOS discovery):
+### 6.3 Running & Benchmarking Speculative `GEMV → GEMM` Decoding on Any Model
+Because single-stream `B=1` autoregressive decoding (`y = W x`) has arithmetic intensity `~3.55 FLOPs/byte` (`20×` below Apple M2's `72 FLOPs/byte` Roofline ridge point), verifying `K + 1 = 6` draft tokens in a single batched Metal `GEMM` sweep (`Y = W X`) costs nearly the same latency as 1 token (`2/3` exact greedy matches against `B=1` `GEMV`, `1/3` minor floating-point `GEMV`-vs-`GEMM` tie-break) with `O(1)` `KVCache.offset` rewind, `O(1)` Longest-Common-Prefix `ReusablePrefixKVCache` across multi-turn edits, and universal multi-architecture EOS discovery:
 
 ```bash
 # A) With an explicit (or auto-inferred) same-family small neural drafter (2.01x - 2.26x speedup):
@@ -265,8 +270,8 @@ chamfer vllm bench-speculative my-coder-14b-mixed34 \
   --draft-model mlx-community/Qwen2.5-Coder-0.5B-Instruct-4bit \
   --out eval/results/my_speculative_bench.json
 
-# D) Run the native C / ARM64 NEON packed multi-weight single-op matrix multiplication benchmark
-#    (Kronecker polynomial packing, Bit-Plane 64-weight AND+POPCNT, ARM NEON SDOT, T-MAC 4-weight/byte LUT):
+# D) Run the standalone CPU-only C / ARM64 NEON packed multi-weight matmul microbenchmark
+#    (Kronecker 2x4-bit in u32, Bit-Plane AND+POPCNT, ARM NEON SDOT, synthetic 2-bit T-MAC LUT; not in MLX GPU):
 python3 eval/bench_packed_swar_lut_matmul.py
 ```
 
@@ -288,4 +293,71 @@ CHAMFER_DISABLE_AUTO_DREAM=1 eval/.venv/bin/python eval/run_bigcodebench_hard.py
 ~/.local/share/uv/tools/vllm-mlx/bin/hf upload \
   <your-hf-username>/<your-fused-model-repo> \
   ~/.cache/chamfer/fused/<your-alias> .
+```
+
+### 6.5 Experimental: Shrinking `35B`-Class Sparse MoEs (`Qwen4-35B-A3B`) for `16 GB` Macs
+
+[`presets/chamfer_qwen4_surgeon.py`](../presets/chamfer_qwen4_surgeon.py) implements an end-to-end architectural surgery pipeline that compresses the `29.12 GiB` [`mlx-community/Qwen4-35B-A3B-4bit-text`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit-text) (`256` experts, `10.74 GiB` Layer-1 `PLE` n-gram table, `30` `GatedDeltaNet` + `10` full-attention layers) down to **`8.06 GB` active Metal RAM** on a `16 GB` Apple M2 (`16.7–22.5 tok/s` flat up to `9,065` context tokens, `0` OOMs). Full benchmark numbers and caveats are documented in [docs/BENCHMARKS.md §2.7](BENCHMARKS.md#27-experimental-architectural-surgery-qwen4-35b-a3b-2912--806-gb--p0p1-simplifier-checks).
+
+> [!IMPORTANT]
+> **Disk Space & Isolated Venv Requirement:** Running the full surgery requires `~49 GiB` of temporary SSD space (`29.1 GiB` source checkpoint + `10.73 GiB` packed `PLE` file + `8.04 GiB` pruned `k128-mixed34` export; after surgery you can delete `qwen4-src` to keep only `18.77 GiB`). Because `qwen4_exp` requires `mlx-lm` `main` (`>= 0.32.3.dev`) while `vllm-mlx 0.7.0` pins `mlx-lm < 0.32.0`, install into an isolated `uv` virtualenv so your standard `chamfer vllm` environment stays untouched.
+
+```bash
+# 1. Create an isolated Python venv with `mlx-lm` main (supports `model_type: "qwen4_exp"`)
+uv venv ~/.cache/chamfer/qwen4-venv --python 3.12
+uv pip install --python ~/.cache/chamfer/qwen4-venv/bin/python \
+  "git+https://github.com/ml-explore/mlx-lm.git" huggingface_hub safetensors numpy
+
+# 2. Download stock 4-bit text-only Qwen4-35B-A3B (~29.12 GiB)
+~/.cache/chamfer/qwen4-venv/bin/python -c '
+import os
+from huggingface_hub import snapshot_download
+snapshot_download("mlx-community/Qwen4-35B-A3B-4bit-text", local_dir=os.path.expanduser("~/.cache/chamfer/qwen4-src"))
+'
+
+# 3. Layer-by-layer streaming REAP profiling (~4.5 min, 4.76 GB peak Metal RAM)
+#    + stream-export pruned K=128 3-bit-expert / 4-bit-backbone checkpoint (8.04 GiB, 95.10% REAP retained)
+~/.cache/chamfer/qwen4-venv/bin/python presets/chamfer_qwen4_surgeon.py profile-and-prune \
+  --src ~/.cache/chamfer/qwen4-src \
+  --seq-len 384 --num-seqs 44 --micro-batch 4 \
+  --profile-out ~/.cache/chamfer/qwen4_reap_chat_code_profile.json \
+  --exports 128:3:~/.cache/chamfer/fused/chamfer-qwen4-coder-k128-mixed34
+
+# 4. Pack the 10.74 GiB Layer-1 PLE table into a single 72B-interleaved file (10.73 GiB)
+#    so FastPreadNGramEmbedding can read it with F_NOCACHE (0.00 GB GPU RAM, 0.00 GB macOS UBC bloat)
+~/.cache/chamfer/qwen4-venv/bin/python presets/chamfer_qwen4_surgeon.py pack-ple \
+  --src ~/.cache/chamfer/qwen4-src \
+  --out ~/.cache/chamfer/ple_interleaved_4bit.bin
+
+# 5. (Optional) Verify context scaling (256 -> 4096 tok) and coding throughput
+~/.cache/chamfer/qwen4-venv/bin/python presets/chamfer_qwen4_surgeon.py bench \
+  --model ~/.cache/chamfer/fused/chamfer-qwen4-coder-k128-mixed34 \
+  --mmap-ple ~/.cache/chamfer/ple_interleaved_4bit.bin \
+  --out eval/results/my_qwen4_bench.json
+
+# 6. Serve on OpenAI-compatible localhost:8000 (auto-applies 512-tok </think> cap + FastPread F_NOCACHE)
+~/.cache/chamfer/qwen4-venv/bin/python presets/chamfer_qwen4_surgeon.py serve \
+  --model ~/.cache/chamfer/fused/chamfer-qwen4-coder-k128-mixed34 \
+  --mmap-ple ~/.cache/chamfer/ple_interleaved_4bit.bin \
+  --served-model-name mlx-community/Qwen4-35B-A3B-4bit-text \
+  --port 8000
+
+# 7. In a second terminal: run the 5-task Fast Dev Cycle (4/5 = 80.0% P@1) and held-out Aider Polyglot
+python3 eval/run_qwen4_fast_eval.py \
+  --model vllm/mlx-community/Qwen4-35B-A3B-4bit-text \
+  --out eval/results/my_fast_eval_qwen4.json
+
+CHAMFER_DISABLE_AUTO_DREAM=1 ./target/release/chamfer bench polyglot \
+  --model vllm/mlx-community/Qwen4-35B-A3B-4bit-text \
+  --languages rust,python --limit-per-lang 3 --max-retries 1 \
+  --json-out eval/results/my_polyglot_qwen4.json
+
+# 8. Optional cloud-GPU healing (fixes zero-shot think=False EOS rambling; ~45s/step on M2,
+#    so 500-1000 steps are best run on an A100/H100 or >= 48 GB Mac Studio):
+~/.cache/chamfer/qwen4-venv/bin/python presets/chamfer_qwen4_surgeon.py heal-lora \
+  --model ~/.cache/chamfer/fused/chamfer-qwen4-coder-k128-mixed34 \
+  --mmap-ple ~/.cache/chamfer/ple_interleaved_4bit.bin \
+  --dataset eval/datasets/chamfer_coder7b_architect_orpo_v3.jsonl \
+  --output-dir ~/.cache/chamfer/fused/chamfer-qwen4-coder-k128-healed \
+  --rank 8 --num-layers 8 --router-layers 8 --iters 500
 ```

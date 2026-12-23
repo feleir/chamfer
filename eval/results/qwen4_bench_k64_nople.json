@@ -1,0 +1,51 @@
+{
+  "model": "~/.cache/chamfer/fused/chamfer-qwen4-coder-k64-4bit",
+  "mmap_ple": null,
+  "load_sec": 4.13,
+  "active_metal_gb": 5.692,
+  "peak_metal_gb": 7.079,
+  "ctx_scaling": {
+    "256": {
+      "prefill_tok_per_sec": 198.6,
+      "decode_ms_per_tok": 40.83,
+      "decode_tok_per_sec": 24.49
+    },
+    "2048": {
+      "prefill_tok_per_sec": 200.6,
+      "decode_ms_per_tok": 43.94,
+      "decode_tok_per_sec": 22.76
+    },
+    "4096": {
+      "prefill_tok_per_sec": 203.1,
+      "decode_ms_per_tok": 44.54,
+      "decode_tok_per_sec": 22.45
+    }
+  },
+  "coding_agg_tok_per_sec": 25.07,
+  "workloads": [
+    {
+      "id": "W1_surgical_search_replace_python",
+      "prefill_sec": 3.0921,
+      "decode_sec": 15.4596,
+      "output_tokens": 384,
+      "decode_tok_per_sec": 24.84,
+      "preview": "<| solution | UiStore | ApiOnlineService | UiCloudService | ApiOnlineService | UiCloudService || ApiOnlineService || UiCloudService || ApiGateway || tH51:Rex_PationFeeDtlService3600 XmlHttpDataSourceApi(x,Central::Screen(x:Fx::Screen(x:Fx::StringG\"xml_tree\", 1: Fox600 XmlHttpDataSourceApi(x,Central::LogEx::DI(Ex::DomainT{Rex::Attribute}::Key,Constant[N], \"R::XmlX4::K1:x7:Fox3500 XmlHttpDataSourceApi(x,Central::Screen(x:Fx::StringG\"xml_tree, 1: Fo"
+    },
+    {
+      "id": "W2_rust_trait_impl_refactor",
+      "prefill_sec": 2.0026,
+      "decode_sec": 16.734,
+      "output_tokens": 420,
+      "decode_tok_per_sec": 25.1,
+      "preview": "<| solution | UiTelemetry | UiTelemetry::UserEvent | UiTelemetry::UserEvent<| on UiTelemetry::UserEvent<| on Telemetry::UserEvent<| on Telemetry::UserEvent<| on Telemetry::UserEvent<| on Telemetry::UserEvent<| on Telemetry::UserEvent<| on Telemetry::UserEvent<| on Telemetry::UserEvent<| on Telemetry::UserEvent<| on Telemetry::UserEvent<| on Telemetry::UserEvent<| on Telemetry::UserEvent<| on Telemetry::UserEvent<| on Telemetry::UserEvent<| on Tel"
+    },
+    {
+      "id": "W3_greenfield_shop_cart_module",
+      "prefill_sec": 0.9576,
+      "decode_sec": 16.6273,
+      "output_tokens": 420,
+      "decode_tok_per_sec": 25.26,
+      "preview": "For agents, user (news-py--Guamator.py / 780(EpGtk/2378GGtkSource2378GNamesLibrary(/0:\"GtkSource2378GNamesLibrary(src:/0:\"Gtklib/src/GGTK-1.78GNamesLibrary(src:/0:\"Gtklib/src/GGTK-1/CCVList.hpp\" / 10% XmlDomInterface(Tool::DomInterface(Tool::DomInterface(Tool::Node<1>>x(3578GNamesX(4>>x(3578GNamesX(4>>x(3578GNamesX(4>>x(3578GNamesX(4>>x(3578GNamesX(4>>x(3578GNamesX(4>>x(3578GNamesX(4>>x(3578GNamesX(4>>x(3578GNamesX(4>>x(3578GNamesX(4>>x(3578GName"
+    }
+  ]
+}

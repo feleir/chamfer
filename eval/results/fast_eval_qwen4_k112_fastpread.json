@@ -1,0 +1,61 @@
+{
+  "model": "vllm/mlx-community/Qwen4-35B-A3B-4bit-text",
+  "tasks": 5,
+  "pass_at_1": "0/5 (0.0%)",
+  "pass_at_2": "1/5 (20.0%)",
+  "total_tokens": 17454,
+  "total_sec": 527.29,
+  "results": [
+    {
+      "task": "py_order_ledger",
+      "passed": false,
+      "pass_at_1": false,
+      "retries": 2,
+      "files_changed": [
+        "src/order_ledger.py"
+      ],
+      "total_tokens": 5289,
+      "sec": 85.89
+    },
+    {
+      "task": "rs_telemetry_ring",
+      "passed": false,
+      "pass_at_1": false,
+      "retries": 2,
+      "files_changed": [
+        "src/lib.rs"
+      ],
+      "total_tokens": 4474,
+      "sec": 89.24
+    },
+    {
+      "task": "py_deep_quantile",
+      "passed": false,
+      "pass_at_1": false,
+      "retries": 2,
+      "files_changed": [],
+      "total_tokens": 4275,
+      "sec": 37.54
+    },
+    {
+      "task": "bcb_oos_30_BigCodeBench/239",
+      "passed": false,
+      "pass_at_1": false,
+      "error": "timeout_240s",
+      "sec": 240.05,
+      "total_tokens": 0,
+      "retries": -1
+    },
+    {
+      "task": "bcb_oos_31_BigCodeBench/241",
+      "passed": true,
+      "pass_at_1": false,
+      "retries": 1,
+      "files_changed": [
+        "solution.py"
+      ],
+      "total_tokens": 3416,
+      "sec": 74.57
+    }
+  ]
+}

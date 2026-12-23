@@ -23,10 +23,10 @@ use chamfer_llm::{
 };
 use chamfer_sandbox::{ContainerSandbox, NativeOsSandbox};
 use chamfer_swarm::{
-    AgentRunRequest, CoordinatorBus, MigrationPlan, RuntimeDeps, auto_discover_migration_steps,
-    connect_ipc_client, is_folder_inquiry_prompt, run_autonomous_agent_or_subagents,
-    run_checkpointed_migration, run_dag_swarm, run_race_swarm, run_single_agent_pipeline,
-    run_spec_tdd_pipeline,
+    AgentRunRequest, ConversationTurnSummary, CoordinatorBus, MigrationPlan, RuntimeDeps,
+    auto_discover_migration_steps, build_conversation_turn_summary, connect_ipc_client,
+    is_folder_inquiry_prompt, run_autonomous_agent_or_subagents, run_checkpointed_migration,
+    run_dag_swarm, run_race_swarm, run_single_agent_pipeline, run_spec_tdd_pipeline,
 };
 use chamfer_tui::{MultiWindowApp, run_interactive_tui, spawn_popout_os_window};
 use chamfer_vcs::{
@@ -1223,6 +1223,8 @@ async fn cmd_interactive_workspace(
     let mut last_agent_id: Option<String> = Some("main".into());
     let running_agents: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let window_conversations: Arc<Mutex<HashMap<String, Vec<ConversationTurnSummary>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     #[allow(clippy::type_complexity)]
     let undo_stack: Arc<Mutex<Vec<(String, Vec<(String, Option<Vec<u8>>)>)>>> =
         Arc::new(Mutex::new(Vec::new()));
@@ -1939,6 +1941,20 @@ async fn cmd_interactive_workspace(
                         continue;
                     }
 
+                    if matches!(trimmed, "/clear" | "/reset") {
+                        let target_win = target_agent_id
+                            .clone()
+                            .or_else(|| last_agent_id.clone())
+                            .unwrap_or_else(|| "main".into());
+                        window_conversations.lock().unwrap().remove(&target_win);
+                        deps_sup.bus.publish(SessionEvent::StatusMessage {
+                            message: format!(
+                                "Cleared conversation memory for window '{target_win}' (worktree files preserved)"
+                            ),
+                        });
+                        continue;
+                    }
+
                     if trimmed == "/review" || trimmed == "/review --staged" {
                         let staged = trimmed.contains("--staged");
                         let root_r = deps_sup.worktrees.repo_root().to_path_buf();
@@ -2048,14 +2064,6 @@ async fn cmd_interactive_workspace(
                     };
 
                     let (clean_prompt, pins) = parse_inline_file_pins(raw_body);
-                    let probe_req = AgentRunRequest {
-                        task_prompt: clean_prompt.clone(),
-                        explicit_files: pins.clone(),
-                        interactive_chat_enabled: true,
-                        ..Default::default()
-                    };
-                    let is_inquiry = !force_swarm && is_folder_inquiry_prompt(&probe_req);
-
                     let selected_target = target_agent_id.unwrap_or_else(|| "main".into());
                     let (exec_agent_id, role_label, reuse_existing_worktree) = if force_new_window {
                         task_counter += 1;
@@ -2067,6 +2075,32 @@ async fn cmd_interactive_workspace(
                         (selected_target, "Interactive Coder", true)
                     };
                     last_agent_id = Some(exec_agent_id.clone());
+
+                    let prior_history = if force_new_window {
+                        Vec::new()
+                    } else {
+                        window_conversations
+                            .lock()
+                            .unwrap()
+                            .get(&exec_agent_id)
+                            .cloned()
+                            .unwrap_or_default()
+                    };
+                    let cold_probe = AgentRunRequest {
+                        task_prompt: clean_prompt.clone(),
+                        explicit_files: pins.clone(),
+                        interactive_chat_enabled: true,
+                        ..Default::default()
+                    };
+                    let had_cold_edit_intent = !is_folder_inquiry_prompt(&cold_probe);
+                    let probe_req = AgentRunRequest {
+                        task_prompt: clean_prompt.clone(),
+                        explicit_files: pins.clone(),
+                        interactive_chat_enabled: true,
+                        conversation_history: prior_history.clone(),
+                        ..Default::default()
+                    };
+                    let is_inquiry = !force_swarm && is_folder_inquiry_prompt(&probe_req);
 
                     if running_agents.lock().unwrap().contains_key(&exec_agent_id) {
                         deps_sup.bus.publish(SessionEvent::StatusMessage {
@@ -2095,6 +2129,8 @@ async fn cmd_interactive_workspace(
                     let sid_t = sid_sup.clone();
                     let apply_t = auto_apply;
                     let running_t = running_agents.clone();
+                    let conv_t = window_conversations.clone();
+                    let had_edit_intent_t = had_cold_edit_intent || !is_inquiry;
                     let undo_t = undo_stack.clone();
                     let sub_ctr_t = subagent_counter.clone();
                     let model_badge = active_model.clone();
@@ -2134,6 +2170,7 @@ async fn cmd_interactive_workspace(
                             return;
                         }
 
+                        let user_prompt_for_hist = clean_prompt.clone();
                         let req = AgentRunRequest {
                             session_id: sid_t.clone(),
                             agent_id: exec_agent_id.clone(),
@@ -2152,6 +2189,7 @@ async fn cmd_interactive_workspace(
                             auto_apply_to_main: false,
                             reuse_existing_worktree,
                             interactive_chat_enabled: true,
+                            conversation_history: prior_history,
                             thinking_override: None,
                             boost_samples: boost_t,
                             ..Default::default()
@@ -2206,6 +2244,33 @@ async fn cmd_interactive_workspace(
                                                     files: applied,
                                                 },
                                             );
+                                            let scan_root =
+                                                deps_t.worktrees.repo_root().to_path_buf();
+                                            let bus_files = deps_t.bus.clone();
+                                            tokio::task::spawn_blocking(move || {
+                                                let files = collect_workspace_relative_files(
+                                                    &scan_root, 8000,
+                                                );
+                                                bus_files.publish(
+                                                    SessionEvent::WorkspaceFilesLoaded { files },
+                                                );
+                                            });
+                                        }
+                                    }
+                                    {
+                                        let turn_summary = build_conversation_turn_summary(
+                                            &user_prompt_for_hist,
+                                            had_edit_intent_t,
+                                            &out.receipt.status,
+                                            &out.receipt.files_changed,
+                                            out.response_text.as_deref(),
+                                            out.receipt.verification.distilled_failure.as_deref(),
+                                        );
+                                        let mut cg = conv_t.lock().unwrap();
+                                        let entry = cg.entry(exec_agent_id.clone()).or_default();
+                                        entry.push(turn_summary);
+                                        if entry.len() > 6 {
+                                            entry.remove(0);
                                         }
                                     }
                                     let applied_note = if out.receipt.status == "answered" {
@@ -2279,6 +2344,30 @@ async fn cmd_interactive_workspace(
                                         applied: true,
                                         files: applied,
                                     });
+                                    let scan_root = deps_t.worktrees.repo_root().to_path_buf();
+                                    let bus_files = deps_t.bus.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        let files =
+                                            collect_workspace_relative_files(&scan_root, 8000);
+                                        bus_files
+                                            .publish(SessionEvent::WorkspaceFilesLoaded { files });
+                                    });
+                                }
+                                {
+                                    let turn_summary = build_conversation_turn_summary(
+                                        &user_prompt_for_hist,
+                                        had_edit_intent_t,
+                                        &res.receipt.status,
+                                        &res.receipt.files_changed,
+                                        res.response_text.as_deref(),
+                                        res.receipt.verification.distilled_failure.as_deref(),
+                                    );
+                                    let mut cg = conv_t.lock().unwrap();
+                                    let entry = cg.entry(exec_agent_id.clone()).or_default();
+                                    entry.push(turn_summary);
+                                    if entry.len() > 6 {
+                                        entry.remove(0);
+                                    }
                                 }
                                 let applied_note = if res.receipt.status == "answered" {
                                     " — [y] copy · scroll with wheel/[PgUp/PgDn]".into()

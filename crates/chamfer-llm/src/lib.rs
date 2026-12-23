@@ -22,7 +22,7 @@ pub use vllm_mlx::{
     VllmMlxCandidateModel, VllmMlxManager, VllmMlxServerStatus, VllmServeOptions,
     build_tuned_serve_options, build_vllm_mlx_serve_args, build_vllm_mlx_serve_args_with_options,
     discover_mlx_models, find_vllm_mlx_binary, is_valid_mlx_checkpoint_dir, normalize_hf_model_id,
-    resolve_local_fused_or_textonly_dir, write_models_config_yaml,
+    resolve_local_fused_or_textonly_dir, resolve_remote_hf_alias, write_models_config_yaml,
 };
 
 use anyhow::{Context, Result};
@@ -331,6 +331,18 @@ mod tests {
         assert!(yaml_txt.contains("preload: true"));
         assert!(yaml_txt.contains("- name: \"mlx-community/Qwen3.5-9B-MLX-4bit\""));
         assert!(yaml_txt.contains("preload: false"));
+        assert_eq!(
+            resolve_remote_hf_alias("vllm/chamfer-qwen3.5-4b-reasoner-v1"),
+            Some("Feleir/chamfer-qwen3.5-4b-reasoner-v1")
+        );
+        assert_eq!(
+            resolve_remote_hf_alias("chamfer-qwen3.5-4b-patch-v1"),
+            Some("Feleir/chamfer-qwen3.5-4b-patch-v1")
+        );
+        assert_eq!(
+            resolve_remote_hf_alias("mlx-community/Qwen3.5-4B-MLX-4bit"),
+            None
+        );
     }
 
     #[test]

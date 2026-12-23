@@ -100,6 +100,11 @@ pub const SLASH_COMMANDS: &[(&str, &str, bool)] = &[
         false,
     ),
     (
+        "/clear",
+        "Clear multi-turn conversation memory for the focused window",
+        false,
+    ),
+    (
         "/mouse",
         "Toggle mouse capture vs native terminal text selection (Alt+M)",
         false,

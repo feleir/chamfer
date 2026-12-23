@@ -1,6 +1,6 @@
 use crate::pipeline::{
     AgentRunRequest, CascadeTier, PromptExecutionKind, RuntimeDeps, classify_prompt_intent,
-    run_single_agent_pipeline,
+    render_coder_task_with_conversation, run_single_agent_pipeline,
 };
 use anyhow::Result;
 use chamfer_context::RepoIndex;
@@ -901,9 +901,10 @@ pub async fn run_autonomous_agent_or_subagents(
         }
     };
 
+    let (effective_planner_goal, _, _) = render_coder_task_with_conversation(&req);
     let repo_index = RepoIndex::build(&inspect_root)?;
     let evaluate_plan = should_evaluate_autonomous_subagents(
-        &req.task_prompt,
+        &effective_planner_goal,
         &req.explicit_files,
         &repo_index,
         force_subagents,
@@ -920,7 +921,7 @@ pub async fn run_autonomous_agent_or_subagents(
             &req.session_id,
             &req.model_spec,
             llm.clone(),
-            &req.task_prompt,
+            &effective_planner_goal,
             &req.explicit_files,
             force_subagents,
         )
@@ -1041,6 +1042,7 @@ async fn execute_planned_subagents(
     let mut summaries: Vec<SubagentExecutionSummary> = Vec::new();
     let mut current_wave_base = initial_base_sha.clone();
 
+    let (synthesized_overall_goal, _, _) = render_coder_task_with_conversation(&req);
     let max_wave = assigned.iter().map(|(_, s)| s.wave).max().unwrap_or(0);
     for wave_idx in 0..=max_wave {
         let wave_items: Vec<(String, PlannedSubagentSpec)> = assigned
@@ -1060,7 +1062,7 @@ async fn execute_planned_subagents(
             let base_w = current_wave_base.clone();
             let contract_opt = plan.shared_contract.clone();
             let budget = req.max_input_token_budget;
-            let overall_goal = req.task_prompt.clone();
+            let overall_goal = synthesized_overall_goal.clone();
             let repo_root_w = deps.worktrees.repo_root().to_path_buf();
             async move {
                 let mut prompt_buf = format!(

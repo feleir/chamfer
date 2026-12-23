@@ -11,7 +11,7 @@ Capabilities:
    using 256-token chunked `GatedDeltaNet` recurrent checkpointing + 512-token chunked 248k-vocab cross-entropy
    + frozen bottom-layer `.eval()` (cutting `T=4096` peak RAM from `13.85 GB` swap thrash down to `~5.04 GB`),
    enforcing Frobenius norm (`<= 0.08`) and anchor forward-KL (`<= 0.15` nats/tok) anti-collapse gates!
-3. `package-tier-a`: Packages a trained open-source `feleir/chamfer-qwen3.5-{4b,9b}-lora` adapter directory
+3. `package-tier-a`: Packages a trained open-source `Feleir/chamfer-qwen3.5-4b-reasoner-lora` adapter directory
    with full Hugging Face `README.md` model card and metadata.
 """
 

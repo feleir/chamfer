@@ -17,9 +17,11 @@ pub use migration::{
     contains_rust_unsafe_keyword, run_checkpointed_migration,
 };
 pub use pipeline::{
-    AgentPipelineResult, AgentRunRequest, CascadeTier, PromptExecutionKind, RuntimeDeps,
-    classify_prompt_intent, extract_locked_test_contract_summary, is_folder_inquiry_prompt,
-    run_single_agent_pipeline,
+    AgentPipelineResult, AgentRunRequest, CascadeTier, ConversationTurnSummary,
+    PromptExecutionKind, RuntimeDeps, build_conversation_turn_summary, classify_prompt_intent,
+    extract_locked_test_contract_summary, has_pending_unexecuted_plan, is_affirmative_confirmation,
+    is_folder_inquiry_prompt, render_coder_task_with_conversation,
+    reply_proposes_plan_or_asks_confirmation, run_single_agent_pipeline,
 };
 pub use swarms::{
     RaceContenderSummary, RaceSwarmOutcome, run_dag_swarm, run_race_swarm, run_spec_tdd_pipeline,
@@ -827,5 +829,174 @@ mod tests {
         let numbered_plan = "1. `pkg/discounts.py`: Implement 10% discount logic\n2. `pkg/shipping.py`: Implement per-kg shipping fee\n";
         let (_contract_num, subs_num) = parse_planner_response(numbered_plan, &prod_files);
         assert_eq!(subs_num.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn multi_turn_plan_yes_confirmation_and_followup_qa_preserve_conversation() {
+        let dir = tempdir().unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.name", "Test"],
+            vec!["config", "user.email", "test@local"],
+            vec!["commit", "--allow-empty", "-m", "empty greenfield init"],
+        ] {
+            Command::new("git")
+                .args(&args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+        }
+
+        let deps = RuntimeDeps {
+            worktrees: WorktreeManager::discover(dir.path(), None).unwrap(),
+            ledger: Arc::new(LedgerStore::open_in_repo(dir.path()).unwrap()),
+            sandbox: Arc::new(NativeOsSandbox::new()),
+            pricing: PricingRegistry::default(),
+            bus: CoordinatorBus::new("sess-shop-conv", None),
+        };
+
+        let mock = Arc::new(MockLlmProvider::with_outputs(vec![
+            // Turn 1 ("create a webapp for a shop"): LLM proposes a plan & asks yes/no
+            "Here is my plan for your shop webapp:\n1. `index.html` — catalog & cart UI\n2. `app.js` — cart state & checkout\n\nWould you like me to proceed and create these files? (yes/no)".into(),
+            // Turn 2a ("yes", attempt 0): suppose model even tries to chat once more — Chamfer blocks prose exit & forces code!
+            "Great, starting the implementation now!".into(),
+            // Turn 2b ("yes", repair attempt 1): emits complete WholeFile webapp blocks!
+            "FILE: index.html\n```\n<!doctype html><html><body><div id=\"catalog\"></div><script src=\"app.js\"></script></body></html>\n```\nFILE: app.js\n```\nexport function addToCart(item) { return [item]; }\n```\n".into(),
+            // Turn 3 ("how does the cart work?"): multi-turn Q&A with prior history
+            "As created in `app.js`, `addToCart(item)` returns the updated cart array wired to `index.html`.".into(),
+        ]));
+
+        // --- User Turn 1: "create a webapp for a shop" ---
+        let req1 = AgentRunRequest {
+            session_id: "sess-shop-conv".into(),
+            agent_id: "main".into(),
+            role: "Main Agent".into(),
+            model_spec: "ollama/qwen3.5:4b".into(),
+            task_prompt: "create a webapp for a shop".into(),
+            interactive_chat_enabled: true,
+            reuse_existing_worktree: true,
+            max_retries: 1,
+            ..Default::default()
+        };
+        assert_eq!(classify_prompt_intent(&req1), PromptExecutionKind::CodeEdit);
+        let out1 = run_autonomous_agent_or_subagents(&deps, mock.clone(), req1, None, false)
+            .await
+            .unwrap();
+        assert_eq!(out1.receipt.status, "answered");
+        assert!(out1.receipt.files_changed.is_empty());
+
+        let turn1_summary = build_conversation_turn_summary(
+            "create a webapp for a shop",
+            true,
+            &out1.receipt.status,
+            &out1.receipt.files_changed,
+            out1.response_text.as_deref(),
+            None,
+        );
+        assert!(turn1_summary.awaiting_code_action);
+        assert!(
+            !turn1_summary
+                .assistant_reply
+                .contains("(No files were modified")
+        );
+        assert!(turn1_summary.assistant_reply.contains("index.html"));
+
+        // Pure "no" while plan is pending routes to conversational FolderInquiry (never edits files, never restarts greeting!)
+        let reject_probe = AgentRunRequest {
+            task_prompt: "no".into(),
+            interactive_chat_enabled: true,
+            conversation_history: vec![turn1_summary.clone()],
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_prompt_intent(&reject_probe),
+            PromptExecutionKind::FolderInquiry
+        );
+
+        // "ok" while plan is pending routes to CodeEdit (never InstantGreetingOrHelp!)
+        let ok_probe = AgentRunRequest {
+            task_prompt: "ok".into(),
+            interactive_chat_enabled: true,
+            conversation_history: vec![turn1_summary.clone()],
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_prompt_intent(&ok_probe),
+            PromptExecutionKind::CodeEdit
+        );
+
+        // --- User Turn 2: "yes" ---
+        let req2 = AgentRunRequest {
+            session_id: "sess-shop-conv".into(),
+            agent_id: "main".into(),
+            role: "Main Agent".into(),
+            model_spec: "ollama/qwen3.5:4b".into(),
+            task_prompt: "yes".into(),
+            interactive_chat_enabled: true,
+            reuse_existing_worktree: true,
+            conversation_history: vec![turn1_summary.clone()],
+            max_retries: 1,
+            ..Default::default()
+        };
+        assert_eq!(classify_prompt_intent(&req2), PromptExecutionKind::CodeEdit);
+        let out2 = run_autonomous_agent_or_subagents(&deps, mock.clone(), req2, None, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            out2.receipt.files_changed,
+            vec!["app.js".to_string(), "index.html".to_string()]
+        );
+
+        // Verify the wire payload sent on Turn 2 carried the prior Turn-1 goal & plan!
+        let turns = deps.ledger.list_recent_turns(10).unwrap();
+        let any_wire_has_plan = turns.iter().any(|t| {
+            deps.ledger
+                .get_wire_blob(&t.request_sha256)
+                .ok()
+                .flatten()
+                .map(|req_body| {
+                    req_body.contains("PRIOR_CONVERSATION_CONTEXT")
+                        && req_body.contains("create a webapp for a shop")
+                        && req_body.contains("Would you like me to proceed")
+                })
+                .unwrap_or(false)
+        });
+        assert!(
+            any_wire_has_plan,
+            "Turn 2 wire request must include Turn 1 plan context"
+        );
+
+        let turn2_summary = build_conversation_turn_summary(
+            "yes",
+            true,
+            &out2.receipt.status,
+            &out2.receipt.files_changed,
+            out2.response_text.as_deref(),
+            None,
+        );
+        assert!(!turn2_summary.awaiting_code_action);
+
+        // --- User Turn 3: Follow-up Q&A ("how does the cart work?") ---
+        let req3 = AgentRunRequest {
+            session_id: "sess-shop-conv".into(),
+            agent_id: "main".into(),
+            role: "Main Agent".into(),
+            model_spec: "ollama/qwen3.5:4b".into(),
+            task_prompt: "how does the cart work?".into(),
+            interactive_chat_enabled: true,
+            reuse_existing_worktree: true,
+            conversation_history: vec![turn1_summary, turn2_summary],
+            max_retries: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_prompt_intent(&req3),
+            PromptExecutionKind::FolderInquiry
+        );
+        let out3 = run_autonomous_agent_or_subagents(&deps, mock, req3, None, false)
+            .await
+            .unwrap();
+        assert_eq!(out3.receipt.status, "answered");
+        assert!(out3.response_text.unwrap_or_default().contains("addToCart"));
     }
 }

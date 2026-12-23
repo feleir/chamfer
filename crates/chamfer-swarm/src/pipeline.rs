@@ -51,6 +51,15 @@ impl std::fmt::Debug for CascadeTier {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ConversationTurnSummary {
+    pub user_prompt: String,
+    pub assistant_reply: String,
+    /// True when the assistant proposed a plan or asked a yes/no confirmation without modifying files yet.
+    pub awaiting_code_action: bool,
+    pub files_changed: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct AgentRunRequest {
     pub session_id: String,
@@ -77,6 +86,8 @@ pub struct AgentRunRequest {
     pub reuse_existing_worktree: bool,
     /// Enables conversational/greeting handling and non-failing prose fallback for interactive CLI/TUI sessions.
     pub interactive_chat_enabled: bool,
+    /// Bounded per-window multi-turn conversation history so follow-up replies ("yes", refinements, Q&A) retain context.
+    pub conversation_history: Vec<ConversationTurnSummary>,
     /// Automatically spawns detached `chamfer-dreamd --once` after accumulating N unconsolidated episodes.
     pub auto_dream_threshold: Option<usize>,
     /// Explicit Best-of-N parallel candidate sampling override (`1` = auto policy, `2..=4` = forced `--boost`).
@@ -119,6 +130,7 @@ impl Default for AgentRunRequest {
             auto_apply_to_main: false,
             reuse_existing_worktree: false,
             interactive_chat_enabled: false,
+            conversation_history: Vec::new(),
             auto_dream_threshold: Some(5),
             boost_samples: 1,
             routing_policy: std::env::var("CHAMFER_ROUTING_POLICY")
@@ -197,6 +209,15 @@ pub async fn run_single_agent_pipeline(
         branch: wt.branch.clone(),
         token_budget: req.max_input_token_budget,
     });
+    if !req.conversation_history.is_empty() && !req.task_prompt.trim().is_empty() {
+        deps.bus.publish(SessionEvent::StreamContent {
+            agent_id: req.agent_id.clone(),
+            delta: format!("> {}\n\n", req.task_prompt.trim()),
+        });
+    }
+
+    let (effective_coder_task, is_confirming_pending_plan, combined_conv_query) =
+        render_coder_task_with_conversation(&req);
 
     // Resolve model profile (honoring any offline Dream-tuned override in SQLite!)
     let mut profile = deps.pricing.profile_for(&req.model_spec);
@@ -239,9 +260,9 @@ pub async fn run_single_agent_pipeline(
     }
 
     let mut query_text = if let Some(ref s) = req.spec {
-        format!("{} {} {}", s.title, s.intent, req.task_prompt)
+        format!("{} {} {}", s.title, s.intent, combined_conv_query)
     } else {
-        req.task_prompt.clone()
+        combined_conv_query.clone()
     };
 
     let priors = deps.ledger.list_repomap_priors().unwrap_or_default();
@@ -584,7 +605,7 @@ pub async fn run_single_agent_pipeline(
         let routing_decision =
             if req.enable_smart_gate1_skip || req.routing_policy != RoutingPolicy::LocalOnly {
                 let sig = TaskRoutingSignals {
-                    prompt_text: format!("{}\n{diag_str}", req.task_prompt),
+                    prompt_text: format!("{combined_conv_query}\n{diag_str}"),
                     repo_file_count: current_index.files.len(),
                     editable_file_count: bundle.editable_files.len(),
                     target_total_loc: target_loc_sum,
@@ -709,11 +730,13 @@ pub async fn run_single_agent_pipeline(
             turn_profile.default_num_ctx = learned.num_ctx;
         }
 
-        // Auto-select WholeFile format on Turn 0 stubs (<=85 lines), OR on Turn >= 1 whenever unmigrated
-        // `unimplemented!()` / `todo!()` skeleton stubs remain on disk (`CRUST-Bench` fix!)
+        // Auto-select WholeFile format on empty/greenfield workspaces, multi-file new-app scaffolding,
+        // Turn 0 stubs (<=85 lines), OR on Turn >= 1 whenever unmigrated skeleton stubs remain on disk (`CRUST-Bench` fix!)
+        let is_greenfield_scaffolding = req.explicit_files.is_empty()
+            && is_greenfield_scaffolding_goal(&combined_conv_query, current_index.files.len());
         let active_edit_format = if let Some(explicit_fmt) = req.edit_format_override {
             explicit_fmt
-        } else if bundle.editable_files.is_empty() && turn_idx == 0 {
+        } else if bundle.editable_files.is_empty() || is_greenfield_scaffolding {
             EditFormatKind::WholeFile
         } else if bundle.editable_files.len() == 1 {
             let single_p = wt.path.join(&bundle.editable_files[0]);
@@ -764,7 +787,7 @@ pub async fn run_single_agent_pipeline(
         );
         let spec_task_block = build_green_coder_prompt(
             req.spec.as_ref(),
-            &req.task_prompt,
+            &effective_coder_task,
             locked_excerpt.as_deref(),
             repair_diagnostic.as_deref(),
         );
@@ -918,7 +941,13 @@ pub async fn run_single_agent_pipeline(
         {
             active_thinking = rec_th;
         }
-        let max_out = if turn_idx >= 1 && active_edit_format == EditFormatKind::SearchReplace {
+        let max_out = if active_edit_format == EditFormatKind::WholeFile
+            && (bundle.editable_files.is_empty()
+                || is_greenfield_scaffolding
+                || is_confirming_pending_plan)
+        {
+            4096
+        } else if turn_idx >= 1 && active_edit_format == EditFormatKind::SearchReplace {
             1664
         } else {
             2304
@@ -1245,8 +1274,10 @@ pub async fn run_single_agent_pipeline(
             }
             cumulative_usage.accumulate(&turn_usage);
 
-            // Interactive Safety Net for conversational replies
+            // Interactive Safety Net for conversational replies (skipped when the user already confirmed "yes"
+            // to a pending plan so Turn 1 forces real file blocks instead of looping in prose!)
             if req.interactive_chat_enabled
+                && !is_confirming_pending_plan
                 && turn_idx == 0
                 && is_parse_err
                 && !err_resp.content.trim().is_empty()
@@ -1266,7 +1297,11 @@ pub async fn run_single_agent_pipeline(
                         usage: turn_usage,
                     });
                 }
-                let note = "\n\n(No files were modified — describe the concrete code change or @file when you want me to edit code.)";
+                let note = if reply_proposes_plan_or_asks_confirmation(&err_resp.content) {
+                    "\n\n(No files were modified yet — reply 'yes' to build this plan, or tell me any changes you'd like first.)"
+                } else {
+                    "\n\n(No files were modified — describe the concrete code change or @file when you want me to edit code.)"
+                };
                 deps.bus.publish(SessionEvent::StreamContent {
                     agent_id: req.agent_id.clone(),
                     delta: note.into(),
@@ -1327,6 +1362,11 @@ pub async fn run_single_agent_pipeline(
                     "Previous edit was REJECTED because REPLACE was byte-identical to SEARCH (zero net diff). You MUST change the implementation logic inside REPLACE to fix the failing behavior — NEVER emit identical SEARCH and REPLACE blocks."
                         .into(),
                 );
+            } else if is_parse_err && is_confirming_pending_plan {
+                repair_diagnostic = Some(format!(
+                    "The user ALREADY confirmed execution ('{}') of the proposed plan. Do NOT output prose or ask yes/no again—emit valid {active_edit_format} code file blocks now.",
+                    req.task_prompt.trim()
+                ));
             } else if is_parse_err {
                 repair_diagnostic = Some(format!(
                     "Edit format parse error: {err_msg}. Emit valid {active_edit_format} blocks with exact relative file paths."
@@ -1850,9 +1890,12 @@ pub fn classify_prompt_intent(req: &AgentRunRequest) -> PromptExecutionKind {
         .collect();
     let normalized = clean_words.join(" ");
 
-    // 1) Instant `<2 ms`, `0`-token response for casual greetings & conversational acknowledgements
-    if req.explicit_files.is_empty() && clean_words.len() <= 5 {
-        const GREETINGS: &[&str] = &[
+    let has_prior_conversation = !req.conversation_history.is_empty();
+    let pending_plan_active = has_pending_unexecuted_plan(&req.conversation_history);
+
+    // 1) Instant `<2 ms`, `0`-token response for casual greetings (only when no active conversation/plan is underway!)
+    if req.explicit_files.is_empty() && clean_words.len() <= 5 && !pending_plan_active {
+        const PURE_GREETINGS: &[&str] = &[
             "hello",
             "hi",
             "hey",
@@ -1869,6 +1912,12 @@ pub fn classify_prompt_intent(req: &AgentRunRequest) -> PromptExecutionKind {
             "hi chamfer",
             "hello chamfer",
             "hey chamfer",
+            "ping",
+            "are you there",
+            "who are you",
+            "what can you do",
+        ];
+        const COLD_ACKS: &[&str] = &[
             "thanks",
             "thank you",
             "thx",
@@ -1878,12 +1927,10 @@ pub fn classify_prompt_intent(req: &AgentRunRequest) -> PromptExecutionKind {
             "nice",
             "great",
             "awesome",
-            "ping",
-            "are you there",
-            "who are you",
-            "what can you do",
         ];
-        if GREETINGS.contains(&normalized.as_str()) {
+        if PURE_GREETINGS.contains(&normalized.as_str())
+            || (!has_prior_conversation && COLD_ACKS.contains(&normalized.as_str()))
+        {
             return PromptExecutionKind::InstantGreetingOrHelp;
         }
     }
@@ -1948,7 +1995,29 @@ pub fn classify_prompt_intent(req: &AgentRunRequest) -> PromptExecutionKind {
         }
     }
 
-    // 4) Read-only analysis phrases without direct mutation verbs
+    // 4) Multi-turn interactive conversation continuity:
+    //    - Pure rejection ("no", "cancel", "stop") of a pending plan routes to conversational `FolderInquiry`
+    //      with full history so the assistant acknowledges without touching files.
+    //    - Affirmative confirmation ("yes", "ok", "go ahead", "proceed") or non-question plan refinements
+    //      ("no, use vanilla html and js", "option 1", "with dark mode") route directly to `CodeEdit`!
+    if has_prior_conversation {
+        if is_pure_plan_rejection(&normalized) {
+            return PromptExecutionKind::FolderInquiry;
+        }
+        let has_substantive_prior = req.conversation_history.iter().any(|t| {
+            t.awaiting_code_action
+                || !t.files_changed.is_empty()
+                || (!t.assistant_reply.trim().is_empty()
+                    && !t.assistant_reply.starts_with("Hi! I'm Chamfer"))
+        });
+        if pending_plan_active
+            || (has_substantive_prior && is_affirmative_confirmation(&clean_words, &normalized))
+        {
+            return PromptExecutionKind::CodeEdit;
+        }
+    }
+
+    // 5) Read-only analysis phrases without direct mutation verbs
     let padded = format!(" {lower_trim} ");
     let inquiry_markers = [
         "what does ",
@@ -1973,7 +2042,7 @@ pub fn classify_prompt_intent(req: &AgentRunRequest) -> PromptExecutionKind {
         return PromptExecutionKind::FolderInquiry;
     }
 
-    // 5) In interactive mode, if the prompt contains NO code-editing verbs and NO explicit `@file` pins,
+    // 6) In interactive mode, if the prompt contains NO code-editing verbs and NO explicit `@file` pins,
     //    answer conversationally (e.g. "Hello friend", "architecture details") instead of failing codegen!
     if req.interactive_chat_enabled && !has_edit_verb && req.explicit_files.is_empty() {
         return PromptExecutionKind::FolderInquiry;
@@ -2069,8 +2138,242 @@ fn has_code_edit_verb(words: &[String]) -> bool {
         "pin",
         "restore",
         "revert",
+        "develop",
+        "design",
+        "setup",
+        "initialize",
+        "init",
+        "bootstrap",
+        "craft",
     ];
     words.iter().any(|w| EDIT_VERBS.contains(&w.as_str()))
+}
+
+pub fn reply_proposes_plan_or_asks_confirmation(reply: &str) -> bool {
+    let trimmed = reply.trim();
+    if trimmed.is_empty() || trimmed.starts_with("Hi! I'm Chamfer") {
+        return false;
+    }
+    if trimmed.ends_with('?') {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    [
+        "yes/no",
+        "yes or no",
+        "(y/n)",
+        "would you like",
+        "do you want",
+        "shall i",
+        "should i",
+        "want me to",
+        "ready to proceed",
+        "let me know if you want",
+        "confirm",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+pub fn has_pending_unexecuted_plan(history: &[ConversationTurnSummary]) -> bool {
+    for turn in history.iter().rev() {
+        if !turn.files_changed.is_empty() {
+            return false;
+        }
+        if turn.awaiting_code_action {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_pure_plan_rejection(normalized: &str) -> bool {
+    matches!(
+        normalized,
+        "no" | "nope"
+            | "nah"
+            | "no thanks"
+            | "no thank you"
+            | "cancel"
+            | "stop"
+            | "abort"
+            | "nevermind"
+            | "never mind"
+            | "dont"
+            | "don't"
+            | "do not"
+            | "not yet"
+            | "wait"
+    )
+}
+
+pub fn is_affirmative_confirmation(clean_words: &[String], normalized: &str) -> bool {
+    if matches!(
+        normalized,
+        "yes"
+            | "yep"
+            | "yeah"
+            | "yup"
+            | "y"
+            | "si"
+            | "sure"
+            | "sure thing"
+            | "ok"
+            | "okay"
+            | "k"
+            | "go ahead"
+            | "proceed"
+            | "do it"
+            | "do that"
+            | "lets do it"
+            | "let's do it"
+            | "sounds good"
+            | "looks good"
+            | "lgtm"
+            | "approved"
+            | "approve"
+            | "confirm"
+            | "confirmed"
+            | "please do"
+            | "yes please"
+            | "ok please"
+            | "go for it"
+            | "ship it"
+            | "continue"
+            | "start"
+            | "build it"
+            | "implement it"
+    ) {
+        return true;
+    }
+    clean_words.first().is_some_and(|first| {
+        matches!(
+            first.as_str(),
+            "yes" | "yep" | "yeah" | "yup" | "si" | "sure" | "ok" | "okay" | "proceed" | "confirm"
+        )
+    })
+}
+
+fn is_greenfield_scaffolding_goal(goal_text: &str, indexed_source_files: usize) -> bool {
+    if indexed_source_files > 2 {
+        return false;
+    }
+    let lower = goal_text.to_ascii_lowercase();
+    let has_create = lower.contains("create ")
+        || lower.contains("build ")
+        || lower.contains("scaffold")
+        || lower.contains("bootstrap")
+        || lower.contains("make ")
+        || lower.contains("generate ")
+        || lower.contains("develop ");
+    let has_app_noun = lower.contains("webapp")
+        || lower.contains("web app")
+        || lower.contains("website")
+        || lower.contains("application")
+        || lower.contains("project")
+        || lower.contains("frontend")
+        || lower.contains("fullstack")
+        || lower.contains("full-stack")
+        || lower.contains("shop")
+        || lower.contains("store")
+        || lower.contains("dashboard")
+        || lower.contains("from scratch");
+    has_create && has_app_noun
+}
+
+fn strip_synthetic_chamfer_footer(raw: &str) -> &str {
+    if let Some((before, _)) = raw.split_once("\n\n(No files were modified") {
+        before.trim()
+    } else {
+        raw.trim()
+    }
+}
+
+pub fn build_conversation_turn_summary(
+    user_prompt: &str,
+    had_code_edit_intent: bool,
+    status: &str,
+    files_changed: &[String],
+    response_text: Option<&str>,
+    distilled_failure: Option<&str>,
+) -> ConversationTurnSummary {
+    let cleaned_resp = response_text
+        .map(strip_synthetic_chamfer_footer)
+        .filter(|s| !s.is_empty());
+    let assistant_reply = if !files_changed.is_empty() {
+        format!("Applied verified edits to: {}", files_changed.join(", "))
+    } else if let Some(txt) = cleaned_resp {
+        txt.chars().take(2400).collect::<String>()
+    } else if let Some(fail) = distilled_failure.filter(|s| !s.trim().is_empty()) {
+        format!(
+            "Edit attempt failed verification: {}",
+            fail.trim().chars().take(600).collect::<String>()
+        )
+    } else {
+        format!("Completed with status: {status}")
+    };
+    let is_static_greeting = assistant_reply.starts_with("Hi! I'm Chamfer");
+    let awaiting_code_action = files_changed.is_empty()
+        && !is_static_greeting
+        && (had_code_edit_intent || reply_proposes_plan_or_asks_confirmation(&assistant_reply));
+    ConversationTurnSummary {
+        user_prompt: user_prompt.trim().to_string(),
+        assistant_reply,
+        awaiting_code_action,
+        files_changed: files_changed.to_vec(),
+    }
+}
+
+/// Synthesizes `(effective_coder_task, is_confirming_pending_plan, combined_repomap_query)` from
+/// `req.task_prompt` and `req.conversation_history`. Returns `req.task_prompt` untouched when
+/// `conversation_history` is empty so stateless single-shot benchmarks pay `0` extra tokens.
+pub fn render_coder_task_with_conversation(req: &AgentRunRequest) -> (String, bool, String) {
+    if req.conversation_history.is_empty() {
+        let t = req.task_prompt.clone();
+        return (t.clone(), false, t);
+    }
+    let pending_plan = has_pending_unexecuted_plan(&req.conversation_history);
+    let start_idx = req.conversation_history.len().saturating_sub(4);
+    let recent = &req.conversation_history[start_idx..];
+
+    let mut query_parts: Vec<String> = Vec::new();
+    let mut ctx_block = String::from("PRIOR_CONVERSATION_CONTEXT:\n");
+    for (idx, turn) in recent.iter().enumerate() {
+        let is_latest = idx + 1 == recent.len();
+        if !turn.user_prompt.is_empty() {
+            query_parts.push(turn.user_prompt.clone());
+        }
+        if !turn.files_changed.is_empty() {
+            query_parts.push(turn.files_changed.join(" "));
+        }
+        let max_chars = if is_latest { 2000 } else { 700 };
+        let clipped_reply: String = turn.assistant_reply.chars().take(max_chars).collect();
+        ctx_block.push_str(&format!(
+            "[Turn {}] User: {}\n[Turn {}] Assistant: {}\n",
+            idx + 1,
+            turn.user_prompt,
+            idx + 1,
+            clipped_reply
+        ));
+    }
+    query_parts.push(req.task_prompt.clone());
+    let combined_query = query_parts.join(" ");
+
+    let effective_task = if pending_plan {
+        let anchor_goal = recent
+            .iter()
+            .rev()
+            .find(|t| t.awaiting_code_action && !t.user_prompt.is_empty())
+            .map(|t| t.user_prompt.as_str())
+            .unwrap_or(req.task_prompt.trim());
+        format!(
+            "{anchor_goal}\n\n{ctx_block}\nUSER_CONFIRMATION_OR_REFINEMENT: {}\nEXECUTION_DIRECTIVE: The user confirmed/refined the proposed plan above. Implement the full solution NOW by emitting complete code file blocks—do NOT repeat the prose plan or ask yes/no again.",
+            req.task_prompt.trim()
+        )
+    } else {
+        format!("{}\n\n{ctx_block}", req.task_prompt.trim())
+    };
+    (effective_task, pending_plan, combined_query)
 }
 
 fn looks_like_attempted_patch(output: &str) -> bool {
@@ -2215,6 +2518,12 @@ async fn run_folder_inquiry_pipeline(
         branch: "read-only".into(),
         token_budget: req.max_input_token_budget,
     });
+    if !req.conversation_history.is_empty() && !req.task_prompt.trim().is_empty() {
+        deps.bus.publish(SessionEvent::StreamContent {
+            agent_id: req.agent_id.clone(),
+            delta: format!("> {}\n\n", req.task_prompt.trim()),
+        });
+    }
 
     deps.bus.publish(SessionEvent::AgentStageChanged {
         agent_id: req.agent_id.clone(),
@@ -2314,10 +2623,19 @@ Answer the user's question or message helpfully, accurately, and concisely based
 Cite actual relative file paths and key modules/functions when relevant. Never say you cannot access external repositories—the local workspace is already loaded below."
     };
 
+    let mut history_for_meter = String::new();
+    let start_h = req.conversation_history.len().saturating_sub(4);
+    for turn in &req.conversation_history[start_h..] {
+        history_for_meter.push_str(&turn.user_prompt);
+        history_for_meter.push('\n');
+        let clipped: String = turn.assistant_reply.chars().take(1200).collect();
+        history_for_meter.push_str(&clipped);
+        history_for_meter.push('\n');
+    }
     let task_block = format!("USER_QUESTION:\n{clean_question}");
     let breakdown = meter_prompt_breakdown(
         sys_prompt,
-        "",
+        &history_for_meter,
         &overview_block,
         "",
         &excerpts_block,
@@ -2352,9 +2670,19 @@ Cite actual relative file paths and key modules/functions when relevant. Never s
         format!("{overview_block}\n{excerpts_block}\n{task_block}")
     };
 
+    let mut messages = vec![ChatMessage::system(sys_prompt)];
+    for turn in &req.conversation_history[start_h..] {
+        if !turn.user_prompt.trim().is_empty() {
+            messages.push(ChatMessage::user(turn.user_prompt.clone()));
+            let clipped_reply: String = turn.assistant_reply.chars().take(1600).collect();
+            messages.push(ChatMessage::assistant(clipped_reply));
+        }
+    }
+    messages.push(ChatMessage::user(user_msg));
+
     let gen_req = GenerateRequest {
         model: active_model_spec.clone(),
-        messages: vec![ChatMessage::system(sys_prompt), ChatMessage::user(user_msg)],
+        messages,
         temperature: 0.1,
         num_ctx: safe_num_ctx,
         max_output_tokens: Some(max_out_tokens),

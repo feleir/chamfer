@@ -277,6 +277,14 @@ impl VllmMlxManager {
             ));
             opts.served_model_alias = Some(hf_model.clone());
             opt_dir.to_string_lossy().into_owned()
+        } else if let Some(remote_repo) = resolve_remote_hf_alias(&hf_model) {
+            if remote_repo != hf_model {
+                on_progress(&format!(
+                    "Resolving '{hf_model}' to published Hugging Face checkpoint '{remote_repo}'"
+                ));
+                opts.served_model_alias = Some(hf_model.clone());
+            }
+            remote_repo.to_string()
         } else {
             hf_model.clone()
         };
@@ -834,6 +842,24 @@ pub fn is_valid_mlx_checkpoint_dir(dir: &Path) -> bool {
     })
 }
 
+/// Maps Chamfer's built-in fine-tuned specialist aliases (`chamfer-qwen3.5-4b-reasoner-v1`,
+/// `chamfer-qwen3.5-4b-patch-v1`) to their public Hugging Face Hub repositories (`Feleir/<name>`)
+/// when `~/.cache/chamfer/fused/<name>` is not present locally on a fresh machine.
+pub fn resolve_remote_hf_alias(hf_model: &str) -> Option<&'static str> {
+    match normalize_hf_model_id(hf_model)
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "chamfer-qwen3.5-4b-reasoner-v1" | "feleir/chamfer-qwen3.5-4b-reasoner-v1" => {
+            Some("Feleir/chamfer-qwen3.5-4b-reasoner-v1")
+        }
+        "chamfer-qwen3.5-4b-patch-v1" | "feleir/chamfer-qwen3.5-4b-patch-v1" => {
+            Some("Feleir/chamfer-qwen3.5-4b-patch-v1")
+        }
+        _ => None,
+    }
+}
+
 /// Resolves either a custom fine-tuned MLX checkpoint (`~/.cache/chamfer/fused/<name>`)
 /// or a text-only stripped checkpoint (`~/.cache/chamfer/fused/textonly-<slug>`),
 /// supporting both single-shard (`4B`) and multi-shard (`9B`) `.safetensors` layouts.
@@ -846,13 +872,20 @@ pub fn resolve_local_fused_or_textonly_dir(hf_model: &str) -> Option<PathBuf> {
     let home = std::env::var("HOME").ok()?;
     let fused_root = PathBuf::from(home).join(".cache/chamfer/fused");
     let slug = clean.replace('/', "--").to_ascii_lowercase();
-    [
+    let short_feleir = clean
+        .strip_prefix("Feleir/")
+        .or_else(|| clean.strip_prefix("feleir/"));
+    let mut candidates = vec![
         fused_root.join(&clean),
         fused_root.join(&slug),
         fused_root.join(format!("textonly-{slug}")),
-    ]
-    .into_iter()
-    .find(|cand| is_valid_mlx_checkpoint_dir(cand))
+    ];
+    if let Some(short_name) = short_feleir {
+        candidates.insert(0, fused_root.join(short_name));
+    }
+    candidates
+        .into_iter()
+        .find(|cand| is_valid_mlx_checkpoint_dir(cand))
 }
 
 fn checkpoint_has_mtp_weights(hf_model: &str) -> bool {
@@ -920,6 +953,8 @@ pub fn write_models_config_yaml(
                 let bytes = compute_resolved_dir_bytes(&local_dir);
                 let gb = ((bytes as f64) / (1024.0_f64.powi(3)) + 0.35).max(1.2);
                 (local_dir.to_string_lossy().into_owned(), true, gb)
+            } else if let Some(remote_repo) = resolve_remote_hf_alias(m) {
+                (remote_repo.to_string(), true, 2.55)
             } else {
                 let fallback_gb = if lower.contains("optiq") {
                     7.9
@@ -1047,8 +1082,16 @@ pub fn discover_mlx_models(custom_hf_hub_dir: Option<&Path>) -> Vec<VllmMlxCandi
 
     for (rec_id, note) in [
         (
+            "Feleir/chamfer-qwen3.5-4b-reasoner-v1",
+            "~2.21 GB · Chamfer QLoRA+ORPO <think>-preserved 4-bit text-only coding specialist (recommended 16GB M-series)",
+        ),
+        (
+            "Feleir/chamfer-qwen3.5-4b-patch-v1",
+            "~2.21 GB · Chamfer QLoRA+ORPO zero-think fast Turn-0 surgical patch specialist (16GB M-series)",
+        ),
+        (
             "mlx-community/Qwen3.5-4B-MLX-4bit",
-            "~2.85 GB · recommended 16GB M-series fast Qwen 3.5 4-bit (default)",
+            "~2.85 GB · stock 16GB M-series fast Qwen 3.5 4-bit base",
         ),
         (
             "mlx-community/Qwen3.5-9B-MLX-4bit",

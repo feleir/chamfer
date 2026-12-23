@@ -17,10 +17,11 @@ use chamfer_dream::{
     run_mlx_lora_post_training_pass,
 };
 use chamfer_llm::{
-    DEFAULT_VLLM_EMBEDDING_MODEL, DEFAULT_VLLM_MLX_MODEL, OllamaProvider, PricingRegistry,
-    ProviderRouter, RoutingPolicy, UserChamferConfig, VllmMlxManager, discover_mlx_models,
-    find_vllm_mlx_binary, is_offline_mode_configured, normalize_hf_model_id, probe_hardware,
-    recommend_local_config, should_enable_vllm_embedding,
+    DEFAULT_VLLM_EMBEDDING_MODEL, DEFAULT_VLLM_MLX_MODEL, HardwareTier, OllamaProvider,
+    PricingRegistry, ProviderRouter, RoutingPolicy, UserChamferConfig, VllmMlxManager,
+    discover_mlx_models, find_vllm_mlx_binary, infer_default_speculative_drafter,
+    is_offline_mode_configured, normalize_hf_model_id, probe_hardware, recommend_local_config,
+    resolve_local_fused_or_textonly_dir, should_enable_vllm_embedding,
 };
 use chamfer_sandbox::{ContainerSandbox, NativeOsSandbox};
 use chamfer_swarm::{
@@ -66,8 +67,8 @@ struct Cli {
     #[arg(long, global = true, default_value = ".")]
     repo: PathBuf,
 
-    /// Default model or speculative cascade for interactive workspace mode
-    #[arg(short, long, default_value = "ollama/qwen3.5:4b")]
+    /// Default model or speculative cascade for interactive workspace mode (`auto` = hardware-probed Chamfer specialist)
+    #[arg(short, long, default_value = "auto")]
     model: String,
 
     /// Auto-start Apple Silicon `vllm-mlx` server with this Hugging Face MLX model (e.g. `mlx-community/Qwen3.5-4B-MLX-4bit` or `mlx-community/Qwen3.5-9B-MLX-4bit`)
@@ -116,8 +117,8 @@ enum Commands {
     /// Launch interactive multi-window TUI workspace on the target folder (default when no subcommand is given)
     #[command(visible_alias = "tui")]
     Ui {
-        /// Model or speculative cascade (`ollama/qwen3.5:4b`, `ollama/qwen3.5:4b,ollama/qwen3.5:9b`, `gemini/gemini-flash-lite-latest`, etc.)
-        #[arg(short, long, default_value = "ollama/qwen3.5:4b")]
+        /// Model or speculative cascade (`auto` = hardware-probed Chamfer specialist, `vllm/chamfer-qwen2.5-coder-7b-v1`, etc.)
+        #[arg(short, long, default_value = "auto")]
         model: String,
         /// Auto-start Apple Silicon `vllm-mlx` server with this Hugging Face MLX model
         #[arg(long)]
@@ -732,15 +733,7 @@ async fn main() -> Result<()> {
     let Some(command) = cli.command else {
         let init_model = match cli.vllm {
             Some(ref m) => format!("vllm/{}", normalize_hf_model_id(m)),
-            None => {
-                if cli.model == "ollama/qwen3.5:4b"
-                    && let Some(ref saved_default) = user_cfg.default_model
-                {
-                    saved_default.clone()
-                } else {
-                    cli.model.clone()
-                }
-            }
+            None => resolve_default_interactive_model(&cli.model, &user_cfg),
         };
         return cmd_interactive_workspace(
             &cli.repo,
@@ -761,7 +754,7 @@ async fn main() -> Result<()> {
         } => {
             let init_model = match vllm {
                 Some(ref m) => format!("vllm/{}", normalize_hf_model_id(m)),
-                None => model,
+                None => resolve_default_interactive_model(&model, &user_cfg),
             };
             cmd_interactive_workspace(
                 &cli.repo,
@@ -1310,42 +1303,16 @@ async fn cmd_interactive_workspace(
         });
     }
 
-    // If launched with `--vllm <model>` (or `--model vllm/<model>`), boot `vllm-mlx` asynchronously right away!
+    // If launched with `--vllm <model>` (or `--model vllm/<model>` / hardware default), boot MLX asynchronously right away!
     if is_vllm_model_spec(initial_model) {
         let vm = vllm_mgr.clone();
         let pr = pricing.clone();
         let bus_boot = bus.clone();
         let init_m = initial_model.to_string();
+        let boot_boost = initial_boost;
         tokio::spawn(async move {
             let hf_id = normalize_hf_model_id(&init_m);
-            bus_boot.publish(SessionEvent::StatusMessage {
-                message: format!(
-                    "Starting Apple Silicon vLLM-MLX on :{} with '{hf_id}' (unloading Ollama & loading Metal weights)...",
-                    vm.port()
-                ),
-            });
-            match vm
-                .ensure_serving_with_progress(&hf_id, false, &pr, |prog| {
-                    bus_boot.publish(SessionEvent::StatusMessage {
-                        message: prog.to_string(),
-                    });
-                })
-                .await
-            {
-                Ok(st) => {
-                    bus_boot.publish(SessionEvent::StatusMessage {
-                        message: format!(
-                            "vLLM-MLX ready on {} serving '{}' (continuous batching + prefix cache enabled)",
-                            st.endpoint, hf_id
-                        ),
-                    });
-                }
-                Err(e) => {
-                    bus_boot.publish(SessionEvent::StatusMessage {
-                        message: format!("vLLM-MLX startup failed: {e}"),
-                    });
-                }
-            }
+            boot_interactive_vllm_model(&vm, &pr, &bus_boot, &hf_id, boot_boost).await;
         });
     }
 
@@ -1682,6 +1649,7 @@ async fn cmd_interactive_workspace(
                             continue;
                         }
                         active_model = format!("vllm/{hf_id}");
+                        persist_interactive_model_selection(&active_model);
                         deps_sup.bus.publish(SessionEvent::WorkspaceConfigUpdated {
                             model: active_model.clone(),
                             auto_apply,
@@ -1689,35 +1657,10 @@ async fn cmd_interactive_workspace(
                         let vm_c = vllm_sup.clone();
                         let pr_c = deps_sup.pricing.clone();
                         let bus_c = deps_sup.bus.clone();
+                        let cur_boost = boost_enabled;
                         tokio::spawn(async move {
-                            bus_c.publish(SessionEvent::StatusMessage {
-                                message: format!(
-                                    "Starting vLLM-MLX on :{} with '{hf_id}' (unloading Ollama & loading Metal weights)...",
-                                    vm_c.port()
-                                ),
-                            });
-                            match vm_c
-                                .ensure_serving_with_progress(&hf_id, false, &pr_c, |prog| {
-                                    bus_c.publish(SessionEvent::StatusMessage {
-                                        message: prog.to_string(),
-                                    });
-                                })
-                                .await
-                            {
-                                Ok(st) => {
-                                    bus_c.publish(SessionEvent::StatusMessage {
-                                        message: format!(
-                                            "vLLM-MLX active on {} with 'vllm/{hf_id}' (continuous batching + prefix cache ON)",
-                                            st.endpoint
-                                        ),
-                                    });
-                                }
-                                Err(e) => {
-                                    bus_c.publish(SessionEvent::StatusMessage {
-                                        message: format!("vLLM-MLX error for '{hf_id}': {e}"),
-                                    });
-                                }
-                            }
+                            boot_interactive_vllm_model(&vm_c, &pr_c, &bus_c, &hf_id, cur_boost)
+                                .await;
                         });
                         continue;
                     }
@@ -1762,53 +1705,25 @@ async fn cmd_interactive_workspace(
                                         .unwrap_or(&active_model)
                                         .to_string();
                                     let hf_id = normalize_hf_model_id(&primary_vllm);
+                                    persist_interactive_model_selection(&active_model);
                                     let vm_c = vllm_sup.clone();
                                     let pr_c = deps_sup.pricing.clone();
                                     let bus_c = deps_sup.bus.clone();
+                                    let cur_boost = boost_enabled;
                                     tokio::spawn(async move {
-                                        bus_c.publish(SessionEvent::StatusMessage {
-                                            message: format!(
-                                                "Activating vLLM-MLX on :{} with '{hf_id}'...",
-                                                vm_c.port()
-                                            ),
-                                        });
-                                        match vm_c
-                                            .ensure_serving_with_progress(
-                                                &hf_id,
-                                                false,
-                                                &pr_c,
-                                                |prog| {
-                                                    bus_c.publish(SessionEvent::StatusMessage {
-                                                        message: prog.to_string(),
-                                                    });
-                                                },
-                                            )
-                                            .await
-                                        {
-                                            Ok(st) => {
-                                                bus_c.publish(SessionEvent::StatusMessage {
-                                                    message: format!(
-                                                        "vLLM-MLX ready on {} serving 'vllm/{hf_id}'",
-                                                        st.endpoint
-                                                    ),
-                                                });
-                                            }
-                                            Err(e) => {
-                                                bus_c.publish(SessionEvent::StatusMessage {
-                                                    message: format!(
-                                                        "vLLM-MLX startup failed for '{hf_id}': {e}"
-                                                    ),
-                                                });
-                                            }
-                                        }
+                                        boot_interactive_vllm_model(
+                                            &vm_c, &pr_c, &bus_c, &hf_id, cur_boost,
+                                        )
+                                        .await;
                                     });
                                 } else {
+                                    persist_interactive_model_selection(&active_model);
                                     if prev_was_vllm {
                                         vllm_sup.stop_session_child_on_exit();
                                     }
                                     deps_sup.bus.publish(SessionEvent::StatusMessage {
                                         message: format!(
-                                            "Active model/cascade switched to '{active_model}'"
+                                            "Active model/cascade switched to '{active_model}' (saved as default)"
                                         ),
                                     });
                                 }
@@ -2816,16 +2731,266 @@ async fn cmd_vllm(repo_dir: &Path, action: VllmAction, emb_override: Option<bool
     Ok(())
 }
 
+fn resolve_default_interactive_model(cli_model: &str, user_cfg: &UserChamferConfig) -> String {
+    if !cli_model.trim().is_empty() && cli_model != "auto" {
+        return cli_model.to_string();
+    }
+    if let Some(ref saved) = user_cfg.default_model
+        && !saved.trim().is_empty()
+    {
+        return saved.clone();
+    }
+    let hw = probe_hardware();
+    recommend_local_config(&hw).primary_model
+}
+
+fn persist_interactive_model_selection(model_spec: &str) {
+    let mut cfg = UserChamferConfig::load();
+    cfg.default_model = Some(model_spec.to_string());
+    let _ = cfg.save();
+}
+
+fn should_use_auto_speculative_gemm(hf_id: &str, boost_enabled: bool) -> bool {
+    if boost_enabled {
+        return false;
+    }
+    let user_cfg = UserChamferConfig::load();
+    if user_cfg.speculative == Some(false) {
+        return false;
+    }
+    infer_default_speculative_drafter(hf_id).is_some()
+}
+
+async fn boot_interactive_vllm_model(
+    vm: &VllmMlxManager,
+    pricing: &PricingRegistry,
+    bus: &CoordinatorBus,
+    hf_id: &str,
+    boost_enabled: bool,
+) {
+    if should_use_auto_speculative_gemm(hf_id, boost_enabled) {
+        let draft = infer_default_speculative_drafter(hf_id).unwrap_or_default();
+        bus.publish(SessionEvent::StatusMessage {
+            message: format!(
+                "Starting Apple Silicon 2× Speculative GEMM on :{} with '{hf_id}' (+ '{draft}' drafter)...",
+                vm.port()
+            ),
+        });
+        match vm
+            .ensure_speculative_serving_with_progress(hf_id, None, false, pricing, |prog| {
+                bus.publish(SessionEvent::StatusMessage {
+                    message: prog.to_string(),
+                });
+            })
+            .await
+        {
+            Ok(st) => {
+                bus.publish(SessionEvent::StatusMessage {
+                    message: format!(
+                        "2× Speculative GEMM + O(1) Prefix Cache ready on {} serving 'vllm/{hf_id}'",
+                        st.endpoint
+                    ),
+                });
+            }
+            Err(e) => {
+                bus.publish(SessionEvent::StatusMessage {
+                    message: format!("Speculative MLX startup failed for '{hf_id}': {e}"),
+                });
+            }
+        }
+    } else {
+        bus.publish(SessionEvent::StatusMessage {
+            message: format!(
+                "Starting Apple Silicon vLLM-MLX on :{} with '{hf_id}' (continuous batching + prefix cache)...",
+                vm.port()
+            ),
+        });
+        match vm
+            .ensure_serving_with_progress(hf_id, false, pricing, |prog| {
+                bus.publish(SessionEvent::StatusMessage {
+                    message: prog.to_string(),
+                });
+            })
+            .await
+        {
+            Ok(st) => {
+                bus.publish(SessionEvent::StatusMessage {
+                    message: format!("vLLM-MLX ready on {} serving 'vllm/{hf_id}'", st.endpoint),
+                });
+            }
+            Err(e) => {
+                bus.publish(SessionEvent::StatusMessage {
+                    message: format!("vLLM-MLX startup failed for '{hf_id}': {e}"),
+                });
+            }
+        }
+    }
+}
+
 async fn discover_interactive_model_catalog(
     router: &ProviderRouter,
     pricing: &PricingRegistry,
     vllm_mgr: &VllmMlxManager,
 ) -> Vec<ModelPickerItem> {
     let mut items = Vec::new();
+    let hw = probe_hardware();
+    let rec = recommend_local_config(&hw);
+
+    // 1. Put Chamfer's Purpose-Built Apple Silicon MLX Specialists FIRST in `/model`, ordered for this device's RAM tier!
+    let vst = vllm_mgr.status().await;
+    let has_vllm_bin = vst.binary_path.is_some() || find_vllm_mlx_binary().is_some();
+    let mut added_vllm_specs = HashSet::new();
+    let mut added_canonical_chamfer = HashSet::new();
+
+    if has_vllm_bin {
+        let all_mlx = discover_mlx_models(None);
+        let tier_ordered_specialists: &[(&str, &str, &str)] = match hw.tier {
+            HardwareTier::Compact8Gb => &[
+                (
+                    "chamfer-qwen3.5-4b-reasoner-v1",
+                    "Feleir/chamfer-qwen3.5-4b-reasoner-v1",
+                    "★ RECOMMENDED (8GB Default) · 2.21 GB · <think> Reasoner & Hybrid Tier-0",
+                ),
+                (
+                    "chamfer-qwen3.5-4b-patch-v1",
+                    "Feleir/chamfer-qwen3.5-4b-patch-v1",
+                    "⚡ Zero-Think 4B Patcher · 2.21 GB · Fastest Turn-0 Surgical Edits",
+                ),
+                (
+                    "chamfer-qwen2.5-coder-7b-v1",
+                    "Feleir/chamfer-qwen2.5-coder-7b-v1",
+                    "Self-Architect 7.6B · 3.99 GiB · 35.3 tok/s (2× Speculative GEMM, needs >=12GB)",
+                ),
+                (
+                    "chamfer-qwen2.5-coder-14b-mixed34",
+                    "Feleir/chamfer-qwen2.5-coder-14b-mixed34",
+                    "14.7B mixed_3_4 Coder · 6.41 GiB · 20.3 tok/s (2× Speculative GEMM, needs >=16GB)",
+                ),
+            ],
+            HardwareTier::Performance24To36Gb | HardwareTier::Workstation64GbPlus => &[
+                (
+                    "chamfer-qwen2.5-coder-14b-mixed34",
+                    "Feleir/chamfer-qwen2.5-coder-14b-mixed34",
+                    "★ RECOMMENDED (24GB+ Default) · 6.41 GiB · 20.3 tok/s (2× Speculative GEMM) · Max 14.7B Capacity",
+                ),
+                (
+                    "chamfer-qwen2.5-coder-7b-v1",
+                    "Feleir/chamfer-qwen2.5-coder-7b-v1",
+                    "⚡ Fast 7.6B Self-Architect · 3.99 GiB · 35.3 tok/s (2× Speculative GEMM) · Best Safe-Rust",
+                ),
+                (
+                    "chamfer-qwen3.5-4b-reasoner-v1",
+                    "Feleir/chamfer-qwen3.5-4b-reasoner-v1",
+                    "🪶 Ultra-Light 4B <think> · 2.21 GB · Instant Tier-0 Reasoner",
+                ),
+                (
+                    "chamfer-qwen3.5-4b-patch-v1",
+                    "Feleir/chamfer-qwen3.5-4b-patch-v1",
+                    "⚡ Zero-Think 4B Patcher · 2.21 GB · Fastest Turn-0 Surgical Edits",
+                ),
+            ],
+            _ => &[
+                (
+                    "chamfer-qwen2.5-coder-7b-v1",
+                    "Feleir/chamfer-qwen2.5-coder-7b-v1",
+                    "★ RECOMMENDED (16GB Default) · 3.99 GiB · 35.3 tok/s (2× Speculative GEMM) · Safe-Rust & Full-Stack",
+                ),
+                (
+                    "chamfer-qwen2.5-coder-14b-mixed34",
+                    "Feleir/chamfer-qwen2.5-coder-14b-mixed34",
+                    "⚡ Max 14.7B Capacity (Fits 16GB) · 6.41 GiB · 20.3 tok/s (2× Speculative GEMM) · Best Algo/Polyglot",
+                ),
+                (
+                    "chamfer-qwen3.5-4b-reasoner-v1",
+                    "Feleir/chamfer-qwen3.5-4b-reasoner-v1",
+                    "🪶 Light 4B <think> · 2.21 GB · Fast Reasoner & Hybrid Tier-0 (3.6GB Metal RAM)",
+                ),
+                (
+                    "chamfer-qwen3.5-4b-patch-v1",
+                    "Feleir/chamfer-qwen3.5-4b-patch-v1",
+                    "⚡ Zero-Think 4B Patcher · 2.21 GB · Fastest Turn-0 Surgical Edits",
+                ),
+            ],
+        };
+
+        for (short_alias, remote_id, summary_label) in tier_ordered_specialists {
+            let spec = format!("vllm/{short_alias}");
+            added_vllm_specs.insert(spec.clone());
+            added_vllm_specs.insert(format!("vllm/{remote_id}"));
+            added_canonical_chamfer.insert(short_alias.to_ascii_lowercase());
+            added_canonical_chamfer.insert(remote_id.to_ascii_lowercase());
+
+            let is_running = vst
+                .active_models
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(short_alias) || m.eq_ignore_ascii_case(remote_id));
+            let is_cached = resolve_local_fused_or_textonly_dir(short_alias).is_some()
+                || all_mlx.iter().any(|c| {
+                    (c.hf_id.eq_ignore_ascii_case(short_alias)
+                        || c.hf_id.eq_ignore_ascii_case(remote_id))
+                        && c.cached_bytes.is_some()
+                });
+            let state_tag = if is_running {
+                format!("[RUNNING :{}]", vst.port)
+            } else if is_cached {
+                "[Cached · $0]".to_string()
+            } else {
+                "[Auto-Download HF · $0]".to_string()
+            };
+            items.push(ModelPickerItem {
+                spec,
+                detail: format!("{summary_label} {state_tag}"),
+            });
+        }
+
+        // Any other live running vLLM-MLX model not in the 4 built-in specialists
+        for live_id in &vst.active_models {
+            let spec = format!("vllm/{live_id}");
+            if added_vllm_specs.contains(&spec)
+                || added_canonical_chamfer.contains(&live_id.to_ascii_lowercase())
+            {
+                continue;
+            }
+            added_vllm_specs.insert(spec.clone());
+            items.push(ModelPickerItem {
+                spec,
+                detail: format!("Local vLLM-MLX · $0.00 [RUNNING :{}]", vst.port),
+            });
+        }
+
+        // User-created custom `~/.cache/chamfer/fused/*` checkpoints & other cached/curated MLX models (preserving notes!)
+        for cand in all_mlx {
+            let spec = format!("vllm/{}", cand.hf_id);
+            if added_vllm_specs.contains(&spec)
+                || added_canonical_chamfer.contains(&cand.hf_id.to_ascii_lowercase())
+            {
+                continue;
+            }
+            added_vllm_specs.insert(spec.clone());
+            let note = cand
+                .recommended_note
+                .as_deref()
+                .map(|n| format!(" · {n}"))
+                .unwrap_or_default();
+            let detail = match cand.cached_bytes {
+                Some(b) => format!("Local MLX · {:.2} GB cached{note} · $0.00", b as f64 / 1e9),
+                None => format!(
+                    "Local MLX{} · $0.00 [Auto-Download HF]",
+                    if note.is_empty() {
+                        " · HF 4-bit".to_string()
+                    } else {
+                        note
+                    }
+                ),
+            };
+            items.push(ModelPickerItem { spec, detail });
+        }
+    }
+
+    // 2. Installed Local Ollama models & cascades
     let ollama = OllamaProvider::new(None, pricing.clone());
     if let Ok(mut local_models) = ollama.list_models().await {
         let running = ollama.running_models().await.unwrap_or_default();
-        // Sort smallest/fastest first so 4B sits right at the top!
         local_models.sort_by_key(|m| m.size_bytes.unwrap_or(u64::MAX));
 
         let mut local_specs = Vec::new();
@@ -2837,15 +3002,15 @@ async fn discover_interactive_model_catalog(
             } else {
                 ""
             };
-            let speed_hint = if gb > 0.0 && gb <= 5.0 {
-                " · fast"
+            let rec_tag = if !has_vllm_bin && spec == rec.primary_model {
+                "★ RECOMMENDED · "
             } else {
                 ""
             };
             items.push(ModelPickerItem {
                 spec: spec.clone(),
                 detail: format!(
-                    "Local Ollama · {:.2} GB · {}{speed_hint} · $0.00{warm}",
+                    "{rec_tag}Local Ollama · {:.2} GB · {} · $0.00{warm}",
                     gb,
                     m.runner.as_deref().unwrap_or("gguf")
                 ),
@@ -2860,43 +3025,6 @@ async fn discover_interactive_model_catalog(
                 detail: "Local Speculative Cascade (fast Turn 0 -> strong escalation) · $0.00"
                     .into(),
             });
-        }
-    }
-
-    // Probe live `vllm-mlx` server AND list cached / recommended Hugging Face MLX models (auto-started on selection!)
-    let vst = vllm_mgr.status().await;
-    let has_vllm_bin = vst.binary_path.is_some() || find_vllm_mlx_binary().is_some();
-    let mut added_vllm_specs = HashSet::new();
-    for live_id in &vst.active_models {
-        let spec = format!("vllm/{live_id}");
-        added_vllm_specs.insert(spec.clone());
-        items.push(ModelPickerItem {
-            spec,
-            detail: format!(
-                "Local vLLM-MLX · Metal continuous batching · $0.00 [RUNNING :{}]",
-                vst.port
-            ),
-        });
-    }
-    if has_vllm_bin {
-        for cand in discover_mlx_models(None) {
-            let spec = format!("vllm/{}", cand.hf_id);
-            if added_vllm_specs.contains(&spec) {
-                continue;
-            }
-            added_vllm_specs.insert(spec.clone());
-            let detail = match cand.cached_bytes {
-                Some(b) => format!(
-                    "Local vLLM-MLX · {:.2} GB cached · $0.00 [Enter/Click to start vLLM-MLX]",
-                    b as f64 / 1e9
-                ),
-                None => format!(
-                    "Local vLLM-MLX · {} · $0.00 [Enter/Click to download & start]",
-                    cand.recommended_note
-                        .unwrap_or_else(|| "HF MLX 4-bit".into())
-                ),
-            };
-            items.push(ModelPickerItem { spec, detail });
         }
     }
 
@@ -4212,9 +4340,21 @@ where
         }
     }
 
-    vllm_mgr
-        .ensure_serving_with_progress(&clean_hf, detach_daemon, pricing, on_progress)
-        .await?;
+    if should_use_auto_speculative_gemm(&clean_hf, false) {
+        vllm_mgr
+            .ensure_speculative_serving_with_progress(
+                &clean_hf,
+                None,
+                detach_daemon,
+                pricing,
+                on_progress,
+            )
+            .await?;
+    } else {
+        vllm_mgr
+            .ensure_serving_with_progress(&clean_hf, detach_daemon, pricing, on_progress)
+            .await?;
+    }
     Ok(())
 }
 
@@ -4230,6 +4370,7 @@ fn cmd_setup(disable_embedding: bool) -> Result<()> {
     cfg.default_model = Some(rec.primary_model.clone());
     cfg.cascade = rec.cascade.clone();
     cfg.default_num_ctx = Some(rec.default_num_ctx);
+    cfg.speculative = Some(rec.speculative_gemm);
     cfg.enable_vllm_embedding = Some(enable_emb);
     cfg.vllm_embedding_model = Some(DEFAULT_VLLM_EMBEDDING_MODEL.to_string());
     let saved_path = cfg.save()?;
@@ -4246,7 +4387,15 @@ fn cmd_setup(disable_embedding: bool) -> Result<()> {
         hw.vram_or_metal_budget_gb
     );
     println!("  Engine:     {}", rec.engine);
-    println!("  Model:      {}", rec.primary_model);
+    println!(
+        "  Model:      {}{}",
+        rec.primary_model,
+        if rec.speculative_gemm {
+            " (2× Lossless Speculative GEMM enabled)"
+        } else {
+            ""
+        }
+    );
     if let Some(ref casc) = rec.cascade {
         println!("  Cascade:    {}", casc.join(" -> "));
     }

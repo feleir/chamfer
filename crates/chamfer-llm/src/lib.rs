@@ -21,8 +21,9 @@ pub use vllm_mlx::{
     DEFAULT_VLLM_EMBEDDING_MODEL, DEFAULT_VLLM_MLX_MODEL, DEFAULT_VLLM_MLX_PORT,
     VllmMlxCandidateModel, VllmMlxManager, VllmMlxServerStatus, VllmServeOptions,
     build_tuned_serve_options, build_vllm_mlx_serve_args, build_vllm_mlx_serve_args_with_options,
-    discover_mlx_models, find_vllm_mlx_binary, is_valid_mlx_checkpoint_dir, normalize_hf_model_id,
-    resolve_local_fused_or_textonly_dir, resolve_remote_hf_alias, write_models_config_yaml,
+    discover_mlx_models, find_vllm_mlx_binary, infer_default_speculative_drafter,
+    is_valid_mlx_checkpoint_dir, normalize_hf_model_id, resolve_local_fused_or_textonly_dir,
+    resolve_remote_hf_alias, write_models_config_yaml,
 };
 
 use anyhow::{Context, Result};

@@ -16,7 +16,7 @@ const EMBEDDED_SPECULATIVE_SERVER_PY: &str =
     include_str!("../../../presets/chamfer_mlx_speculative.py");
 
 pub const DEFAULT_VLLM_MLX_PORT: u16 = 8000;
-pub const DEFAULT_VLLM_MLX_MODEL: &str = "mlx-community/Qwen3.5-4B-MLX-4bit";
+pub const DEFAULT_VLLM_MLX_MODEL: &str = "chamfer-qwen2.5-coder-7b-v1";
 pub const DEFAULT_VLLM_EMBEDDING_MODEL: &str = "mlx-community/bge-small-en-v1.5-4bit";
 pub const DEFAULT_QWEN25_CODER_DRAFT_MODEL: &str = "mlx-community/Qwen2.5-Coder-0.5B-Instruct-4bit";
 
@@ -610,6 +610,12 @@ impl VllmMlxManager {
         let hf_model = normalize_hf_model_id(raw_model);
         let _boot_guard = self.boot_lock.lock().await;
         let current = self.status().await;
+        if current.running
+            && explicit_draft_model.is_none()
+            && current.active_models.iter().any(|m| m == &hf_model)
+        {
+            return Ok(current);
+        }
         if current.running {
             let _ = self.stop_server().await;
         }

@@ -2083,7 +2083,7 @@ impl MultiWindowApp {
         selected_idx: usize,
     ) {
         let th = &self.theme;
-        let popup = centered_rect(84, 72, frame.area());
+        let popup = centered_rect(92, 76, frame.area());
         frame.render_widget(Clear, popup);
 
         let q = filter_query.trim().to_ascii_lowercase();
@@ -2147,7 +2147,7 @@ impl MultiWindowApp {
                 if is_sel {
                     lines.push(Line::styled(
                         format!(
-                            "{cursor}{badge:<11} {active_badge}{:<34} │ {}",
+                            "{cursor}{badge:<11} {active_badge}{:<36} │ {}",
                             it.spec, it.detail
                         ),
                         Style::default()
@@ -2156,10 +2156,20 @@ impl MultiWindowApp {
                             .add_modifier(Modifier::BOLD),
                     ));
                 } else {
+                    let is_rec_default = it.detail.contains("★ RECOMMENDED");
                     let spec_style = if is_active {
                         Style::default().fg(th.pass_fg).add_modifier(Modifier::BOLD)
+                    } else if is_rec_default {
+                        Style::default()
+                            .fg(th.accent_brand)
+                            .add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(th.text_primary)
+                    };
+                    let detail_style = if is_rec_default {
+                        Style::default().fg(th.text_primary)
+                    } else {
+                        Style::default().fg(th.text_secondary)
                     };
                     lines.push(Line::from(vec![
                         Span::raw(cursor),
@@ -2171,11 +2181,8 @@ impl MultiWindowApp {
                             active_badge,
                             Style::default().fg(th.pass_fg).add_modifier(Modifier::BOLD),
                         ),
-                        Span::styled(format!("{:<34} ", it.spec), spec_style),
-                        Span::styled(
-                            format!("│ {}", it.detail),
-                            Style::default().fg(th.text_secondary),
-                        ),
+                        Span::styled(format!("{:<36} ", it.spec), spec_style),
+                        Span::styled(format!("│ {}", it.detail), detail_style),
                     ]));
                 }
             }
@@ -2205,8 +2212,11 @@ impl MultiWindowApp {
 }
 
 fn provider_pill_color(spec: &str, th: &ChamferTheme) -> Color {
+    let low = spec.to_ascii_lowercase();
     if spec.contains(',') {
         th.warn_fg
+    } else if low.starts_with("vllm/chamfer-") || low.starts_with("vllm/feleir/chamfer-") {
+        th.accent_brand
     } else if spec.starts_with("vllm") || spec.starts_with("mlx") {
         th.pill_vllm_fg
     } else if spec.starts_with("ollama") {
@@ -2217,8 +2227,11 @@ fn provider_pill_color(spec: &str, th: &ChamferTheme) -> Color {
 }
 
 fn provider_tag_label(spec: &str) -> &'static str {
+    let low = spec.to_ascii_lowercase();
     if spec.contains(',') {
         "[CASCADE]"
+    } else if low.starts_with("vllm/chamfer-") || low.starts_with("vllm/feleir/chamfer-") {
+        "[CHAMFER ★]"
     } else if spec.starts_with("vllm") || spec.starts_with("mlx") {
         "[MLX METAL]"
     } else if spec.starts_with("ollama") {

@@ -262,6 +262,10 @@ mod tests {
         app.ingest_event(SessionEvent::ModelsCatalogLoaded {
             items: vec![
                 chamfer_core::ModelPickerItem {
+                    spec: "vllm/chamfer-qwen2.5-coder-7b-v1".into(),
+                    detail: "★ RECOMMENDED (16GB Default) · 3.99 GiB · 35.3 tok/s (2× Speculative GEMM) [Cached · $0]".into(),
+                },
+                chamfer_core::ModelPickerItem {
                     spec: "ollama/gemma4:e4b".into(),
                     detail: "Local Ollama · 9.4 GB · $0.00".into(),
                 },
@@ -275,7 +279,7 @@ mod tests {
         assert!(matches!(
             app.modal,
             ActiveModal::ModelPicker {
-                selected_idx: 1,
+                selected_idx: 2,
                 ..
             }
         ));
@@ -289,6 +293,8 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(rendered.contains("Select Active Model / Cascade"));
+        assert!(rendered.contains("[CHAMFER ★]"));
+        assert!(rendered.contains("★ RECOMMENDED"));
         assert!(rendered.contains("ollama/qwen3.5:9b"));
         assert!(rendered.contains("ACTIVE"));
 

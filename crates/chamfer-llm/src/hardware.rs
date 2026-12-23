@@ -50,6 +50,7 @@ pub struct RecommendedLocalConfig {
     pub cache_memory_mb: u32,
     pub max_num_seqs: u32,
     pub enable_vllm_embedding: bool,
+    pub speculative_gemm: bool,
 }
 
 /// User-level persistent configuration stored at `~/.config/chamfer/config.toml`.
@@ -61,6 +62,9 @@ pub struct UserChamferConfig {
     pub cascade: Option<Vec<String>>,
     #[serde(default)]
     pub default_num_ctx: Option<u32>,
+    /// Enable lossless 2x `GEMV -> GEMM` speculative decoding automatically on compatible MLX models (`None` = auto `true`).
+    #[serde(default)]
+    pub speculative: Option<bool>,
     /// Co-serve `mlx-community/bge-small-en-v1.5-4bit` (~95 MB) on `vllm-mlx` (`None` = auto: enabled on >=16GB Macs).
     #[serde(default)]
     pub enable_vllm_embedding: Option<bool>,
@@ -95,7 +99,13 @@ impl UserChamferConfig {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let raw = toml::to_string_pretty(self)?;
+        let header = "# Chamfer Local AI & Model Configuration (`chamfer setup` or `/model` in TUI)\n\
+# Built-in Chamfer Apple Silicon MLX Specialists (auto-downloaded from `Feleir/*` on Hugging Face):\n\
+#   • \"vllm/chamfer-qwen2.5-coder-7b-v1\"      — ★ 16 GB Mac Default (3.99 GiB, 35.3–40.6 tok/s w/ 2x Speculative GEMM, 4.72 GB Metal RAM)\n\
+#   • \"vllm/chamfer-qwen2.5-coder-14b-mixed34\" — ⚡ Max 14.7B Local Capacity (6.41 GiB mixed_3_4, 20.3–23.4 tok/s w/ 2x Speculative GEMM, 7.24 GB Metal RAM)\n\
+#   • \"vllm/chamfer-qwen3.5-4b-reasoner-v1\"   — 🪶 8 GB–16 GB Ultra-Light <think> Reasoner (2.21 GB vision-stripped, ideal Hybrid Tier-0)\n\
+#   • \"vllm/chamfer-qwen3.5-4b-patch-v1\"      — ⚡ Zero-Think Fast Turn-0 Surgical Patcher (2.21 GB)\n\n";
+        let raw = format!("{header}{}", toml::to_string_pretty(self)?);
         std::fs::write(&path, raw)?;
         Ok(path)
     }
@@ -169,7 +179,7 @@ pub fn recommend_local_config(hw: &HardwareProfile) -> RecommendedLocalConfig {
         HardwareTier::Compact8Gb => RecommendedLocalConfig {
             engine: if is_apple_mlx { "vllm-mlx" } else { "ollama" }.into(),
             primary_model: if is_apple_mlx {
-                "vllm/mlx-community/Qwen3.5-4B-MLX-4bit".into()
+                "vllm/chamfer-qwen3.5-4b-reasoner-v1".into()
             } else {
                 "ollama/qwen3.5:4b".into()
             },
@@ -179,48 +189,54 @@ pub fn recommend_local_config(hw: &HardwareProfile) -> RecommendedLocalConfig {
             cache_memory_mb: 384,
             max_num_seqs: 1,
             enable_vllm_embedding: false,
+            speculative_gemm: false,
         },
         HardwareTier::Balanced16Gb => RecommendedLocalConfig {
             engine: if is_apple_mlx { "vllm-mlx" } else { "ollama" }.into(),
             primary_model: if is_apple_mlx {
-                "vllm/mlx-community/Qwen3.5-4B-MLX-4bit".into()
+                "vllm/chamfer-qwen2.5-coder-7b-v1".into()
             } else {
-                "ollama/qwen3.5:4b".into()
+                "ollama/qwen2.5-coder:7b".into()
             },
             cascade: Some(if is_apple_mlx {
                 vec![
-                    "vllm/mlx-community/Qwen3.5-4B-MLX-4bit".into(),
-                    "vllm/mlx-community/Qwen3.5-9B-MLX-4bit".into(),
+                    "vllm/chamfer-qwen2.5-coder-7b-v1".into(),
+                    "vllm/chamfer-qwen2.5-coder-14b-mixed34".into(),
                 ]
             } else {
-                vec!["ollama/qwen3.5:4b".into(), "ollama/qwen3.5:9b".into()]
+                vec!["ollama/qwen3.5:4b".into(), "ollama/qwen2.5-coder:7b".into()]
             }),
             default_num_ctx: 16384,
             kv_cache_bits: 8,
             cache_memory_mb: 1024,
             max_num_seqs: 3,
             enable_vllm_embedding: is_apple_mlx,
+            speculative_gemm: is_apple_mlx,
         },
         HardwareTier::Performance24To36Gb => RecommendedLocalConfig {
             engine: if is_apple_mlx { "vllm-mlx" } else { "ollama" }.into(),
             primary_model: if is_apple_mlx {
-                "vllm/mlx-community/Qwen3.5-9B-OptiQ-4bit".into()
+                "vllm/chamfer-qwen2.5-coder-14b-mixed34".into()
             } else {
-                "ollama/qwen3-coder:30b".into()
+                "ollama/qwen2.5-coder:14b".into()
             },
             cascade: Some(if is_apple_mlx {
                 vec![
-                    "vllm/mlx-community/Qwen3.5-4B-MLX-4bit".into(),
-                    "vllm/mlx-community/Qwen3.5-9B-OptiQ-4bit".into(),
+                    "vllm/chamfer-qwen2.5-coder-7b-v1".into(),
+                    "vllm/chamfer-qwen2.5-coder-14b-mixed34".into(),
                 ]
             } else {
-                vec!["ollama/qwen3.5:4b".into(), "ollama/qwen3-coder:30b".into()]
+                vec![
+                    "ollama/qwen2.5-coder:7b".into(),
+                    "ollama/qwen2.5-coder:14b".into(),
+                ]
             }),
             default_num_ctx: 32768,
             kv_cache_bits: 8,
             cache_memory_mb: 2048,
             max_num_seqs: 4,
             enable_vllm_embedding: is_apple_mlx,
+            speculative_gemm: is_apple_mlx,
         },
         HardwareTier::Workstation64GbPlus => RecommendedLocalConfig {
             engine: if is_apple_mlx { "vllm-mlx" } else { "ollama" }.into(),
@@ -231,17 +247,21 @@ pub fn recommend_local_config(hw: &HardwareProfile) -> RecommendedLocalConfig {
             },
             cascade: Some(if is_apple_mlx {
                 vec![
-                    "vllm/mlx-community/Qwen3.5-4B-MLX-4bit".into(),
+                    "vllm/chamfer-qwen2.5-coder-14b-mixed34".into(),
                     "vllm/mlx-community/Qwen4-35B-A3B-4bit-text".into(),
                 ]
             } else {
-                vec!["ollama/qwen3.5:4b".into(), "ollama/qwen4:35b-a3b".into()]
+                vec![
+                    "ollama/qwen2.5-coder:7b".into(),
+                    "ollama/qwen4:35b-a3b".into(),
+                ]
             }),
             default_num_ctx: 32768,
             kv_cache_bits: 8,
             cache_memory_mb: 4096,
             max_num_seqs: 4,
             enable_vllm_embedding: is_apple_mlx,
+            speculative_gemm: false,
         },
         HardwareTier::CpuOnly => RecommendedLocalConfig {
             engine: if hw.has_llama_server {
@@ -256,6 +276,7 @@ pub fn recommend_local_config(hw: &HardwareProfile) -> RecommendedLocalConfig {
             cache_memory_mb: 256,
             max_num_seqs: 1,
             enable_vllm_embedding: false,
+            speculative_gemm: false,
         },
     }
 }

@@ -146,7 +146,7 @@ impl LlmProvider for OllamaProvider {
             })
             .collect();
 
-        let requested_max_out = req.max_output_tokens.unwrap_or(2048).min(2560);
+        let requested_max_out = req.max_output_tokens.unwrap_or(2048).min(8192);
         let think_budget = if req.response_format.is_some() {
             0
         } else {

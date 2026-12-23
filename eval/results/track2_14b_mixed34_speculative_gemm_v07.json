@@ -1,0 +1,184 @@
+{
+  "target_model": "/Users/feleir/.cache/chamfer/fused/chamfer-qwen2.5-coder-14b-mixed34",
+  "draft_model": "mlx-community/Qwen2.5-Coder-0.5B-Instruct-4bit",
+  "load_sec": 2.03,
+  "peak_metal_gb": 7.242,
+  "aggregate": {
+    "gemv_baseline_tok_per_sec": 10.13,
+    "suffix_gemm_tok_per_sec": 10.02,
+    "suffix_gemm_speedup": 0.988,
+    "suffix_tokens_per_weight_sweep": 1.426,
+    "suffix_lossless_exact_matches": "2/3",
+    "draft_gemm_tok_per_sec": 20.32,
+    "draft_gemm_speedup": 2.005,
+    "draft_tokens_per_weight_sweep": 4.392,
+    "hybrid_gemm_tok_per_sec": 19.3,
+    "hybrid_gemm_speedup": 1.905,
+    "hybrid_tokens_per_weight_sweep": 4.603,
+    "hybrid_lossless_exact_matches": "2/3"
+  },
+  "workloads": [
+    {
+      "id": "W1_surgical_search_replace_python",
+      "prompt_tokens": 586,
+      "gemv_baseline": {
+        "prefill_sec": 7.8322,
+        "decode_sec": 34.2308,
+        "output_tokens": 384,
+        "target_gemm_sweeps": 384,
+        "tokens_per_sweep": 1.0,
+        "decode_tok_per_sec": 11.22
+      },
+      "suffix_gemm": {
+        "prefill_sec": 7.5302,
+        "decode_sec": 28.7896,
+        "output_tokens": 384,
+        "target_gemm_sweeps": 146,
+        "tokens_per_sweep": 2.63,
+        "suffix_accepted_tokens": 238,
+        "draft_accepted_tokens": 0,
+        "suffix_attempts": 48,
+        "draft_attempts": 0,
+        "decode_tok_per_sec": 13.34,
+        "speedup_vs_gemv": 1.189,
+        "lossless_exact_match": true
+      },
+      "draft_gemm": {
+        "prefill_sec": 7.7757,
+        "decode_sec": 16.3916,
+        "output_tokens": 384,
+        "target_gemm_sweeps": 80,
+        "tokens_per_sweep": 4.8,
+        "suffix_accepted_tokens": 0,
+        "draft_accepted_tokens": 304,
+        "suffix_attempts": 0,
+        "draft_attempts": 79,
+        "decode_tok_per_sec": 23.43,
+        "speedup_vs_gemv": 2.088,
+        "lossless_exact_match": true
+      },
+      "hybrid_gemm": {
+        "prefill_sec": 8.0002,
+        "decode_sec": 16.5776,
+        "output_tokens": 384,
+        "target_gemm_sweeps": 67,
+        "tokens_per_sweep": 5.731,
+        "suffix_accepted_tokens": 212,
+        "draft_accepted_tokens": 105,
+        "suffix_attempts": 32,
+        "draft_attempts": 35,
+        "decode_tok_per_sec": 23.16,
+        "speedup_vs_gemv": 2.064,
+        "lossless_exact_match": true
+      }
+    },
+    {
+      "id": "W2_rust_trait_impl_refactor",
+      "prompt_tokens": 343,
+      "gemv_baseline": {
+        "prefill_sec": 4.3413,
+        "decode_sec": 34.517,
+        "output_tokens": 375,
+        "target_gemm_sweeps": 376,
+        "tokens_per_sweep": 0.997,
+        "decode_tok_per_sec": 10.86
+      },
+      "suffix_gemm": {
+        "prefill_sec": 4.6792,
+        "decode_sec": 33.5485,
+        "output_tokens": 375,
+        "target_gemm_sweeps": 301,
+        "tokens_per_sweep": 1.246,
+        "suffix_accepted_tokens": 75,
+        "draft_accepted_tokens": 0,
+        "suffix_attempts": 23,
+        "draft_attempts": 0,
+        "decode_tok_per_sec": 11.18,
+        "speedup_vs_gemv": 1.029,
+        "lossless_exact_match": true
+      },
+      "draft_gemm": {
+        "prefill_sec": 5.1392,
+        "decode_sec": 19.7884,
+        "output_tokens": 375,
+        "target_gemm_sweeps": 94,
+        "tokens_per_sweep": 3.989,
+        "suffix_accepted_tokens": 0,
+        "draft_accepted_tokens": 282,
+        "suffix_attempts": 0,
+        "draft_attempts": 94,
+        "decode_tok_per_sec": 18.95,
+        "speedup_vs_gemv": 1.745,
+        "lossless_exact_match": true
+      },
+      "hybrid_gemm": {
+        "prefill_sec": 5.0856,
+        "decode_sec": 22.1077,
+        "output_tokens": 375,
+        "target_gemm_sweeps": 95,
+        "tokens_per_sweep": 3.947,
+        "suffix_accepted_tokens": 51,
+        "draft_accepted_tokens": 230,
+        "suffix_attempts": 11,
+        "draft_attempts": 84,
+        "decode_tok_per_sec": 16.96,
+        "speedup_vs_gemv": 1.562,
+        "lossless_exact_match": true
+      }
+    },
+    {
+      "id": "W3_greenfield_shop_cart_module",
+      "prompt_tokens": 148,
+      "gemv_baseline": {
+        "prefill_sec": 2.4249,
+        "decode_sec": 34.2744,
+        "output_tokens": 285,
+        "target_gemm_sweeps": 286,
+        "tokens_per_sweep": 0.997,
+        "decode_tok_per_sec": 8.32
+      },
+      "suffix_gemm": {
+        "prefill_sec": 4.5375,
+        "decode_sec": 42.8819,
+        "output_tokens": 295,
+        "target_gemm_sweeps": 292,
+        "tokens_per_sweep": 1.01,
+        "suffix_accepted_tokens": 4,
+        "draft_accepted_tokens": 0,
+        "suffix_attempts": 5,
+        "draft_attempts": 0,
+        "decode_tok_per_sec": 6.88,
+        "speedup_vs_gemv": 0.827,
+        "lossless_exact_match": false
+      },
+      "draft_gemm": {
+        "prefill_sec": 3.1478,
+        "decode_sec": 15.6837,
+        "output_tokens": 295,
+        "target_gemm_sweeps": 66,
+        "tokens_per_sweep": 4.47,
+        "suffix_accepted_tokens": 0,
+        "draft_accepted_tokens": 230,
+        "suffix_attempts": 0,
+        "draft_attempts": 66,
+        "decode_tok_per_sec": 18.81,
+        "speedup_vs_gemv": 2.261,
+        "lossless_exact_match": false
+      },
+      "hybrid_gemm": {
+        "prefill_sec": 2.6737,
+        "decode_sec": 15.9147,
+        "output_tokens": 295,
+        "target_gemm_sweeps": 67,
+        "tokens_per_sweep": 4.403,
+        "suffix_accepted_tokens": 1,
+        "draft_accepted_tokens": 228,
+        "suffix_attempts": 2,
+        "draft_attempts": 65,
+        "decode_tok_per_sec": 18.54,
+        "speedup_vs_gemv": 2.228,
+        "lossless_exact_match": false
+      }
+    }
+  ]
+}

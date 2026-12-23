@@ -1,0 +1,1 @@
+{"status": "ok", "chunked_gated_delta": true, "steps": 180, "train_samples": 180, "mean_train_loss": 0.2238, "initial_20_loss": 0.6784, "final_20_loss": 0.1382, "anchor_kl_nats": 0.0, "max_rel_frobenius_norm": 0.01166, "peak_metal_gb": 7.62, "adapter_dir": "/Users/feleir/.cache/chamfer/adapters/chamfer-qwen2.5-coder-7b-lora", "elapsed_sec": 1642.23}

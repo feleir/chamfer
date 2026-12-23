@@ -7,8 +7,9 @@ pub mod swarms;
 
 pub use autonomy::{
     AutonomousExecutionOutcome, AutonomousSubagentPlan, PlannedSubagentSpec,
-    SubagentExecutionSummary, is_non_production_or_test_path, parse_planner_response,
-    plan_autonomous_subagents, run_autonomous_agent_or_subagents,
+    SubagentExecutionSummary, format_interactive_plan_preview, is_greenfield_multi_file_app_goal,
+    is_non_production_or_test_path, parse_planner_response, plan_autonomous_subagents,
+    plan_greenfield_subagent_waves, run_autonomous_agent_or_subagents,
     should_evaluate_autonomous_subagents,
 };
 pub use bus::{CoordinatorBus, ReviewDecision, connect_ipc_client};
@@ -19,9 +20,10 @@ pub use migration::{
 pub use pipeline::{
     AgentPipelineResult, AgentRunRequest, CascadeTier, ConversationTurnSummary,
     PromptExecutionKind, RuntimeDeps, build_conversation_turn_summary, classify_prompt_intent,
-    extract_locked_test_contract_summary, has_pending_unexecuted_plan, is_affirmative_confirmation,
-    is_folder_inquiry_prompt, render_coder_task_with_conversation,
-    reply_proposes_plan_or_asks_confirmation, run_single_agent_pipeline,
+    default_modular_architecture_guidance, extract_locked_test_contract_summary,
+    has_pending_unexecuted_plan, is_affirmative_confirmation, is_folder_inquiry_prompt,
+    is_greenfield_scaffolding_goal, render_coder_task_with_conversation,
+    reply_proposes_plan_or_asks_confirmation, run_single_agent_pipeline, starter_code_file_stats,
 };
 pub use swarms::{
     RaceContenderSummary, RaceSwarmOutcome, run_dag_swarm, run_race_swarm, run_spec_tdd_pipeline,
@@ -998,5 +1000,218 @@ mod tests {
             .unwrap();
         assert_eq!(out3.receipt.status, "answered");
         assert!(out3.response_text.unwrap_or_default().contains("addToCart"));
+    }
+
+    #[tokio::test]
+    async fn mid_file_truncation_auto_continues_seamlessly_and_greenfield_plan_scaffolds_waves() {
+        let dir = tempdir().unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.name", "Test"],
+            vec!["config", "user.email", "test@local"],
+            vec!["commit", "--allow-empty", "-m", "empty greenfield init"],
+        ] {
+            Command::new("git")
+                .args(&args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+        }
+
+        let deps = RuntimeDeps {
+            worktrees: WorktreeManager::discover(dir.path(), None).unwrap(),
+            ledger: Arc::new(LedgerStore::open_in_repo(dir.path()).unwrap()),
+            sandbox: Arc::new(NativeOsSandbox::new()),
+            pricing: PricingRegistry::default(),
+            bus: CoordinatorBus::new("sess-trunc-fix", None),
+        };
+
+        // 1) Test Seamless Multi-Chunk Continuation when output truncates mid-file inside `app.js`!
+        let mock_cont = Arc::new(MockLlmProvider::with_outputs(vec![
+            // Chunk 1: completes `styles.css`, opens `app.js`, and cuts off mid-function before closing ```!
+            "FILE: styles.css\n```\n.shop-grid { display: grid; gap: 1rem; }\n```\nFILE: app.js\n```\nexport function calcTotal(items) {\n  let sum = 0;\n".into(),
+            // Continuation Chunk 2: echoes 1 boundary line `  let sum = 0;` and finishes `app.js` + `index.html`!
+            "  let sum = 0;\n  for (const it of items) { sum += it.price; }\n  return sum;\n}\n```\nFILE: index.html\n```\n<!doctype html><html><body><div class=\"shop-grid\"></div><script type=\"module\" src=\"app.js\"></script></body></html>\n```\n".into(),
+        ]));
+
+        let req_direct = AgentRunRequest {
+            session_id: "sess-trunc-fix".into(),
+            agent_id: "direct-coder".into(),
+            role: "Direct Coder".into(),
+            model_spec: "ollama/qwen3.5:4b".into(),
+            task_prompt: "Create shop files".into(),
+            max_retries: 0,
+            ..Default::default()
+        };
+        let res_direct = run_single_agent_pipeline(&deps, mock_cont, req_direct)
+            .await
+            .unwrap();
+        assert_eq!(res_direct.receipt.status, "passed");
+        assert_eq!(
+            res_direct.receipt.files_changed,
+            vec![
+                "app.js".to_string(),
+                "index.html".to_string(),
+                "styles.css".to_string()
+            ]
+        );
+        let disk_js = std::fs::read_to_string(res_direct.worktree.path.join("app.js")).unwrap();
+        assert!(disk_js.contains("return sum;"));
+        // Overlap deduplication ensured `let sum = 0;` was NOT duplicated!
+        assert_eq!(disk_js.matches("let sum = 0;").count(), 1);
+
+        // 2) Test Track 4 Greenfield Multi-File Subagent Wave Decomposition (`"create a full webapp for a shop"`)!
+        assert!(is_greenfield_multi_file_app_goal(
+            "create a full webapp for a shop"
+        ));
+        let mock_swarm = Arc::new(MockLlmProvider::with_outputs(vec![
+            // Lead Architect greenfield wave plan: wave 0 builds styles.css + store.js in parallel; wave 1 builds index.html
+            "MODE: SUBAGENTS\nCONTRACT: store.js exports getProducts() & addToCart(id); DOM id=#shop-root, class=.product-card\nSUBAGENT: wave=0 | files=styles.css | Shop layout & product card styles\nSUBAGENT: wave=0 | files=store.js | Product catalog & cart state helpers\nSUBAGENT: wave=1 | files=index.html | Entrypoint HTML wiring store.js & styles.css\n".into(),
+            "FILE: styles.css\n```\n.product-card { padding: 12px; border: 1px solid #ddd; }\n```\n".into(),
+            "FILE: store.js\n```\nexport function getProducts() { return [{ id: 1, name: 'Mug', price: 12 }]; }\nexport function addToCart(id) { return [id]; }\n```\n".into(),
+            "FILE: index.html\n```\n<!doctype html><html><head><link rel=\"stylesheet\" href=\"styles.css\"></head><body><main id=\"shop-root\"></main><script type=\"module\" src=\"store.js\"></script></body></html>\n```\n".into(),
+        ]));
+
+        let req_greenfield = AgentRunRequest {
+            session_id: "sess-greenfield-waves".into(),
+            agent_id: "main".into(),
+            role: "Main Agent".into(),
+            model_spec: "ollama/qwen3.5:4b".into(),
+            task_prompt: "create a full webapp for a shop".into(),
+            interactive_chat_enabled: true,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let auto_out =
+            run_autonomous_agent_or_subagents(&deps, mock_swarm, req_greenfield, None, false)
+                .await
+                .unwrap();
+        assert_eq!(auto_out.execution_mode, "subagents");
+        assert_eq!(auto_out.subagents.len(), 3);
+        assert_eq!(
+            auto_out.receipt.files_changed,
+            vec![
+                "index.html".to_string(),
+                "store.js".to_string(),
+                "styles.css".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn default_modular_architecture_guidance_splits_vite_react_shop_app_across_modules() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"shop-starter","private":true,"type":"module"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("vite.config.js"),
+            "export default { server: { port: 5173 } };\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("index.html"),
+            "<!doctype html><html><body><div id=\"root\"></div><script type=\"module\" src=\"/src/main.jsx\"></script></body></html>\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/main.jsx"),
+            "import React from 'react';\nimport { createRoot } from 'react-dom/client';\nimport App from './App.jsx';\ncreateRoot(document.getElementById('root')).render(<App />);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/App.jsx"),
+            "export default function App() {\n  return <div>Vite Starter</div>;\n}\n",
+        )
+        .unwrap();
+
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.name", "Test"],
+            vec!["config", "user.email", "test@local"],
+            vec!["add", "-A"],
+            vec!["commit", "-m", "vite react starter"],
+        ] {
+            Command::new("git")
+                .args(&args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+        }
+
+        let idx = chamfer_context::RepoIndex::build(dir.path()).unwrap();
+        assert!(
+            is_greenfield_scaffolding_goal("create a shopping web app", &idx),
+            "5-file Vite React starter must be recognized as greenfield/starter scaffolding"
+        );
+        let guidance = default_modular_architecture_guidance(&idx, "create a shopping web app");
+        assert!(guidance.contains("Detected React JSX workspace"));
+        assert!(guidance.contains("NEVER put components, mocks, API logic"));
+
+        let deps = RuntimeDeps {
+            worktrees: WorktreeManager::discover(dir.path(), None).unwrap(),
+            ledger: Arc::new(LedgerStore::open_in_repo(dir.path()).unwrap()),
+            sandbox: Arc::new(NativeOsSandbox::new()),
+            pricing: PricingRegistry::default(),
+            bus: CoordinatorBus::new("sess-vite-modular", None),
+        };
+
+        let mock = Arc::new(MockLlmProvider::with_outputs(vec![
+            concat!(
+                "FILE: src/mocks/products.js\n```\nexport const MOCK_PRODUCTS = [{ id: 1, title: 'Keyboard', price: 99 }];\n```\n",
+                "FILE: src/api/shopApi.js\n```\nimport { MOCK_PRODUCTS } from '../mocks/products.js';\nexport async function fetchProducts() { return MOCK_PRODUCTS; }\n```\n",
+                "FILE: src/components/ProductList.jsx\n```\nexport function ProductList({ items, onAdd }) {\n  return <ul>{items.map(p => <li key={p.id}>{p.title} <button onClick={() => onAdd(p)}>Add</button></li>)}</ul>;\n}\n```\n",
+                "FILE: src/components/CartSummary.jsx\n```\nexport function CartSummary({ cart }) {\n  return <aside>Items: {cart.length}</aside>;\n}\n```\n",
+                "FILE: src/App.jsx\n```\nimport { useEffect, useState } from 'react';\nimport { fetchProducts } from './api/shopApi.js';\nimport { ProductList } from './components/ProductList.jsx';\nimport { CartSummary } from './components/CartSummary.jsx';\nexport default function App() {\n  const [items, setItems] = useState([]);\n  const [cart, setCart] = useState([]);\n  useEffect(() => { fetchProducts().then(setItems); }, []);\n  return <main><ProductList items={items} onAdd={(p) => setCart([...cart, p])} /><CartSummary cart={cart} /></main>;\n}\n```\n"
+            )
+            .into(),
+        ]));
+
+        let res = run_single_agent_pipeline(
+            &deps,
+            mock,
+            AgentRunRequest {
+                session_id: "sess-vite-modular".into(),
+                agent_id: "main".into(),
+                role: "Main Agent".into(),
+                model_spec: "ollama/qwen3.5:4b".into(),
+                task_prompt: "create a shopping web app".into(),
+                verify_enabled: false,
+                max_retries: 0,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.receipt.status, "passed");
+        assert_eq!(
+            res.receipt.files_changed,
+            vec![
+                "src/App.jsx".to_string(),
+                "src/api/shopApi.js".to_string(),
+                "src/components/CartSummary.jsx".to_string(),
+                "src/components/ProductList.jsx".to_string(),
+                "src/mocks/products.js".to_string(),
+            ]
+        );
+
+        let turns = deps.ledger.list_recent_turns(5).unwrap();
+        let sent_guidance = turns.iter().any(|t| {
+            deps.ledger
+                .get_wire_blob(&t.request_sha256)
+                .ok()
+                .flatten()
+                .is_some_and(|w| {
+                    w.contains("ARCHITECTURE_STANDARDS") && w.contains("src/components/")
+                })
+        });
+        assert!(
+            sent_guidance,
+            "wire payload must inject default modular ARCHITECTURE_STANDARDS on starter app creation"
+        );
     }
 }

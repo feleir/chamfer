@@ -1,0 +1,13 @@
+{
+  "M": 4096,
+  "K": 11008,
+  "weights_millions": 45.09,
+  "exact_algebra_verified": true,
+  "w4_unpack_extend_fp32_ms": 7.043,
+  "kronecker_poly_u64_ms": 3.617,
+  "bitplane_64w_popcnt_ms": 2.348,
+  "arm_neon_sdot_packed_w4_ms": 1.183,
+  "tmac_2bit_4w_per_byte_lut_ms": 1.091,
+  "speedup_sdot_vs_extend": 5.95,
+  "speedup_tmac_2bit_lut_vs_extend": 6.46
+}

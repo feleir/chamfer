@@ -65,6 +65,11 @@ pub const SLASH_COMMANDS: &[(&str, &str, bool)] = &[
         true,
     ),
     (
+        "/plan",
+        "Preview modular file & subagent wave architecture before building",
+        true,
+    ),
+    (
         "/direct",
         "Run task directly on main without subagent decomposition",
         true,

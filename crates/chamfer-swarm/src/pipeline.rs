@@ -730,10 +730,11 @@ pub async fn run_single_agent_pipeline(
             turn_profile.default_num_ctx = learned.num_ctx;
         }
 
-        // Auto-select WholeFile format on empty/greenfield workspaces, multi-file new-app scaffolding,
-        // Turn 0 stubs (<=85 lines), OR on Turn >= 1 whenever unmigrated skeleton stubs remain on disk (`CRUST-Bench` fix!)
+        // Auto-select WholeFile format on empty/greenfield/starter-boilerplate workspaces (e.g. fresh `npm create vite`
+        // with `src/App.jsx` + `src/main.jsx`!), multi-file new-app scaffolding, Turn 0 stubs (<=85 lines),
+        // OR on Turn >= 1 whenever unmigrated skeleton stubs remain on disk (`CRUST-Bench` fix!)
         let is_greenfield_scaffolding = req.explicit_files.is_empty()
-            && is_greenfield_scaffolding_goal(&combined_conv_query, current_index.files.len());
+            && is_greenfield_scaffolding_goal(&combined_conv_query, &current_index);
         let active_edit_format = if let Some(explicit_fmt) = req.edit_format_override {
             explicit_fmt
         } else if bundle.editable_files.is_empty() || is_greenfield_scaffolding {
@@ -758,7 +759,7 @@ pub async fn run_single_agent_pipeline(
             edit_format
         };
 
-        let dream_block = if dream_rules.is_empty() {
+        let mut dream_block = if dream_rules.is_empty() {
             String::new()
         } else {
             let mut s = String::from("LEARNED_REPO_RULES:\n");
@@ -767,6 +768,14 @@ pub async fn run_single_agent_pipeline(
             }
             s
         };
+        if is_greenfield_scaffolding {
+            let arch_guidance =
+                default_modular_architecture_guidance(&current_index, &combined_conv_query);
+            if !dream_block.is_empty() && !dream_block.ends_with('\n') {
+                dream_block.push('\n');
+            }
+            dream_block.push_str(&arch_guidance);
+        }
 
         // Extract full-file imports/exports + representative assertions across matched Read-Only locked tests
         let auto_locked: Vec<String> = if !spec_locked.is_empty() {
@@ -946,11 +955,13 @@ pub async fn run_single_agent_pipeline(
                 || is_greenfield_scaffolding
                 || is_confirming_pending_plan)
         {
+            6144
+        } else if active_edit_format == EditFormatKind::WholeFile {
             4096
         } else if turn_idx >= 1 && active_edit_format == EditFormatKind::SearchReplace {
-            1664
+            2048
         } else {
-            2304
+            3072
         };
         let needed_ctx = breakdown
             .total_estimated_input()
@@ -1016,7 +1027,7 @@ pub async fn run_single_agent_pipeline(
 
         let bus_for_stream = deps.bus.clone();
         let agent_for_stream = req.agent_id.clone();
-        let raw_portfolio = generate_prefix_cached_portfolio(
+        let mut raw_portfolio = generate_prefix_cached_portfolio(
             turn_llm.clone(),
             &gen_req,
             &portfolio_slots,
@@ -1038,11 +1049,103 @@ pub async fn run_single_agent_pipeline(
         )
         .await?;
 
-        let lead_resp = raw_portfolio[0].1.clone();
         let mut turn_usage = TokenUsage::default();
         for (_, r) in &raw_portfolio {
             turn_usage.accumulate(&r.usage);
         }
+
+        // Seamless Multi-Chunk Tail-Stitched Continuation Loop (up to 3 continuation chunks = ~24,576 code tokens):
+        // If generation hit `max_tokens` mid-file (unclosed ``` fence, dangling `FILE:`, or unclosed `<<<<<<< SEARCH`),
+        // automatically continue from the exact cutoff point with warm prefix KV cache instead of stopping mid-file!
+        if raw_portfolio.len() == 1
+            && chamfer_patch::has_unclosed_edit_block(&raw_portfolio[0].1.content)
+            && !detect_midstream_repetition_loop(&raw_portfolio[0].1.content)
+        {
+            const MAX_CONTINUATION_CHUNKS: usize = 3;
+            for cont_idx in 0..MAX_CONTINUATION_CHUNKS {
+                if deps.bus.is_aborted() || deps.bus.is_agent_cancelled(&req.agent_id) {
+                    break;
+                }
+                let current_accum = raw_portfolio[0].1.content.clone();
+                if !chamfer_patch::has_unclosed_edit_block(&current_accum) {
+                    break;
+                }
+                deps.bus.publish(SessionEvent::StatusMessage {
+                    message: format!(
+                        "Output hit single-pass token window — seamlessly continuing file stream (chunk {}/{MAX_CONTINUATION_CHUNKS})...",
+                        cont_idx + 1
+                    ),
+                });
+                let tail_window: String = current_accum
+                    .chars()
+                    .rev()
+                    .take(6000)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                let mut cont_msgs = gen_req.messages.clone();
+                cont_msgs.push(ChatMessage::assistant(tail_window));
+                cont_msgs.push(ChatMessage::user(
+                    "OUTPUT_WINDOW_CONTINUATION: Your previous output stopped mid-file due to token length. \
+Continue emitting the EXACT remaining lines starting immediately after the final character above. \
+Do NOT repeat already-finished files, do NOT add prose, close the open ``` or >>>>>>> REPLACE block, and emit any remaining planned files."
+                        .to_string(),
+                ));
+                let cont_out_cap = max_out.clamp(3072, 6144);
+                let cont_ctx = safe_num_ctx.max(16384);
+                let cont_req = GenerateRequest {
+                    model: turn_model_spec.clone(),
+                    messages: cont_msgs,
+                    temperature: effective_temp.min(0.15),
+                    num_ctx: cont_ctx,
+                    max_output_tokens: Some(cont_out_cap),
+                    thinking: ThinkingMode::Off,
+                    response_format: None,
+                };
+                let bus_cont = deps.bus.clone();
+                let agent_cont = req.agent_id.clone();
+                match turn_llm
+                    .stream_generate(
+                        cont_req,
+                        Box::new(move |chunk| {
+                            if let StreamChunk::ContentDelta(d) = chunk {
+                                bus_cont.publish(SessionEvent::StreamContent {
+                                    agent_id: agent_cont.clone(),
+                                    delta: d,
+                                });
+                            }
+                        }),
+                    )
+                    .await
+                {
+                    Ok(cont_resp) => {
+                        turn_usage.accumulate(&cont_resp.usage);
+                        if cont_resp.content.trim().is_empty() {
+                            break;
+                        }
+                        let stitched = chamfer_patch::stitch_continuation_chunk(
+                            &raw_portfolio[0].1.content,
+                            &cont_resp.content,
+                        );
+                        raw_portfolio[0].1.content = stitched;
+                        raw_portfolio[0]
+                            .1
+                            .wire
+                            .response_payload
+                            .push_str("\n--- [CHAMFER_AUTO_CONTINUATION_CHUNK] ---\n");
+                        raw_portfolio[0]
+                            .1
+                            .wire
+                            .response_payload
+                            .push_str(&cont_resp.wire.response_payload);
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+
+        let lead_resp = raw_portfolio[0].1.clone();
         let stage_label = if turn_idx == 0 { "generate" } else { "repair" };
 
         // Gate 2: Mid-stream degeneracy / n-gram repetition loop guard -> escalate immediately without burning compiler cycles!
@@ -1172,7 +1275,9 @@ pub async fn run_single_agent_pipeline(
             stage: AgentStage::ApplyingPatch,
         });
 
-        let default_file = if bundle.editable_files.len() == 1 {
+        let default_file = if is_greenfield_scaffolding {
+            None
+        } else if bundle.editable_files.len() == 1 {
             Some(bundle.editable_files[0].as_str())
         } else {
             None
@@ -1368,9 +1473,37 @@ pub async fn run_single_agent_pipeline(
                     req.task_prompt.trim()
                 ));
             } else if is_parse_err {
-                repair_diagnostic = Some(format!(
-                    "Edit format parse error: {err_msg}. Emit valid {active_edit_format} blocks with exact relative file paths."
-                ));
+                // Incremental Multi-File Salvage: if a multi-file `WholeFile` response completed >=1 closed,
+                // syntax-valid files before truncating on a trailing file, commit the completed files onto the
+                // worktree immediately so the repair turn ONLY needs to generate the remaining incomplete file!
+                let (completed_ops, truncated_file_opt) =
+                    chamfer_patch::salvage_completed_whole_files(&err_resp.content, default_file);
+                if !completed_ops.is_empty()
+                    && let Some(trunc_path) = truncated_file_opt
+                    && let Ok(partial_staged) =
+                        chamfer_patch::stage_operations_on_worktree(&wt.path, &completed_ops)
+                    && partial_staged
+                        .modified_files
+                        .iter()
+                        .all(|(p, src)| chamfer_patch::validate_file_syntax(p, src).is_empty())
+                {
+                    for rel in partial_staged.modified_files.keys() {
+                        initial_file_states
+                            .entry(rel.clone())
+                            .or_insert_with(|| std::fs::read_to_string(wt.path.join(rel)).ok());
+                    }
+                    let saved_names: Vec<String> =
+                        partial_staged.modified_files.keys().cloned().collect();
+                    commit_patch_set_to_disk(&wt.path, &partial_staged)?;
+                    repair_diagnostic = Some(format!(
+                        "INCREMENTAL PROGRESS SAVED: Completed file(s) [{}] are already written to disk—do NOT re-emit them. Now emit ONLY the complete `FILE: {trunc_path}` (and any remaining uncreated files) with a closed ``` fence.",
+                        saved_names.join(", ")
+                    ));
+                } else {
+                    repair_diagnostic = Some(format!(
+                        "Edit format parse error: {err_msg}. Emit valid {active_edit_format} blocks with exact relative file paths and closed fences."
+                    ));
+                }
             } else {
                 repair_diagnostic = Some(format!(
                     "Patch anchor mismatch: {err_msg}. Copy the exact lines from disk shown above into SEARCH."
@@ -2254,31 +2387,116 @@ pub fn is_affirmative_confirmation(clean_words: &[String], normalized: &str) -> 
     })
 }
 
-fn is_greenfield_scaffolding_goal(goal_text: &str, indexed_source_files: usize) -> bool {
-    if indexed_source_files > 2 {
+/// Counts non-manifest, non-config production code files and their total lines so boilerplate starter templates
+/// (e.g. `npm create vite` with `package.json`, `vite.config.js`, `index.html`, `src/main.jsx`, `src/App.jsx`)
+/// are recognized as greenfield/starter workspaces rather than mature single-file codebases!
+pub fn starter_code_file_stats(repo_index: &RepoIndex) -> (usize, usize) {
+    let mut code_files = 0usize;
+    let mut code_lines = 0usize;
+    for (rel, info) in &repo_index.files {
+        let low = rel.to_ascii_lowercase();
+        let fname = low.rsplit('/').next().unwrap_or(&low);
+        let is_meta_or_cfg = matches!(
+            fname,
+            "package.json"
+                | "package-lock.json"
+                | "pnpm-lock.yaml"
+                | "yarn.lock"
+                | "cargo.toml"
+                | "cargo.lock"
+                | "pyproject.toml"
+                | "requirements.txt"
+                | "index.html"
+                | "makefile"
+        ) || fname.starts_with("readme")
+            || fname.starts_with("tsconfig")
+            || fname.starts_with("jsconfig")
+            || fname.starts_with("vite.config.")
+            || fname.starts_with("next.config.")
+            || fname.starts_with("tailwind.config.")
+            || fname.starts_with("postcss.config.")
+            || fname.starts_with("eslint")
+            || fname.ends_with(".md")
+            || fname.ends_with(".css")
+            || fname.ends_with(".svg");
+        if !is_meta_or_cfg {
+            code_files += 1;
+            code_lines += info.line_count;
+        }
+    }
+    (code_files, code_lines)
+}
+
+pub fn is_greenfield_scaffolding_goal(goal_text: &str, repo_index: &RepoIndex) -> bool {
+    let (code_files, code_lines) = starter_code_file_stats(repo_index);
+    if code_files > 5 || code_lines > 260 {
         return false;
     }
     let lower = goal_text.to_ascii_lowercase();
+    if lower.contains("single file")
+        || lower.contains("one file")
+        || lower.contains("in a single ")
+        || lower.contains("monolithic")
+    {
+        return false;
+    }
     let has_create = lower.contains("create ")
         || lower.contains("build ")
         || lower.contains("scaffold")
         || lower.contains("bootstrap")
         || lower.contains("make ")
         || lower.contains("generate ")
-        || lower.contains("develop ");
+        || lower.contains("develop ")
+        || lower.contains("implement ");
     let has_app_noun = lower.contains("webapp")
         || lower.contains("web app")
+        || lower.contains("app")
         || lower.contains("website")
         || lower.contains("application")
         || lower.contains("project")
         || lower.contains("frontend")
+        || lower.contains("backend")
         || lower.contains("fullstack")
         || lower.contains("full-stack")
         || lower.contains("shop")
         || lower.contains("store")
         || lower.contains("dashboard")
+        || lower.contains("portal")
+        || lower.contains("platform")
         || lower.contains("from scratch");
     has_create && has_app_noun
+}
+
+/// Built-in default software-architecture guidance preventing single-file "god-component" monoliths
+/// (such as dumping components, mock data, API clients, and domain state all into `App.jsx`).
+/// Automatically adapts module conventions to the detected workspace stack (`React JSX`, `React TSX`, `Python`, `Rust`, or `Web ES Modules`).
+pub fn default_modular_architecture_guidance(repo_index: &RepoIndex, _goal_text: &str) -> String {
+    let has_jsx_app = repo_index
+        .files
+        .keys()
+        .any(|p| p.ends_with("App.jsx") || p.ends_with(".jsx"));
+    let has_tsx_or_ts = repo_index.files.keys().any(|p| {
+        p.ends_with("App.tsx")
+            || p.ends_with(".tsx")
+            || p.ends_with("tsconfig.json")
+            || p.ends_with(".ts")
+    });
+
+    let stack_hint = if has_jsx_app && !has_tsx_or_ts {
+        "Detected React JSX workspace: emit separate `.js`/`.jsx` modules (`src/data/` or `src/mocks/`, `src/api/` or `src/services/`, `src/components/*.jsx`) and keep `src/App.jsx` as a thin composition root importing them."
+    } else if has_tsx_or_ts {
+        "Detected TypeScript/TSX workspace: emit separate `.ts`/`.tsx` modules (`src/types/`, `src/data/` or `src/mocks/`, `src/api/` or `src/services/`, `src/components/*.tsx`) and keep the root `App.tsx`/`main.ts` thin."
+    } else {
+        "Separate distinct layers across focused files (`data/` or `mocks/`, `api/` or `services/`, `components/` or domain modules, plus a thin entrypoint)—never combine everything into one monolithic file."
+    };
+
+    format!(
+        "ARCHITECTURE_STANDARDS (Default Modular Layout — NEVER put components, mocks, API logic, and state all inside a single god-file like App.jsx/main.*):\n\
+- {stack_hint}\n\
+- Data & Mocks: isolate seed datasets, mock catalogs, fixtures, and schemas in dedicated `data/` or `mocks/` modules.\n\
+- API & Domain Logic: isolate API clients, fetch/service handlers, business rules, and reusable state hooks in `api/`, `services/`, or `hooks/`.\n\
+- Focused UI / Feature Modules: give each distinct component or view its own file under `components/` (~150 lines max) and emit a separate `FILE: <relative_path>` block for EVERY created or updated file.\n"
+    )
 }
 
 fn strip_synthetic_chamfer_footer(raw: &str) -> &str {

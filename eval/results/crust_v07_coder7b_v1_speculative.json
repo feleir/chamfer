@@ -1,0 +1,201 @@
+{
+  "benchmark_name": "CRUST-Bench (C-to-Safe-Rust Repository Migration)",
+  "model": "vllm/chamfer-qwen2.5-coder-7b-v1",
+  "total_repos": 4,
+  "compile_pass_count": 1,
+  "compile_pass_pct": 25.0,
+  "test_pass_count": 0,
+  "test_pass_pct": 0.0,
+  "safe_rust_pass_count": 0,
+  "safe_rust_pass_pct": 0.0,
+  "avg_quality_score_on_solved": 0.0,
+  "max_peak_step_input_tokens": 8083,
+  "total_tokens": 112527,
+  "avg_tokens_per_repo": 28131.75,
+  "total_elapsed_secs": 956.233242625,
+  "repos": [
+    {
+      "project": "leftpad",
+      "modules_total": 1,
+      "modules_completed": 0,
+      "compile_pass": false,
+      "test_pass": false,
+      "zero_unsafe": true,
+      "unsafe_blocks_found": 0,
+      "tests_passed": 0,
+      "tests_failed": 1,
+      "peak_single_step_input_tokens": 2991,
+      "total_input_tokens": 11967,
+      "total_output_tokens": 751,
+      "total_tokens": 12718,
+      "elapsed_ms": 150750,
+      "quality": {
+        "language": "rust",
+        "total_loc": 26,
+        "function_count": 1,
+        "max_fn_lines": 31,
+        "max_cyclomatic_complexity": 5,
+        "avg_cyclomatic_complexity": 5.0,
+        "linter_warnings": 0,
+        "anti_pattern_count": 0,
+        "quality_score": 0.0
+      },
+      "steps": [
+        {
+          "step_id": "mig-leftpad",
+          "target_file": "src/leftpad.rs",
+          "passed": false,
+          "retries_used": 3,
+          "input_tokens": 11967,
+          "output_tokens": 751,
+          "checkpoint_commit": null
+        }
+      ],
+      "failure_reason": "Context expansion budget reached—all relevant code is already shown above. Do NOT emit NEED_CONTEXT; emit the plain-text file edit block now."
+    },
+    {
+      "project": "CircularBuffer",
+      "modules_total": 1,
+      "modules_completed": 0,
+      "compile_pass": true,
+      "test_pass": false,
+      "zero_unsafe": true,
+      "unsafe_blocks_found": 0,
+      "tests_passed": 0,
+      "tests_failed": 1,
+      "peak_single_step_input_tokens": 6480,
+      "total_input_tokens": 25921,
+      "total_output_tokens": 1745,
+      "total_tokens": 27666,
+      "elapsed_ms": 214928,
+      "quality": {
+        "language": "rust",
+        "total_loc": 109,
+        "function_count": 11,
+        "max_fn_lines": 21,
+        "max_cyclomatic_complexity": 4,
+        "avg_cyclomatic_complexity": 2.1818181818181817,
+        "linter_warnings": 6,
+        "anti_pattern_count": 0,
+        "quality_score": 0.0
+      },
+      "steps": [
+        {
+          "step_id": "mig-circular_buffer",
+          "target_file": "src/circular_buffer.rs",
+          "passed": false,
+          "retries_used": 3,
+          "input_tokens": 25921,
+          "output_tokens": 1745,
+          "checkpoint_commit": null
+        }
+      ],
+      "failure_reason": "Context expansion budget reached—all relevant code is already shown above. Do NOT emit NEED_CONTEXT; emit the plain-text file edit block now."
+    },
+    {
+      "project": "bitset",
+      "modules_total": 1,
+      "modules_completed": 0,
+      "compile_pass": false,
+      "test_pass": false,
+      "zero_unsafe": true,
+      "unsafe_blocks_found": 0,
+      "tests_passed": 0,
+      "tests_failed": 1,
+      "peak_single_step_input_tokens": 6967,
+      "total_input_tokens": 27869,
+      "total_output_tokens": 1736,
+      "total_tokens": 29605,
+      "elapsed_ms": 199860,
+      "quality": {
+        "language": "rust",
+        "total_loc": 119,
+        "function_count": 14,
+        "max_fn_lines": 21,
+        "max_cyclomatic_complexity": 6,
+        "avg_cyclomatic_complexity": 2.2142857142857144,
+        "linter_warnings": 1,
+        "anti_pattern_count": 0,
+        "quality_score": 0.0
+      },
+      "steps": [
+        {
+          "step_id": "mig-bitset",
+          "target_file": "src/bitset.rs",
+          "passed": false,
+          "retries_used": 3,
+          "input_tokens": 27869,
+          "output_tokens": 1736,
+          "checkpoint_commit": null
+        }
+      ],
+      "failure_reason": "Context expansion budget reached—all relevant code is already shown above. Do NOT emit NEED_CONTEXT; emit the plain-text file edit block now."
+    },
+    {
+      "project": "libbeaufort",
+      "modules_total": 4,
+      "modules_completed": 2,
+      "compile_pass": false,
+      "test_pass": false,
+      "zero_unsafe": true,
+      "unsafe_blocks_found": 0,
+      "tests_passed": 0,
+      "tests_failed": 3,
+      "peak_single_step_input_tokens": 8083,
+      "total_input_tokens": 39825,
+      "total_output_tokens": 2713,
+      "total_tokens": 42538,
+      "elapsed_ms": 390597,
+      "quality": {
+        "language": "rust",
+        "total_loc": 93,
+        "function_count": 8,
+        "max_fn_lines": 46,
+        "max_cyclomatic_complexity": 8,
+        "avg_cyclomatic_complexity": 2.375,
+        "linter_warnings": 15,
+        "anti_pattern_count": 7,
+        "quality_score": 0.0
+      },
+      "steps": [
+        {
+          "step_id": "mig-lib",
+          "target_file": "src/lib.rs",
+          "passed": false,
+          "retries_used": 1,
+          "input_tokens": 16167,
+          "output_tokens": 1455,
+          "checkpoint_commit": null
+        },
+        {
+          "step_id": "mig-tableau",
+          "target_file": "src/tableau.rs",
+          "passed": true,
+          "retries_used": 0,
+          "input_tokens": 2340,
+          "output_tokens": 113,
+          "checkpoint_commit": "6e4bfe6e2dfeeff03ee2cbdd1cddfe085539e015"
+        },
+        {
+          "step_id": "mig-decrypt",
+          "target_file": "src/decrypt.rs",
+          "passed": true,
+          "retries_used": 0,
+          "input_tokens": 2642,
+          "output_tokens": 217,
+          "checkpoint_commit": "708b919de466bb69e0d3603086333648fee6ce05"
+        },
+        {
+          "step_id": "mig-encrypt",
+          "target_file": "src/encrypt.rs",
+          "passed": false,
+          "retries_used": 3,
+          "input_tokens": 18676,
+          "output_tokens": 928,
+          "checkpoint_commit": null
+        }
+      ],
+      "failure_reason": "Context expansion budget reached—all relevant code is already shown above. Do NOT emit NEED_CONTEXT; emit the plain-text file edit block now."
+    }
+  ]
+}

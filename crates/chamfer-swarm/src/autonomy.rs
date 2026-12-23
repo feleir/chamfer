@@ -87,11 +87,38 @@ fn production_files_in_index(repo_index: &RepoIndex) -> Vec<String> {
         .collect()
 }
 
+/// Detects explicit multi-file / full-application greenfield creation requests (e.g. "create a full webapp for a shop")
+/// where decomposing across 2-4 file-scoped subagent waves avoids monolithic single-turn truncation!
+pub fn is_greenfield_multi_file_app_goal(raw_prompt: &str) -> bool {
+    let lower = raw_prompt.to_ascii_lowercase();
+    let word_cnt = lower.split_whitespace().count();
+    if word_cnt < 5 {
+        return false;
+    }
+    let has_create = lower.contains("create ")
+        || lower.contains("build ")
+        || lower.contains("scaffold")
+        || lower.contains("bootstrap")
+        || lower.contains("develop ");
+    let has_multi_qualifier = lower.contains("full webapp")
+        || lower.contains("full web app")
+        || lower.contains("full app")
+        || lower.contains("complete webapp")
+        || lower.contains("complete web app")
+        || lower.contains("full-stack")
+        || lower.contains("fullstack")
+        || lower.contains("multi-file")
+        || lower.contains("multifile")
+        || lower.contains("e-commerce")
+        || lower.contains("ecommerce");
+    has_create && has_multi_qualifier
+}
+
 /// Fast 0-ms repo-aware pre-filter:
-/// - Never invokes the planner on questions/greetings, 1-file repos, 1-file `@pin` prompts, or prompts
+/// - Never invokes the planner on questions/greetings, 1-file `@pin` prompts, or prompts
 ///   uniquely referencing symbols inside a single production file.
 /// - Automatically triggers the planner WITHOUT needing `"subagent"` or `@file` hints whenever the prompt
-///   touches >=2 production modules/stems or describes multiple deliverables (`A and B`, `A, B, and C`).
+///   creates a multi-file greenfield app or touches >=2 production modules/stems.
 pub fn should_evaluate_autonomous_subagents(
     raw_prompt: &str,
     pins: &[String],
@@ -106,7 +133,7 @@ pub fn should_evaluate_autonomous_subagents(
     }
     let prod_files = production_files_in_index(repo_index);
     if prod_files.len() < 2 {
-        return false;
+        return pins.is_empty() && is_greenfield_multi_file_app_goal(raw_prompt);
     }
     if pins.len() >= 2 {
         return true;
@@ -263,8 +290,23 @@ pub async fn plan_autonomous_subagents(
         }
     }
 
-    if prod_files.len() < 2 && !force_subagents {
-        return Ok(None);
+    let is_starter_app_scaffold =
+        crate::pipeline::is_greenfield_scaffolding_goal(goal, &repo_index)
+            && lower_is_webapp_scaffold(goal);
+    if prod_files.len() < 2 || is_starter_app_scaffold {
+        if !force_subagents && !is_greenfield_multi_file_app_goal(goal) {
+            return Ok(None);
+        }
+        let existing_list: Vec<String> = repo_index.files.keys().take(12).cloned().collect();
+        return plan_greenfield_subagent_waves_with_files(
+            deps,
+            session_id,
+            model_spec,
+            llm,
+            goal,
+            &existing_list,
+        )
+        .await;
     }
 
     let priors = deps.ledger.list_repomap_priors().unwrap_or_default();
@@ -440,6 +482,126 @@ SUBAGENT: wave=0 | files=<prod_path_2> | <concise module scope from GOAL>"
         subagents: valid_specs,
         planner_usage: resp.usage,
     }))
+}
+
+fn lower_is_webapp_scaffold(goal: &str) -> bool {
+    let l = goal.to_ascii_lowercase();
+    l.contains("webapp")
+        || l.contains("web app")
+        || l.contains("shopping")
+        || l.contains("e-commerce")
+        || l.contains("ecommerce")
+        || l.contains("website")
+        || l.contains("dashboard")
+        || l.contains("frontend")
+        || l.contains("fullstack")
+        || l.contains("full-stack")
+}
+
+/// Plans 2 to 4 file-scoped subagent waves for greenfield or starter-template multi-file applications,
+/// enforcing separation of concerns (`data/mocks`, `api/services`, `components/*`, and a thin `App.jsx`/`index.html` composition root)
+/// with an explicit `SHARED_CONTRACT` so each subagent generates only 1-2 focused files!
+pub async fn plan_greenfield_subagent_waves(
+    deps: &RuntimeDeps,
+    session_id: &str,
+    model_spec: &str,
+    llm: Arc<dyn LlmProvider>,
+    goal: &str,
+) -> Result<Option<AutonomousSubagentPlan>> {
+    plan_greenfield_subagent_waves_with_files(deps, session_id, model_spec, llm, goal, &[]).await
+}
+
+pub async fn plan_greenfield_subagent_waves_with_files(
+    deps: &RuntimeDeps,
+    session_id: &str,
+    model_spec: &str,
+    llm: Arc<dyn LlmProvider>,
+    goal: &str,
+    existing_list: &[String],
+) -> Result<Option<AutonomousSubagentPlan>> {
+    let sys = "You are Chamfer's Lead Architect designing a clean, modular multi-file software project.\n\
+Decompose GOAL across 3 to 4 focused modules owned by wave-ordered subagents so each subagent writes only 1-2 small files—NEVER dump components, mock data, API clients, and state into a single monolithic `App.jsx` or `app.js`!\n\
+Rules:\n\
+1. Define a concise 1-line `CONTRACT:` listing exact shared exports, function signatures, data shapes, API routes, and CSS/DOM hooks so all modules integrate with zero mismatches.\n\
+2. Enforce clean separation of concerns across waves:\n\
+   - `wave=0` (foundational modules built in parallel): dedicated data/mocks (`src/data/...` or `src/mocks/...`) and API/service/domain logic (`src/api/...` or `src/services/...` or stylesheet).\n\
+   - `wave=1`: focused UI components (`src/components/...`) and/or thin composition entrypoint (`src/App.jsx`, `src/App.tsx`, or `index.html`) that imports `wave=0` modules.\n\
+3. Match any existing starter template extensions shown in `EXISTING_WORKSPACE_FILES` (e.g. `.jsx`/`.js` if `src/App.jsx` exists; `.tsx`/`.ts` if `tsconfig.json` or `src/App.tsx` exists; dependency-free HTML/CSS/ES-modules if empty).\n\n\
+Exact output format:\n\
+MODE: SUBAGENTS\n\
+CONTRACT: <exact shared exports, data shapes, routes, and DOM/component props>\n\
+SUBAGENT: wave=0 | files=<data_or_mocks_path> | <mock data / types / seed catalog responsibility>\n\
+SUBAGENT: wave=0 | files=<api_or_service_path> | <API client / cart or domain service responsibility>\n\
+SUBAGENT: wave=1 | files=<components_path>,<entrypoint_path> | <focused UI components + thin App/entrypoint wiring>";
+
+    let user_body = if existing_list.is_empty() {
+        format!("GOAL:\n{goal}")
+    } else {
+        format!(
+            "EXISTING_WORKSPACE_FILES:\n{}\n\nGOAL:\n{goal}",
+            existing_list.join(", ")
+        )
+    };
+
+    let req = GenerateRequest {
+        model: model_spec.to_string(),
+        messages: vec![ChatMessage::system(sys), ChatMessage::user(user_body)],
+        temperature: 0.05,
+        num_ctx: 8192,
+        max_output_tokens: Some(480),
+        thinking: ThinkingMode::Off,
+        response_format: None,
+    };
+    let Ok(resp) = llm.generate(req).await else {
+        return Ok(None);
+    };
+    let _ = deps.ledger.record_turn(
+        session_id,
+        "main",
+        0,
+        "plan-greenfield",
+        &TokenBreakdown::default(),
+        &resp.usage,
+        &resp.wire,
+    );
+    let (contract, raw_specs, explicit_direct) =
+        parse_planner_response_with_mode(&resp.content, &[]);
+    if explicit_direct {
+        return Ok(None);
+    }
+    let Some(valid_specs) = sanitize_and_validate_subagents(raw_specs, &[], false) else {
+        return Ok(None);
+    };
+    Ok(Some(AutonomousSubagentPlan {
+        shared_contract: contract,
+        subagents: valid_specs,
+        planner_usage: resp.usage,
+    }))
+}
+
+/// Formats an `AutonomousSubagentPlan` as an interactive Markdown preview for `/plan <goal>`.
+pub fn format_interactive_plan_preview(goal: &str, plan: &AutonomousSubagentPlan) -> String {
+    let mut out = format!(
+        "### Architecture & Wave Plan\n**Goal:** {}\n\n",
+        goal.trim()
+    );
+    if let Some(ref c) = plan.shared_contract {
+        out.push_str(&format!("**Shared Interface Contract:**\n`{c}`\n\n"));
+    }
+    out.push_str("**Incremental / Parallel Subagent Waves:**\n");
+    for (idx, sp) in plan.subagents.iter().enumerate() {
+        out.push_str(&format!(
+            "{}. **Wave {}** — `{}`: {}\n",
+            idx + 1,
+            sp.wave,
+            sp.owned_files.join("`, `"),
+            sp.objective
+        ));
+    }
+    out.push_str(
+        "\nWould you like me to proceed and build these files across parallel subagent windows? (yes/no — or reply with changes)",
+    );
+    out
 }
 
 /// Deterministic fallback decomposition when `2..=4` distinct production modules match prompt stems/symbols

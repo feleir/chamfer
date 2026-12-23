@@ -1,0 +1,201 @@
+{
+  "benchmark_name": "CRUST-Bench (C-to-Safe-Rust Repository Migration)",
+  "model": "vllm/chamfer-qwen2.5-coder-14b-mixed34",
+  "total_repos": 4,
+  "compile_pass_count": 0,
+  "compile_pass_pct": 0.0,
+  "test_pass_count": 0,
+  "test_pass_pct": 0.0,
+  "safe_rust_pass_count": 0,
+  "safe_rust_pass_pct": 0.0,
+  "avg_quality_score_on_solved": 0.0,
+  "max_peak_step_input_tokens": 11292,
+  "total_tokens": 154548,
+  "avg_tokens_per_repo": 38637.0,
+  "total_elapsed_secs": 3080.421473125,
+  "repos": [
+    {
+      "project": "leftpad",
+      "modules_total": 1,
+      "modules_completed": 0,
+      "compile_pass": false,
+      "test_pass": false,
+      "zero_unsafe": true,
+      "unsafe_blocks_found": 0,
+      "tests_passed": 0,
+      "tests_failed": 1,
+      "peak_single_step_input_tokens": 2351,
+      "total_input_tokens": 9405,
+      "total_output_tokens": 622,
+      "total_tokens": 10027,
+      "elapsed_ms": 177542,
+      "quality": {
+        "language": "rust",
+        "total_loc": 23,
+        "function_count": 1,
+        "max_fn_lines": 26,
+        "max_cyclomatic_complexity": 5,
+        "avg_cyclomatic_complexity": 5.0,
+        "linter_warnings": 0,
+        "anti_pattern_count": 0,
+        "quality_score": 0.0
+      },
+      "steps": [
+        {
+          "step_id": "mig-leftpad",
+          "target_file": "src/leftpad.rs",
+          "passed": false,
+          "retries_used": 3,
+          "input_tokens": 9405,
+          "output_tokens": 622,
+          "checkpoint_commit": null
+        }
+      ],
+      "failure_reason": "Context expansion budget reached—all relevant code is already shown above. Do NOT emit NEED_CONTEXT; emit the plain-text file edit block now."
+    },
+    {
+      "project": "CircularBuffer",
+      "modules_total": 1,
+      "modules_completed": 0,
+      "compile_pass": false,
+      "test_pass": false,
+      "zero_unsafe": true,
+      "unsafe_blocks_found": 0,
+      "tests_passed": 0,
+      "tests_failed": 1,
+      "peak_single_step_input_tokens": 11292,
+      "total_input_tokens": 45169,
+      "total_output_tokens": 2597,
+      "total_tokens": 47766,
+      "elapsed_ms": 832192,
+      "quality": {
+        "language": "rust",
+        "total_loc": 94,
+        "function_count": 11,
+        "max_fn_lines": 27,
+        "max_cyclomatic_complexity": 5,
+        "avg_cyclomatic_complexity": 1.8181818181818181,
+        "linter_warnings": 0,
+        "anti_pattern_count": 0,
+        "quality_score": 0.0
+      },
+      "steps": [
+        {
+          "step_id": "mig-circular_buffer",
+          "target_file": "src/circular_buffer.rs",
+          "passed": false,
+          "retries_used": 3,
+          "input_tokens": 45169,
+          "output_tokens": 2597,
+          "checkpoint_commit": null
+        }
+      ],
+      "failure_reason": "Previous edit was REJECTED because REPLACE was byte-identical to SEARCH (zero net diff). You MUST change the implementation logic inside REPLACE to fix the failing behavior — NEVER emit identical SEARCH and REPLACE blocks."
+    },
+    {
+      "project": "bitset",
+      "modules_total": 1,
+      "modules_completed": 0,
+      "compile_pass": false,
+      "test_pass": false,
+      "zero_unsafe": true,
+      "unsafe_blocks_found": 0,
+      "tests_passed": 0,
+      "tests_failed": 1,
+      "peak_single_step_input_tokens": 6648,
+      "total_input_tokens": 26594,
+      "total_output_tokens": 2521,
+      "total_tokens": 29115,
+      "elapsed_ms": 603590,
+      "quality": {
+        "language": "rust",
+        "total_loc": 115,
+        "function_count": 14,
+        "max_fn_lines": 18,
+        "max_cyclomatic_complexity": 6,
+        "avg_cyclomatic_complexity": 2.2857142857142856,
+        "linter_warnings": 1,
+        "anti_pattern_count": 0,
+        "quality_score": 0.0
+      },
+      "steps": [
+        {
+          "step_id": "mig-bitset",
+          "target_file": "src/bitset.rs",
+          "passed": false,
+          "retries_used": 3,
+          "input_tokens": 26594,
+          "output_tokens": 2521,
+          "checkpoint_commit": null
+        }
+      ],
+      "failure_reason": "Context expansion budget reached—all relevant code is already shown above. Do NOT emit NEED_CONTEXT; emit the plain-text file edit block now."
+    },
+    {
+      "project": "libbeaufort",
+      "modules_total": 4,
+      "modules_completed": 0,
+      "compile_pass": false,
+      "test_pass": false,
+      "zero_unsafe": true,
+      "unsafe_blocks_found": 0,
+      "tests_passed": 0,
+      "tests_failed": 1,
+      "peak_single_step_input_tokens": 6684,
+      "total_input_tokens": 65146,
+      "total_output_tokens": 2494,
+      "total_tokens": 67640,
+      "elapsed_ms": 1467014,
+      "quality": {
+        "language": "rust",
+        "total_loc": 80,
+        "function_count": 8,
+        "max_fn_lines": 38,
+        "max_cyclomatic_complexity": 11,
+        "avg_cyclomatic_complexity": 2.5,
+        "linter_warnings": 6,
+        "anti_pattern_count": 5,
+        "quality_score": 0.0
+      },
+      "steps": [
+        {
+          "step_id": "mig-lib",
+          "target_file": "src/lib.rs",
+          "passed": false,
+          "retries_used": 3,
+          "input_tokens": 26736,
+          "output_tokens": 637,
+          "checkpoint_commit": null
+        },
+        {
+          "step_id": "mig-tableau",
+          "target_file": "src/tableau.rs",
+          "passed": false,
+          "retries_used": 3,
+          "input_tokens": 9997,
+          "output_tokens": 480,
+          "checkpoint_commit": null
+        },
+        {
+          "step_id": "mig-decrypt",
+          "target_file": "src/decrypt.rs",
+          "passed": false,
+          "retries_used": 2,
+          "input_tokens": 14067,
+          "output_tokens": 658,
+          "checkpoint_commit": null
+        },
+        {
+          "step_id": "mig-encrypt",
+          "target_file": "src/encrypt.rs",
+          "passed": false,
+          "retries_used": 2,
+          "input_tokens": 14346,
+          "output_tokens": 719,
+          "checkpoint_commit": null
+        }
+      ],
+      "failure_reason": "error[E0599]: no method named `read_to_string` found for struct `Stdin` in the current scope\n--> src/lib.rs:26:22\n26 |     std::io::stdin().read_to_string(&mut buffer).unwrap();\n|                      ^^^^^^^^^^^^^^\n--> /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/alloc/src/io/read.rs:342:7\n= help: items from traits can only be used if the trait is in scope\nhelp: trait `Read` which provides `read_to_string` is implemented but not in scope; perhaps you want to import it\nhelp: there is a method `read_to_end` with a similar name\nerror[E0308]: mismatched types\n--> src/lib.rs:55:87\n55 | ...=> crate::encrypt::beaufort_encrypt(& ...[truncated]"
+    }
+  ]
+}

@@ -1693,6 +1693,51 @@ def synthesize_concise_think_trace(user_prompt: str) -> str | None:
     return None
 
 
+def extract_target_hint_from_patch(chosen_patch: str) -> str:
+    for line in chosen_patch.splitlines():
+        t = line.strip()
+        if not t or t.startswith("<<<<<<<") or t.startswith("=======") or t.startswith(">>>>>>>") or t.startswith("```"):
+            continue
+        if t.startswith("FILE:"):
+            return t.replace("FILE:", "").strip()
+        if ("/" in t or t.endswith(".py") or t.endswith(".rs")) and " " not in t:
+            return t
+    return "target module"
+
+
+def synthesize_architect_blueprint_trace(user_prompt: str, chosen_patch: str) -> str | None:
+    """Synthesizes a structured 3-line Self-Architect `<think>` blueprint (`TARGET / CAUSE / CHANGE`)
+    for `Qwen2.5-Coder-7B` (`chamfer-qwen2.5-coder-7b-v1`) on diagnostics, migrations, multi-rule,
+    and multi-constraint synthesis tasks while keeping simple Turn-0 single-hunk edits zero-think!"""
+    target = extract_target_hint_from_patch(chosen_patch)
+    if "FAILING_DIAGNOSTICS_TO_FIX:" in user_prompt:
+        diag = user_prompt.split("FAILING_DIAGNOSTICS_TO_FIX:", 1)[1].strip().splitlines()[0][:140]
+        return (
+            f"<think>\nTARGET: {target}\n"
+            f"CAUSE: {diag}\n"
+            "CHANGE: Fix the failing expression/borrow boundary in-place while preserving public signatures and locked tests.\n</think>"
+        )
+    if "LEARNED_REPO_RULES:" in user_prompt:
+        return (
+            f"<think>\nTARGET: {target}\n"
+            "CAUSE: Implementation must satisfy all active LEARNED_REPO_RULES invariants simultaneously.\n"
+            "CHANGE: Enforce required domain return type, typed error class/enum on invalid input, and exact formatting rule.\n</think>"
+        )
+    if "LONG-HORIZON MIGRATION WAVE" in user_prompt or "LEGACY_SOURCE" in user_prompt:
+        return (
+            f"<think>\nTARGET: {target}\n"
+            "CAUSE: C-to-Safe-Rust migration (`#[forbid(unsafe_code)]`) with locked public signatures.\n"
+            "CHANGE: Replace C pointer/ternary idioms with safe slice indexing, checked arithmetic, and exact `pub fn` types.\n</think>"
+        )
+    if chosen_patch.count("<<<<<<< SEARCH") >= 2:
+        return (
+            f"<think>\nTARGET: {target} (multi-hunk coordinated edit)\n"
+            "CAUSE: Task spans multiple coupled methods/callsites.\n"
+            "CHANGE: Apply minimal coordinated SEARCH/REPLACE hunks across each affected function without touching unrelated lines.\n</think>"
+        )
+    return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -1704,6 +1749,11 @@ def main() -> int:
         "--with-think-traces",
         action="store_true",
         help="Attach concise <think>...</think> root-cause reasoning traces to repair/migration/multi-rule rows (Option 2 Reasoner Specialist)",
+    )
+    parser.add_argument(
+        "--with-architect-blueprints",
+        action="store_true",
+        help="Attach structured 3-line TARGET/CAUSE/CHANGE Self-Architect <think> blueprints (Track 3 Coder-7B Specialist)",
     )
     args = parser.parse_args()
 
@@ -1727,7 +1777,12 @@ def main() -> int:
     print(f"[dataset] Verifying {len(all_items)} contrastive trajectories (zero-leakage + compiler/unittest execution)...", flush=True)
     for idx, item in enumerate(all_items):
         rec = dict(item["record"])
-        if args.with_think_traces and item["kind"] in {"py", "rs"}:
+        if args.with_architect_blueprints and item["kind"] in {"py", "rs"}:
+            user_txt = rec["prompt_messages"][-1]["content"]
+            bp = synthesize_architect_blueprint_trace(user_txt, rec["chosen"])
+            if bp and not rec["chosen"].startswith("<think>"):
+                rec["chosen"] = f"{bp}\n{rec['chosen']}"
+        elif args.with_think_traces and item["kind"] in {"py", "rs"}:
             user_txt = rec["prompt_messages"][-1]["content"]
             trace = synthesize_concise_think_trace(user_txt)
             if trace and not rec["chosen"].startswith("<think>"):

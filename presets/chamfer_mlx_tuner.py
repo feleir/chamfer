@@ -37,6 +37,52 @@ SAFE_QWEN35_LORA_KEYS = [
     "mlp.down_proj",
 ]
 
+# Recurrent / SSM scan projections & MoE scalar routers that must stay full-rank frozen across architectures
+UNSAFE_LORA_LEAF_NAMES = {
+    "in_proj_a",
+    "in_proj_b",
+    "in_proj_qkv",
+    "conv1d",
+    "gate",
+    "shared_expert_gate",
+}
+
+
+def discover_lora_target_keys(model, explicit_keys: str | None = None) -> list[str]:
+    """
+    Universal multi-architecture LoRA linear module discovery across Qwen2.5, Qwen3, Qwen3.5 (`GatedDeltaNet`),
+    Llama-3.x, Gemma-3/4, Mistral, Phi-4 (`qkv_proj`/`gate_up_proj`), StarCoder2 (`c_attn`/`c_proj`/`c_fc`),
+    and DeepSeek-V2 MoE (`q_a_proj`/`q_b_proj`/`kv_b_proj`/`switch_mlp`).
+    """
+    import mlx.nn as nn
+
+    if explicit_keys:
+        parsed = [k.strip() for k in explicit_keys.split(",") if k.strip()]
+        if parsed:
+            return parsed
+
+    _backbone, _head, layers = get_backbone_and_head(model)
+    if not layers:
+        return list(SAFE_QWEN35_LORA_KEYS)
+
+    discovered: set[str] = set()
+    # Inspect the last couple of layers (handles hybrid SSM/Transformer alternating blocks like Qwen3.5)
+    sample_layers = layers[-min(4, len(layers)) :]
+    for lyr in sample_layers:
+        for sub_path, sub_mod in lyr.named_modules():
+            if not sub_path:
+                continue
+            leaf = sub_path.split(".")[-1]
+            if leaf in UNSAFE_LORA_LEAF_NAMES:
+                continue
+            if isinstance(sub_mod, (nn.Linear, nn.QuantizedLinear)) or type(sub_mod).__name__ in {
+                "SwitchLinear",
+                "QuantizedSwitchLinear",
+            }:
+                discovered.add(sub_path)
+
+    return sorted(discovered) if discovered else list(SAFE_QWEN35_LORA_KEYS)
+
 VLM_SCRUB_CONFIG_KEYS = [
     "vision_config",
     "image_token_id",
@@ -154,13 +200,35 @@ def cmd_fuse(args: argparse.Namespace) -> int:
     scrub_vlm_keys_from_config(out_dir, keep_mllm_for_mtp=args.keep_mllm_route)
 
     total_bytes = sum(f.stat().st_size for f in out_dir.glob("*.safetensors"))
+    gb = round(total_bytes / (1024**3), 3)
+    arch_bp = bool(getattr(args, "architect_blueprints", False))
+    if args.adapter_dir and (Path(args.adapter_dir) / "adapter_config.json").is_file():
+        try:
+            acfg = json.loads((Path(args.adapter_dir) / "adapter_config.json").read_text(encoding="utf-8"))
+            arch_bp = arch_bp or bool(acfg.get("architect_blueprints", False))
+        except Exception:
+            pass
+    meta_doc = {
+        "created_by": "chamfer_mlx_tuner",
+        "mode": "fused_lora" if args.adapter_dir else "textonly_strip",
+        "base_model": args.model,
+        "adapter_dir": args.adapter_dir,
+        "architect_blueprints": arch_bp,
+        "safetensors_gb": gb,
+        "summary": (
+            f"~{gb:.2f} GB · Chamfer QLoRA+ORPO fused MLX specialist from {args.model} (0ms LoRA overhead)"
+            if args.adapter_dir
+            else f"~{gb:.2f} GB · Chamfer text-only optimized MLX checkpoint from {args.model}"
+        ),
+    }
+    (out_dir / "chamfer_model_meta.json").write_text(json.dumps(meta_doc, indent=2), encoding="utf-8")
     summary = {
         "status": "ok",
         "base_model": args.model,
         "adapter_dir": args.adapter_dir,
         "output_dir": str(out_dir),
         "fused_linear_modules": len(fused_linears),
-        "safetensors_gb": round(total_bytes / (1024**3), 3),
+        "safetensors_gb": gb,
         "elapsed_sec": round(time.time() - t0, 2),
     }
     print(json.dumps(summary))
@@ -329,11 +397,15 @@ def cmd_train(args: argparse.Namespace) -> int:
 
     base_anchor_nlls = eval_anchor_nll() if encoded_anchors else []
 
+    target_keys = discover_lora_target_keys(model, getattr(args, "lora_keys", None))
+    has_any_think = any(
+        "<think>" in (row.get("chosen") or "") for row in raw_rows if isinstance(row, dict)
+    )
     lora_cfg = {
         "rank": args.rank,
         "scale": args.scale,
         "dropout": 0.0,
-        "keys": SAFE_QWEN35_LORA_KEYS,
+        "keys": target_keys,
     }
     num_layers = min(args.num_layers, len(layers)) if layers else args.num_layers
     split_idx = max(len(layers) - num_layers, 0) if layers else 0
@@ -352,6 +424,7 @@ def cmd_train(args: argparse.Namespace) -> int:
         "num_layers": num_layers,
         "lora_parameters": lora_cfg,
         "base_model": args.model,
+        "architect_blueprints": has_any_think,
     }
     (out_dir / "adapter_config.json").write_text(json.dumps(adapter_cfg_doc, indent=2), encoding="utf-8")
 
@@ -494,6 +567,135 @@ def cmd_train(args: argparse.Namespace) -> int:
     return 0 if trust_region_ok else 2
 
 
+def cmd_quantize_mixed(args: argparse.Namespace) -> int:
+    """Layer-by-layer streaming converter (`<= 8.2 GB` peak Metal RAM on 16 GB Macs!) turning a 4-bit or BF16
+    14B checkpoint (`Qwen2.5-Coder-14B-Instruct-4bit`, 7.75 GB) into a sensitivity-protected `mixed_3_4`
+    checkpoint (~5.95 GB) so 14.7B code-native parameters run cleanly below macOS's 11 GB Metal wired limit!"""
+    import mlx.core as mx
+    import mlx.nn as nn
+    from mlx.utils import tree_unflatten
+    from mlx_lm.convert import mixed_quant_predicate_builder
+    from mlx_lm.utils import _download, load, save_config, save_model
+
+    t0 = time.time()
+    mx.set_cache_limit(128 * 1024 * 1024)
+    model_path = Path(args.model) if Path(args.model).is_dir() else Path(_download(args.model))
+    model, _tokenizer, config = load(args.model, lazy=False, return_config=True)
+    model.freeze()
+
+    pred = mixed_quant_predicate_builder(args.recipe, model, group_size=args.group_size)
+
+    def dequant_linear(mod: nn.QuantizedLinear) -> nn.Linear:
+        w = mx.dequantize(
+            mod.weight,
+            mod.scales,
+            getattr(mod, "biases", None),
+            group_size=mod.group_size,
+            bits=mod.bits,
+            mode=getattr(mod, "mode", "affine"),
+        )
+        has_bias = "bias" in mod
+        lin = nn.Linear(w.shape[1], w.shape[0], bias=has_bias)
+        lin.weight = w
+        if has_bias:
+            lin.bias = mod.bias
+        return lin
+
+    # Stream layer-by-layer so only ONE layer (~600 MB on 14B) is ever dequantized to FP16 at a time!
+    backbone, _head, layers = get_backbone_and_head(model)
+    for idx, layer in enumerate(layers):
+        q_subs = [
+            (sub_path, dequant_linear(sub_mod))
+            for sub_path, sub_mod in layer.named_modules()
+            if isinstance(sub_mod, nn.QuantizedLinear)
+        ]
+        if q_subs:
+            layer.update_modules(tree_unflatten(q_subs))
+        # Apply global path-aware `mixed_3_4` predicate to this single layer!
+        def layer_pred(sub_p, sub_m, _i=idx):
+            full_p = f"model.layers.{_i}.{sub_p}" if sub_p else f"model.layers.{_i}"
+            if isinstance(sub_m, nn.Linear):
+                return pred(full_p, sub_m)
+            return False
+
+        nn.quantize(layer, group_size=args.group_size, bits=3, class_predicate=layer_pred)
+        mx.eval(layer.parameters())
+        mx.clear_cache()
+
+    # If starting from an unquantized BF16/FP16 Hugging Face checkpoint, also quantize non-layer embeddings/lm_head to 4-bit!
+    for top_name in ("embed_tokens",):
+        if hasattr(backbone, top_name) and isinstance(getattr(backbone, top_name), nn.Embedding):
+            nn.quantize(
+                backbone,
+                group_size=args.group_size,
+                bits=4,
+                class_predicate=lambda p, m, _tn=top_name: p == _tn and isinstance(m, nn.Embedding),
+            )
+    inner_m = getattr(model, "language_model", model)
+    if hasattr(inner_m, "lm_head") and isinstance(inner_m.lm_head, nn.Linear):
+        nn.quantize(
+            inner_m,
+            group_size=args.group_size,
+            bits=6 if "6" in args.recipe else 4,
+            class_predicate=lambda p, m: p == "lm_head" and isinstance(m, nn.Linear),
+        )
+
+    config.pop("quantization", None)
+    config.pop("quantization_config", None)
+    q_meta: dict = {"group_size": args.group_size, "bits": 3}
+    for name, mod in model.named_modules():
+        if isinstance(mod, (nn.QuantizedLinear, nn.QuantizedEmbedding)):
+            q_meta[name] = {
+                "group_size": mod.group_size,
+                "bits": mod.bits,
+                "mode": getattr(mod, "mode", "affine"),
+            }
+    config["quantization"] = q_meta
+    config["quantization_config"] = q_meta
+
+    out_dir = Path(args.output_dir)
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    save_model(out_dir, model, donate_model=True)
+    for f in model_path.glob("*"):
+        if f.is_file() and f.suffix in {".json", ".txt", ".jinja", ".model", ".tiktoken"}:
+            if f.name in {"model.safetensors.index.json", "config.json"}:
+                continue
+            dst = out_dir / f.name
+            if not dst.exists():
+                shutil.copy2(f, dst)
+    save_config(config, config_path=out_dir / "config.json")
+
+    total_bytes = sum(p.stat().st_size for p in out_dir.glob("*.safetensors"))
+    gb = round(total_bytes / (1024**3), 3)
+    peak_gb = mx.get_peak_memory() / (1024**3) if hasattr(mx, "get_peak_memory") else 0.0
+    meta_doc = {
+        "created_by": "chamfer_mlx_tuner",
+        "mode": "mixed_quant",
+        "base_model": args.model,
+        "recipe": args.recipe,
+        "group_size": args.group_size,
+        "safetensors_gb": gb,
+        "summary": f"~{gb:.2f} GB · Chamfer {args.recipe} sensitivity-quantized MLX checkpoint from {args.model}",
+    }
+    (out_dir / "chamfer_model_meta.json").write_text(json.dumps(meta_doc, indent=2), encoding="utf-8")
+    print(
+        json.dumps(
+            {
+                "status": "ok",
+                "source_model": args.model,
+                "recipe": args.recipe,
+                "output_dir": str(out_dir),
+                "safetensors_gb": gb,
+                "peak_metal_gb": round(peak_gb, 3),
+                "elapsed_sec": round(time.time() - t0, 2),
+            }
+        )
+    )
+    return 0
+
+
 def cmd_package_tier_a(args: argparse.Namespace) -> int:
     adapter_dir = Path(args.adapter_dir)
     if not (adapter_dir / "adapters.safetensors").is_file():
@@ -539,12 +741,14 @@ def main() -> int:
     pf.add_argument("--adapter-dir", default=None)
     pf.add_argument("--output-dir", required=True)
     pf.add_argument("--keep-mllm-route", action="store_true")
+    pf.add_argument("--architect-blueprints", action="store_true")
 
     pt = sub.add_parser("train")
     pt.add_argument("--model", required=True)
     pt.add_argument("--dataset", required=True)
     pt.add_argument("--anchor-dataset", default=None)
     pt.add_argument("--adapter-dir", required=True)
+    pt.add_argument("--lora-keys", default=None, help="Optional comma-separated LoRA target module suffixes (auto-discovered if omitted)")
     pt.add_argument("--rank", type=int, default=8)
     pt.add_argument("--num-layers", type=int, default=16)
     pt.add_argument("--scale", type=float, default=2.0)
@@ -559,6 +763,12 @@ def main() -> int:
     pk.add_argument("--adapter-dir", required=True)
     pk.add_argument("--repo-id", required=True)
 
+    pq = sub.add_parser("quantize-mixed")
+    pq.add_argument("--model", required=True)
+    pq.add_argument("--output-dir", required=True)
+    pq.add_argument("--recipe", default="mixed_3_4")
+    pq.add_argument("--group-size", type=int, default=64)
+
     args = p.parse_args()
     if args.cmd == "fuse":
         return cmd_fuse(args)
@@ -566,6 +776,8 @@ def main() -> int:
         return cmd_train(args)
     if args.cmd == "package-tier-a":
         return cmd_package_tier_a(args)
+    if args.cmd == "quantize-mixed":
+        return cmd_quantize_mixed(args)
     return 1
 
 

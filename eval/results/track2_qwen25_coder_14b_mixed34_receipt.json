@@ -1,0 +1,1 @@
+{"status": "ok", "source_model": "mlx-community/Qwen2.5-Coder-14B-Instruct-4bit", "recipe": "mixed_3_4", "output_dir": "/Users/feleir/.cache/chamfer/fused/chamfer-qwen2.5-coder-14b-mixed34", "safetensors_gb": 6.413, "peak_metal_gb": 8.349, "elapsed_sec": 18.12}

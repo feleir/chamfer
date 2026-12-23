@@ -13,7 +13,8 @@ use chamfer_core::{
 };
 use chamfer_dream::{
     DreamConfig, export_verifiable_training_dataset, find_mlx_python_binary,
-    fuse_text_only_mlx_checkpoint, run_dream_cycle, run_mlx_lora_post_training_pass,
+    fuse_text_only_mlx_checkpoint, quantize_mixed_mlx_checkpoint, run_dream_cycle,
+    run_mlx_lora_post_training_pass,
 };
 use chamfer_llm::{
     DEFAULT_VLLM_EMBEDDING_MODEL, DEFAULT_VLLM_MLX_MODEL, OllamaProvider, PricingRegistry,
@@ -25,8 +26,9 @@ use chamfer_sandbox::{ContainerSandbox, NativeOsSandbox};
 use chamfer_swarm::{
     AgentRunRequest, ConversationTurnSummary, CoordinatorBus, MigrationPlan, RuntimeDeps,
     auto_discover_migration_steps, build_conversation_turn_summary, connect_ipc_client,
-    is_folder_inquiry_prompt, run_autonomous_agent_or_subagents, run_checkpointed_migration,
-    run_dag_swarm, run_race_swarm, run_single_agent_pipeline, run_spec_tdd_pipeline,
+    format_interactive_plan_preview, is_folder_inquiry_prompt, plan_autonomous_subagents,
+    run_autonomous_agent_or_subagents, run_checkpointed_migration, run_dag_swarm, run_race_swarm,
+    run_single_agent_pipeline, run_spec_tdd_pipeline,
 };
 use chamfer_tui::{MultiWindowApp, run_interactive_tui, spawn_popout_os_window};
 use chamfer_vcs::{
@@ -357,11 +359,17 @@ enum Commands {
 
 #[derive(Debug, Subcommand)]
 enum VllmAction {
-    /// Start (or hot-switch) background `vllm-mlx` server with continuous batching for any Hugging Face MLX model
+    /// Start (or hot-switch) background `vllm-mlx` server (or `--speculative` GEMV->GEMM Hybrid Suffix+Draft server)
     Start {
-        /// Hugging Face MLX model ID (e.g. `mlx-community/Qwen3.5-4B-MLX-4bit` or `mlx-community/Qwen3.5-9B-MLX-4bit`)
+        /// Hugging Face MLX model ID (e.g. `mlx-community/Qwen3.5-4B-MLX-4bit` or `mlx-community/Qwen2.5-Coder-7B-Instruct-4bit`)
         #[arg(default_value = DEFAULT_VLLM_MLX_MODEL)]
         model: String,
+        /// Enable lossless GEMV->GEMM Hybrid Suffix + 0.5B Draft Speculative Decoding (`KVCache` models)
+        #[arg(long)]
+        speculative: bool,
+        /// Optional explicit speculative draft MLX model ID (defaults to `mlx-community/Qwen2.5-Coder-0.5B-Instruct-4bit` on Qwen2.5-Coder)
+        #[arg(long)]
+        draft_model: Option<String>,
     },
     /// Stop the local `vllm-mlx` server and free Apple Silicon Unified Memory
     Stop,
@@ -373,6 +381,35 @@ enum VllmAction {
     Optimize {
         #[arg(default_value = DEFAULT_VLLM_MLX_MODEL)]
         model: String,
+    },
+    /// Convert any BF16/FP16 or 4-bit Hugging Face / MLX model into a sensitivity-protected mixed-precision checkpoint (`mixed_3_4`, `mixed_2_6`)
+    QuantizeMixed {
+        /// Source Hugging Face or local MLX model ID (e.g. `mlx-community/Qwen2.5-Coder-14B-Instruct-4bit`)
+        model: String,
+        /// Mixed quantization recipe (`mixed_3_4`, `mixed_2_6`, `mixed_3_6`)
+        #[arg(long, default_value = "mixed_3_4")]
+        recipe: String,
+        /// Quantization group size
+        #[arg(long, default_value_t = 64)]
+        group_size: u32,
+        /// Short alias under `~/.cache/chamfer/fused/<alias>` so it can be launched as `chamfer --model vllm/<alias>`
+        #[arg(long)]
+        alias: Option<String>,
+        /// Optional explicit output directory (overrides `--alias`)
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Benchmark lossless `GEMV -> GEMM` Speculative Decoding (`gemv_baseline`, `suffix_gemm`, `draft_gemm`, `hybrid_gemm`) on any MLX model
+    BenchSpeculative {
+        /// Target Hugging Face or local MLX model ID
+        #[arg(default_value = "mlx-community/Qwen2.5-Coder-7B-Instruct-4bit")]
+        model: String,
+        /// Optional neural draft model ID (`none` for zero-VRAM suffix-only GEMM; auto-inferred by family if omitted)
+        #[arg(long)]
+        draft_model: Option<String>,
+        /// Optional JSON output path for benchmark scorecard
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -534,6 +571,9 @@ enum DreamAction {
         /// Optional Hugging Face repo ID (`feleir/chamfer-qwen3.5-4b-lora`) to package as a Tier-A open-source adapter
         #[arg(long)]
         tier_a_repo: Option<String>,
+        /// Optional serving alias (`~/.cache/chamfer/fused/<alias>`) so the fused model is immediately usable via `vllm/<alias>`
+        #[arg(long)]
+        alias: Option<String>,
     },
     /// Fuse a Chamfer LoRA adapter (or strip dead vision weights) into a 4-bit text-only MLX checkpoint
     FuseAdapter {
@@ -2034,6 +2074,128 @@ async fn cmd_interactive_workspace(
                         continue;
                     }
 
+                    // First-class `/plan <goal>` mode: previews modular file & subagent wave architecture,
+                    // waiting for user confirmation ("yes" or refinements) before fanning out subagents!
+                    if let Some(plan_rest) = trimmed.strip_prefix("/plan") {
+                        let plan_goal = plan_rest.trim().to_string();
+                        if plan_goal.is_empty() {
+                            deps_sup.bus.publish(SessionEvent::StatusMessage {
+                                message: "Usage: /plan <multi-file coding or greenfield app goal>"
+                                    .into(),
+                            });
+                            continue;
+                        }
+                        let (clean_goal, pins) = parse_inline_file_pins(&plan_goal);
+                        let (primary_p, llm_p, casc_p) =
+                            match resolve_model_or_cascade(&router_sup, &active_model, &[]) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    deps_sup.bus.publish(SessionEvent::StatusMessage {
+                                        message: format!("Model error: {e}"),
+                                    });
+                                    continue;
+                                }
+                            };
+                        let deps_p = deps_sup.clone();
+                        let sid_p = sid_sup.clone();
+                        let model_p = active_model.clone();
+                        let conv_p = window_conversations.clone();
+                        let vm_p = vllm_sup.clone();
+                        deps_sup.bus.publish(SessionEvent::StatusMessage {
+                            message: format!(
+                                "Architect designing modular file & wave plan ({model_p})..."
+                            ),
+                        });
+                        tokio::spawn(async move {
+                            if is_vllm_model_spec(&primary_p)
+                                && let Err(e) = ensure_vllm_serving_with_active_lora(
+                                    &vm_p,
+                                    &deps_p.ledger,
+                                    &primary_p,
+                                    &casc_p,
+                                    false,
+                                    &deps_p.pricing,
+                                    |prog| {
+                                        deps_p.bus.publish(SessionEvent::StatusMessage {
+                                            message: prog.to_string(),
+                                        });
+                                    },
+                                )
+                                .await
+                            {
+                                deps_p.bus.publish(SessionEvent::StatusMessage {
+                                    message: format!("vLLM-MLX server error: {e}"),
+                                });
+                                return;
+                            }
+                            let repo_root_p = deps_p.worktrees.repo_root().to_path_buf();
+                            deps_p.bus.publish(SessionEvent::AgentSpawned {
+                                agent_id: "main".into(),
+                                role: "Lead Architect".into(),
+                                model: primary_p.clone(),
+                                worktree_path: repo_root_p.to_string_lossy().into_owned(),
+                                branch: "plan-preview".into(),
+                                token_budget: 8192,
+                            });
+                            deps_p.bus.publish(SessionEvent::AgentStageChanged {
+                                agent_id: "main".into(),
+                                stage: chamfer_core::AgentStage::Localizing,
+                            });
+                            match plan_autonomous_subagents(
+                                &deps_p,
+                                &repo_root_p,
+                                &sid_p,
+                                &primary_p,
+                                llm_p,
+                                &clean_goal,
+                                &pins,
+                                true,
+                            )
+                            .await
+                            {
+                                Ok(Some(plan)) => {
+                                    let preview =
+                                        format_interactive_plan_preview(&clean_goal, &plan);
+                                    deps_p.bus.publish(SessionEvent::StreamContent {
+                                        agent_id: "main".into(),
+                                        delta: preview.clone(),
+                                    });
+                                    deps_p.bus.publish(SessionEvent::AgentStageChanged {
+                                        agent_id: "main".into(),
+                                        stage: chamfer_core::AgentStage::Succeeded,
+                                    });
+                                    deps_p.bus.publish(SessionEvent::AgentFinished {
+                                        agent_id: "main".into(),
+                                        succeeded: true,
+                                        cumulative_usage: plan.planner_usage,
+                                        message: "plan-ready".into(),
+                                    });
+                                    let summary = ConversationTurnSummary {
+                                        user_prompt: clean_goal,
+                                        assistant_reply: preview,
+                                        awaiting_code_action: true,
+                                        files_changed: Vec::new(),
+                                    };
+                                    let mut cg = conv_p.lock().unwrap();
+                                    let entry = cg.entry("main".into()).or_default();
+                                    entry.push(summary);
+                                    if entry.len() > 6 {
+                                        entry.remove(0);
+                                    }
+                                    deps_p.bus.publish(SessionEvent::StatusMessage {
+                                        message: "Plan ready — reply 'yes' to build across subagent windows, or describe adjustments".into(),
+                                    });
+                                }
+                                _ => {
+                                    deps_p.bus.publish(SessionEvent::StatusMessage {
+                                        message: "Planner selected direct single-agent execution — submit your prompt directly to build".into(),
+                                    });
+                                }
+                            }
+                        });
+                        continue;
+                    }
+
                     // Support explicit `/swarm <goal>` (force subagents), `/new <task>` (manual independent window),
                     // `/direct <task>` (force direct execution on `main`), or standard prompts!
                     let (force_swarm, force_new_window, force_direct, raw_body) = if let Some(
@@ -2101,6 +2263,13 @@ async fn cmd_interactive_workspace(
                         ..Default::default()
                     };
                     let is_inquiry = !force_swarm && is_folder_inquiry_prompt(&probe_req);
+                    let confirming_subagent_plan = prior_history.last().is_some_and(|t| {
+                        t.awaiting_code_action
+                            && t.assistant_reply
+                                .contains("Incremental / Parallel Subagent Waves:")
+                    });
+                    let effective_force_swarm =
+                        force_swarm || (confirming_subagent_plan && !is_inquiry);
 
                     if running_agents.lock().unwrap().contains_key(&exec_agent_id) {
                         deps_sup.bus.publish(SessionEvent::StatusMessage {
@@ -2201,7 +2370,7 @@ async fn cmd_interactive_workspace(
                                 llm,
                                 req,
                                 Some(sub_ctr_t),
-                                force_swarm,
+                                effective_force_swarm,
                             )
                             .await;
                             running_t.lock().unwrap().remove(&exec_agent_id);
@@ -2474,13 +2643,34 @@ async fn cmd_vllm(repo_dir: &Path, action: VllmAction, emb_override: Option<bool
     let pricing = PricingRegistry::load_with_repo_overrides(Some(repo_dir))?;
     let mgr = VllmMlxManager::default().with_embedding_override(emb_override);
     match action {
-        VllmAction::Start { model } => {
+        VllmAction::Start {
+            model,
+            speculative,
+            draft_model,
+        } => {
             let specs: Vec<String> = model
                 .split(',')
                 .map(normalize_hf_model_id)
                 .filter(|s| !s.is_empty())
                 .collect();
-            let st = if specs.len() >= 2 {
+            let st = if speculative {
+                let hf_id = specs
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| normalize_hf_model_id(&model));
+                println!(
+                    "Starting Apple Silicon GEMV->GEMM Hybrid Speculative Server on :{} with '{hf_id}'...",
+                    mgr.port()
+                );
+                mgr.ensure_speculative_serving_with_progress(
+                    &hf_id,
+                    draft_model.as_deref(),
+                    true,
+                    &pricing,
+                    |prog| eprintln!("  {prog}"),
+                )
+                .await?
+            } else if specs.len() >= 2 {
                 println!(
                     "Starting Apple Silicon `vllm-mlx` multi-model cascade daemon on :{} with '{}'...",
                     mgr.port(),
@@ -2572,6 +2762,54 @@ async fn cmd_vllm(repo_dir: &Path, action: VllmAction, emb_override: Option<bool
                 out_dir.display()
             );
             let res = fuse_text_only_mlx_checkpoint(&hf_id, None, &out_dir, false)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        VllmAction::QuantizeMixed {
+            model,
+            recipe,
+            group_size,
+            alias,
+            out,
+        } => {
+            let _ = mgr.stop_server().await;
+            let hf_id = normalize_hf_model_id(&model);
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+            let default_alias = alias.clone().unwrap_or_else(|| {
+                let stem = hf_id
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&hf_id)
+                    .to_ascii_lowercase()
+                    .replace("-4bit", "");
+                format!("chamfer-{stem}-{}", recipe.replace('_', ""))
+            });
+            let out_dir = out.unwrap_or_else(|| {
+                PathBuf::from(home)
+                    .join(".cache/chamfer/fused")
+                    .join(&default_alias)
+            });
+            println!(
+                "Streaming layer-by-layer '{recipe}' quantization of '{hf_id}' into {} ...",
+                out_dir.display()
+            );
+            let res = quantize_mixed_mlx_checkpoint(&hf_id, &out_dir, &recipe, group_size)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            println!(
+                "Ready! Launch with: `chamfer vllm start {} --speculative` or `chamfer --model vllm/{}`",
+                default_alias, default_alias
+            );
+        }
+        VllmAction::BenchSpeculative {
+            model,
+            draft_model,
+            out,
+        } => {
+            println!(
+                "Running Apple Silicon GEMV -> GEMM Speculative Decoding benchmark on '{model}' ..."
+            );
+            let res = mgr
+                .run_speculative_benchmark(&model, draft_model.as_deref(), out.as_deref())
+                .await?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
     }
@@ -3498,6 +3736,7 @@ async fn run_repo_command(
                 layers,
                 iters,
                 tier_a_repo,
+                alias,
             } => {
                 let _ = worktrees.capture_implicit_human_corrections(&ledger);
                 let res = run_mlx_lora_post_training_pass(
@@ -3510,6 +3749,7 @@ async fn run_repo_command(
                     true,
                     dataset.as_deref(),
                     tier_a_repo.as_deref(),
+                    alias.as_deref(),
                 )
                 .await?;
                 println!("{}", serde_json::to_string_pretty(&res)?);

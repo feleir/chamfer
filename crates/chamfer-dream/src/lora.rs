@@ -346,6 +346,49 @@ pub fn fuse_text_only_mlx_checkpoint(
     Ok(serde_json::from_str(&last_json).unwrap_or_default())
 }
 
+/// Converts any BF16/FP16 or 4-bit Hugging Face / local MLX checkpoint layer-by-layer into a
+/// sensitivity-protected mixed-precision (`mixed_3_4`, `mixed_2_6`, `mixed_3_6`) checkpoint
+/// using bounded streaming memory (`<= 8.4 GB` peak Metal RAM for 14B on 16 GB Macs).
+pub fn quantize_mixed_mlx_checkpoint(
+    source_hf_model: &str,
+    output_dir: &Path,
+    recipe: &str,
+    group_size: u32,
+) -> Result<serde_json::Value> {
+    let py = find_mlx_python_binary()
+        .context("Apple Silicon MLX Python environment (`vllm-mlx` / `mlx-lm`) not found")?;
+    let clean_src = normalize_hf_model_id(source_hf_model);
+    let cache_dir = output_dir.parent().unwrap_or_else(|| Path::new("/tmp"));
+    let (script_path, _) = write_embedded_tuner_assets(cache_dir)?;
+
+    let out = Command::new(&py)
+        .arg(&script_path)
+        .arg("quantize-mixed")
+        .arg("--model")
+        .arg(&clean_src)
+        .arg("--output-dir")
+        .arg(output_dir)
+        .arg("--recipe")
+        .arg(recipe)
+        .arg("--group-size")
+        .arg(group_size.to_string())
+        .output()
+        .with_context(|| format!("failed invoking {}", py.display()))?;
+    if !out.status.success() {
+        bail!(
+            "MLX mixed quantization failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+    let last_json = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .rfind(|l| l.trim_start().starts_with('{'))
+        .unwrap_or("{}")
+        .to_string();
+    Ok(serde_json::from_str(&last_json).unwrap_or_default())
+}
+
 /// Checks whether the Mac is on AC power and has zero active interactive Chamfer socket sessions.
 pub fn is_idle_ac_safe_for_background_lora(repo_root: &Path) -> bool {
     // 1) Never contend with an active interactive Chamfer TUI/CLI session
@@ -385,6 +428,7 @@ pub async fn run_mlx_lora_post_training_pass(
     force_manual: bool,
     custom_dataset_jsonl: Option<&Path>,
     tier_a_repo_id: Option<&str>,
+    output_alias: Option<&str>,
 ) -> Result<LoraPassOutcome> {
     let Some(py) = find_mlx_python_binary() else {
         return Ok(LoraPassOutcome {
@@ -540,12 +584,16 @@ pub async fn run_mlx_lora_post_training_pass(
             .output();
     }
 
-    // Fuse into disposable 4-bit text-only serving cache (`...-qwen3.5-...` so `vllm_mlx.rs` keeps `qwen3` reasoning parser!)
+    // Fuse into disposable 4-bit text-only serving cache (`~/.cache/chamfer/fused/<alias>` if provided!)
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
     let model_slug = clean_base.replace('/', "--").to_ascii_lowercase();
+    let fused_leaf = output_alias
+        .map(|a| normalize_hf_model_id(a).replace('/', "--"))
+        .filter(|a| !a.is_empty())
+        .unwrap_or_else(|| format!("{adapter_id}-{model_slug}"));
     let fused_dir = PathBuf::from(home)
         .join(".cache/chamfer/fused")
-        .join(format!("{adapter_id}-{model_slug}"));
+        .join(fused_leaf);
     let _ = fuse_text_only_mlx_checkpoint(&clean_base, Some(&adapter_dir), &fused_dir, false)?;
 
     let prev_active = ledger.get_active_learned_adapter(Some(&clean_base))?;

@@ -1,0 +1,521 @@
+{
+  "benchmark": "BigCodeBench-Hard (v0.1.4)",
+  "total_tasks": 25,
+  "ab_tasks": 0,
+  "chamfer_full": {
+    "arm": "Chamfer (vllm/chamfer-qwen2.5-coder-14b-mixed34, 25 BigCodeBench-Hard tasks)",
+    "tasks": 25,
+    "pass_at_1_count": 9,
+    "pass_at_1_pct": 36.0,
+    "pass_at_2_count": 9,
+    "pass_at_2_pct": 36.0,
+    "lint_clean_solved": 7,
+    "total_ruff_warnings": 6,
+    "avg_cyclomatic_complexity": 1.8,
+    "total_input_tokens": 113708,
+    "total_reasoning_tokens": 0,
+    "total_code_output_tokens": 11032,
+    "total_tokens": 124740,
+    "avg_tokens_per_task": 4989.6,
+    "effective_tokens_per_solved": 13860.0,
+    "total_cost_usd": 0.0,
+    "solved_by_tier": {
+      "vllm/chamfer-qwen2.5-coder-14b-mixed34": 9
+    },
+    "total_wall_secs": 3753.5,
+    "samples": [
+      {
+        "task_id": "BigCodeBench/13",
+        "pass_at_1": true,
+        "pass_at_2": true,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 26,
+          "max_cc": 6,
+          "ruff_warnings": 3
+        },
+        "input_tokens": 1530,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 325,
+        "total_tokens": 1855,
+        "elapsed_ms": 79630,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen2.5-coder-14b-mixed34"
+      },
+      {
+        "task_id": "BigCodeBench/15",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 5,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 7339,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 669,
+        "total_tokens": 8008,
+        "elapsed_ms": 158441,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen2.5-coder-14b-mixed34"
+      },
+      {
+        "task_id": "BigCodeBench/17",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 5,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 4477,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 238,
+        "total_tokens": 4715,
+        "elapsed_ms": 81342,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen2.5-coder-14b-mixed34"
+      },
+      {
+        "task_id": "BigCodeBench/19",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 5,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 5534,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 309,
+        "total_tokens": 5843,
+        "elapsed_ms": 105024,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen2.5-coder-14b-mixed34"
+      },
+      {
+        "task_id": "BigCodeBench/34",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 5,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 2919,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 364,
+        "total_tokens": 3283,
+        "elapsed_ms": 62609,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen2.5-coder-14b-mixed34"
+      },
+      {
+        "task_id": "BigCodeBench/37",
+        "pass_at_1": true,
+        "pass_at_2": true,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 21,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 1538,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 239,
+        "total_tokens": 1777,
+        "elapsed_ms": 84968,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen2.5-coder-14b-mixed34"
+      },
+      {
+        "task_id": "BigCodeBench/82",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 13,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 9231,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 1015,
+        "total_tokens": 10246,
+        "elapsed_ms": 238529,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen2.5-coder-14b-mixed34"
+      },
+      {
+        "task_id": "BigCodeBench/89",
+        "pass_at_1": true,
+        "pass_at_2": true,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 21,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 1188,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 305,
+        "total_tokens": 1493,
+        "elapsed_ms": 68478,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen2.5-coder-14b-mixed34"
+      },
+      {
+        "task_id": "BigCodeBench/92",
+        "pass_at_1": true,
+        "pass_at_2": true,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 20,
+          "max_cc": 4,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 996,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 249,
+        "total_tokens": 1245,
+        "elapsed_ms": 62232,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen2.5-coder-14b-mixed34"
+      },
+      {
+        "task_id": "BigCodeBench/93",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 6,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 6370,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 336,
+        "total_tokens": 6706,
+        "elapsed_ms": 372441,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen2.5-coder-14b-mixed34"
+      },
+      {
+        "task_id": "BigCodeBench/99",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 13,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 884,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 188,
+        "total_tokens": 1072,
+        "elapsed_ms": 66439,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen2.5-coder-14b-mixed34"
+      },
+      {
+        "task_id": "BigCodeBench/100",
+        "pass_at_1": true,
+        "pass_at_2": true,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 24,
+          "max_cc": 3,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 1133,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 290,
+        "total_tokens": 1423,
+        "elapsed_ms": 97522,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen2.5-coder-14b-mixed34"
+      },
+      {
+        "task_id": "BigCodeBench/101",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 6,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 17079,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 765,
+        "total_tokens": 17844,
+        "elapsed_ms": 383146,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen2.5-coder-14b-mixed34"
+      },
+      {
+        "task_id": "BigCodeBench/108",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 5,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 11227,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 966,
+        "total_tokens": 12193,
+        "elapsed_ms": 318017,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen2.5-coder-14b-mixed34"
+      },
+      {
+        "task_id": "BigCodeBench/120",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 5,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 0,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 0,
+        "total_tokens": 0,
+        "elapsed_ms": 420031,
+        "cost_usd": 0.0,
+        "winning_model": ""
+      },
+      {
+        "task_id": "BigCodeBench/123",
+        "pass_at_1": true,
+        "pass_at_2": true,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 15,
+          "max_cc": 3,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 1241,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 241,
+        "total_tokens": 1482,
+        "elapsed_ms": 150722,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen2.5-coder-14b-mixed34"
+      },
+      {
+        "task_id": "BigCodeBench/124",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 5,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 6158,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 853,
+        "total_tokens": 7011,
+        "elapsed_ms": 180558,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen2.5-coder-14b-mixed34"
+      },
+      {
+        "task_id": "BigCodeBench/129",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 5,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 7574,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 792,
+        "total_tokens": 8366,
+        "elapsed_ms": 174227,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen2.5-coder-14b-mixed34"
+      },
+      {
+        "task_id": "BigCodeBench/139",
+        "pass_at_1": true,
+        "pass_at_2": true,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 18,
+          "max_cc": 5,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 1136,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 157,
+        "total_tokens": 1293,
+        "elapsed_ms": 56752,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen2.5-coder-14b-mixed34"
+      },
+      {
+        "task_id": "BigCodeBench/147",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 5,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 4811,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 441,
+        "total_tokens": 5252,
+        "elapsed_ms": 96540,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen2.5-coder-14b-mixed34"
+      },
+      {
+        "task_id": "BigCodeBench/161",
+        "pass_at_1": true,
+        "pass_at_2": true,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 26,
+          "max_cc": 5,
+          "ruff_warnings": 1
+        },
+        "input_tokens": 1256,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 252,
+        "total_tokens": 1508,
+        "elapsed_ms": 49325,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen2.5-coder-14b-mixed34"
+      },
+      {
+        "task_id": "BigCodeBench/162",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 5,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 5513,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 280,
+        "total_tokens": 5793,
+        "elapsed_ms": 110852,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen2.5-coder-14b-mixed34"
+      },
+      {
+        "task_id": "BigCodeBench/177",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 5,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 6481,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 695,
+        "total_tokens": 7176,
+        "elapsed_ms": 142451,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen2.5-coder-14b-mixed34"
+      },
+      {
+        "task_id": "BigCodeBench/184",
+        "pass_at_1": true,
+        "pass_at_2": true,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 25,
+          "max_cc": 1,
+          "ruff_warnings": 0
+        },
+        "input_tokens": 2002,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 557,
+        "total_tokens": 2559,
+        "elapsed_ms": 83979,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen2.5-coder-14b-mixed34"
+      },
+      {
+        "task_id": "BigCodeBench/187",
+        "pass_at_1": false,
+        "pass_at_2": false,
+        "quality": {
+          "syntax_valid": true,
+          "loc": 5,
+          "max_cc": 1,
+          "ruff_warnings": 2
+        },
+        "input_tokens": 6091,
+        "reasoning_tokens": 0,
+        "code_output_tokens": 506,
+        "total_tokens": 6597,
+        "elapsed_ms": 109242,
+        "cost_usd": 0.0,
+        "winning_model": "vllm/chamfer-qwen2.5-coder-14b-mixed34"
+      }
+    ]
+  },
+  "chamfer_ab_slice": {
+    "arm": "Chamfer (vllm/chamfer-qwen2.5-coder-14b-mixed34, matched 0-task A/B)",
+    "tasks": 0,
+    "pass_at_1_count": 0,
+    "pass_at_1_pct": 0.0,
+    "pass_at_2_count": 0,
+    "pass_at_2_pct": 0.0,
+    "lint_clean_solved": 0,
+    "total_ruff_warnings": 0,
+    "avg_cyclomatic_complexity": 0.0,
+    "total_input_tokens": 0,
+    "total_reasoning_tokens": 0,
+    "total_code_output_tokens": 0,
+    "total_tokens": 0,
+    "avg_tokens_per_task": 0.0,
+    "effective_tokens_per_solved": 0.0,
+    "total_cost_usd": 0,
+    "solved_by_tier": {},
+    "total_wall_secs": 0.0,
+    "samples": []
+  },
+  "raw_ollama_ab_slice": {
+    "arm": "Raw Ollama (vllm/chamfer-qwen2.5-coder-14b-mixed34, 0-task A/B)",
+    "tasks": 0,
+    "pass_at_1_count": 0,
+    "pass_at_1_pct": 0.0,
+    "pass_at_2_count": 0,
+    "pass_at_2_pct": 0.0,
+    "lint_clean_solved": 0,
+    "total_ruff_warnings": 0,
+    "avg_cyclomatic_complexity": 0.0,
+    "total_input_tokens": 0,
+    "total_reasoning_tokens": 0,
+    "total_code_output_tokens": 0,
+    "total_tokens": 0,
+    "avg_tokens_per_task": 0.0,
+    "effective_tokens_per_solved": 0.0,
+    "total_cost_usd": 0,
+    "solved_by_tier": {},
+    "total_wall_secs": 0.0,
+    "samples": []
+  }
+}

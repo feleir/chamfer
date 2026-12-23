@@ -3,10 +3,12 @@ pub mod syntax;
 
 pub use formats::{
     AppliedPatchSet, ContextProbeSpec, DiffLine, FileEditOperation, UnifiedPatchHunk,
-    apply_operation_to_buffer, commit_patch_set_to_disk, parse_anchored_udiff,
-    parse_context_probe_directives, parse_edits, parse_need_context_directives,
-    parse_search_replace, parse_unified_diff_hunks, parse_whole_file, stage_operations_on_worktree,
-    stage_selected_unified_hunks, system_contract_for, system_contract_for_turn,
+    apply_operation_to_buffer, commit_patch_set_to_disk, has_unclosed_edit_block,
+    parse_anchored_udiff, parse_context_probe_directives, parse_edits,
+    parse_need_context_directives, parse_search_replace, parse_unified_diff_hunks,
+    parse_whole_file, salvage_completed_whole_files, stage_operations_on_worktree,
+    stage_selected_unified_hunks, stitch_continuation_chunk, system_contract_for,
+    system_contract_for_turn,
 };
 pub use syntax::{
     AstFunctionSpan, StaticCodeMetrics, SyntaxDiagnostic, ast_normalized_fingerprint,

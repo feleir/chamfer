@@ -108,8 +108,9 @@ impl LlmProvider for OpenAiCompatProvider {
         let code_max = req.max_output_tokens.unwrap_or(2048);
         let total_max = if self.provider_label == "vllm" {
             // CRITICAL: `vllm-mlx` `max_tokens` counts `thinking_tokens + code_tokens` combined.
-            // Add `think_budget` on top of `code_max` so reasoning turns never starve code output!
-            code_max.min(2560).saturating_add(think_budget).min(4096)
+            // Add `think_budget` on top of `code_max` (up to 8192 code + think_budget) so large multi-file
+            // or full-webapp generations never get artificially choked at 2560 tokens!
+            code_max.min(8192).saturating_add(think_budget).min(12288)
         } else {
             code_max
         };

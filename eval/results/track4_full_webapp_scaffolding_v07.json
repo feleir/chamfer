@@ -1,0 +1,41 @@
+{
+  "benchmark": "track4_full_webapp_scaffolding_v07",
+  "model": "vllm/chamfer-qwen2.5-coder-7b-v1",
+  "speculative_gemm": true,
+  "elapsed_sec": 42.86,
+  "files_created_count": 4,
+  "files": [
+    {
+      "path": "src/data/categories.ts",
+      "bytes": 359,
+      "lines": 23,
+      "js_node_check_ok": null,
+      "tail_line": "];"
+    },
+    {
+      "path": "src/data/products.ts",
+      "bytes": 762,
+      "lines": 39,
+      "js_node_check_ok": null,
+      "tail_line": "}"
+    },
+    {
+      "path": "src/logic/cart.ts",
+      "bytes": 699,
+      "lines": 29,
+      "js_node_check_ok": null,
+      "tail_line": "}"
+    },
+    {
+      "path": "src/logic/coupons.ts",
+      "bytes": 504,
+      "lines": 13,
+      "js_node_check_ok": null,
+      "tail_line": "}"
+    }
+  ],
+  "zero_unclosed_fences_or_markers": true,
+  "all_js_syntax_valid": true,
+  "exec_mode": null,
+  "subagent_count": 0
+}

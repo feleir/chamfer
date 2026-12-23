@@ -3,7 +3,8 @@ pub mod lora;
 pub use lora::{
     LoraPassOutcome, LoraTrainingPair, MIN_AUTO_LORA_CONTRASTIVE_PAIRS, MIN_AUTO_LORA_EPISODES,
     export_verifiable_training_dataset, find_mlx_python_binary, fuse_text_only_mlx_checkpoint,
-    is_idle_ac_safe_for_background_lora, run_mlx_lora_post_training_pass,
+    is_idle_ac_safe_for_background_lora, quantize_mixed_mlx_checkpoint,
+    run_mlx_lora_post_training_pass,
 };
 
 use anyhow::Result;
@@ -121,6 +122,7 @@ pub async fn run_dream_cycle(
             16,
             160,
             false,
+            None,
             None,
             None,
         )

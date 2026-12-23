@@ -433,56 +433,12 @@ pub fn parse_anchored_udiff(
 }
 
 pub fn parse_whole_file(raw: &str, default_file: Option<&str>) -> Result<Vec<FileEditOperation>> {
-    let lines: Vec<&str> = raw.lines().collect();
-    let mut ops = Vec::new();
-    let mut pending_file: Option<String> = None;
-    let mut i = 0usize;
-
-    while i < lines.len() {
-        let line = lines[i];
-        let trimmed = line.trim();
-        // Only accept explicit `FILE:` headers or true path-only lines (not prose sentences ending in `.`)
-        if (trimmed.starts_with("FILE:")
-            || trimmed.starts_with("File:")
-            || (!trimmed.contains(' ') && trimmed.contains('/')))
-            && let Some(p) = clean_candidate_path(line)
-        {
-            pending_file = Some(p);
-        } else if default_file.is_none()
-            && !trimmed.contains(' ')
-            && let Some(p) = clean_candidate_path(line)
-        {
-            pending_file = Some(p);
-        }
-
-        if trimmed.starts_with("```") {
-            if pending_file.is_none() {
-                pending_file =
-                    clean_candidate_path(line).or_else(|| default_file.map(ToString::to_string));
-            }
-            if let Some(file) = pending_file.take() {
-                i += 1;
-                let mut body = Vec::new();
-                while i < lines.len() && !lines[i].trim_start().starts_with("```") {
-                    body.push(lines[i]);
-                    i += 1;
-                }
-                let has_conflict_markers = body.iter().any(|l| {
-                    is_search_open_marker(l) || is_divider_marker(l) || is_replace_close_marker(l)
-                });
-                if !has_conflict_markers {
-                    let mut content = body.join("\n");
-                    if !content.is_empty() && !content.ends_with('\n') {
-                        content.push('\n');
-                    }
-                    ops.push(FileEditOperation::WholeFile {
-                        file_path: file,
-                        content,
-                    });
-                }
-            }
-        }
-        i += 1;
+    let (ops, truncated_file) = salvage_completed_whole_files(raw, default_file);
+    if let Some(unclosed_path) = truncated_file {
+        bail!(
+            "truncated mid-file: unclosed ``` code fence while generating '{unclosed_path}' ({} complete file(s) preceded it)",
+            ops.len()
+        );
     }
 
     // Fallback for single-file tasks where a local model emitted raw unfenced code directly
@@ -505,14 +461,225 @@ pub fn parse_whole_file(raw: &str, default_file: Option<&str>) -> Result<Vec<Fil
         if looks_like_raw_code && !has_conflict_markers {
             let mut content = trimmed_raw.to_string();
             content.push('\n');
-            ops.push(FileEditOperation::WholeFile {
+            return Ok(vec![FileEditOperation::WholeFile {
                 file_path: single.to_string(),
                 content,
-            });
+            }]);
         }
     }
 
     Ok(ops)
+}
+
+/// Extracts all **fully closed** (`FILE: <path>\n```...```) whole-file operations emitted in `raw`,
+/// along with `Some(truncated_file_path)` if the stream hit `max_tokens` mid-file before closing ```` ``` ````
+/// (or ended right after a dangling `FILE: <path>` header).
+pub fn salvage_completed_whole_files(
+    raw: &str,
+    default_file: Option<&str>,
+) -> (Vec<FileEditOperation>, Option<String>) {
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut ops = Vec::new();
+    let mut pending_file: Option<String> = None;
+    let mut pending_was_explicit_header = false;
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if (trimmed.starts_with("FILE:") || trimmed.starts_with("File:"))
+            && let Some(p) = clean_candidate_path(line)
+        {
+            pending_file = Some(p);
+            pending_was_explicit_header = true;
+        } else if !trimmed.contains(' ')
+            && trimmed.contains('/')
+            && let Some(p) = clean_candidate_path(line)
+        {
+            pending_file = Some(p);
+            pending_was_explicit_header = false;
+        } else if default_file.is_none()
+            && !trimmed.contains(' ')
+            && let Some(p) = clean_candidate_path(line)
+        {
+            pending_file = Some(p);
+            pending_was_explicit_header = false;
+        }
+
+        if trimmed.starts_with("```") {
+            if pending_file.is_none() {
+                pending_file =
+                    clean_candidate_path(line).or_else(|| default_file.map(ToString::to_string));
+            }
+            if let Some(file) = pending_file.take() {
+                pending_was_explicit_header = false;
+                i += 1;
+                let mut body = Vec::new();
+                while i < lines.len() && !lines[i].trim_start().starts_with("```") {
+                    body.push(lines[i]);
+                    i += 1;
+                }
+                if i >= lines.len() {
+                    // Stream ended before closing ``` fence — file was truncated mid-stream!
+                    return (ops, Some(file));
+                }
+                let has_conflict_markers = body.iter().any(|l| {
+                    is_search_open_marker(l) || is_divider_marker(l) || is_replace_close_marker(l)
+                });
+                if !has_conflict_markers {
+                    let mut content = body.join("\n");
+                    if !content.is_empty() && !content.ends_with('\n') {
+                        content.push('\n');
+                    }
+                    ops.push(FileEditOperation::WholeFile {
+                        file_path: file,
+                        content,
+                    });
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let dangling = if pending_was_explicit_header {
+        pending_file
+    } else {
+        None
+    };
+    (ops, dangling)
+}
+
+/// Detects when an LLM output stream was cut off mid-file or mid-patch due to output token limits:
+/// - Odd number of ```` ``` ```` code fence lines (an unclosed fenced code block)
+/// - Dangling `FILE: <path>` header at the tail with no fenced body yet
+/// - Unclosed `<<<<<<< SEARCH` block that never reached `>>>>>>> REPLACE`
+pub fn has_unclosed_edit_block(raw: &str) -> bool {
+    let mut fence_open = false;
+    let mut in_search = false;
+    let mut in_replace = false;
+    let mut dangling_explicit_file = false;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if (trimmed.starts_with("FILE:") || trimmed.starts_with("File:"))
+            && !fence_open
+            && clean_candidate_path(line).is_some()
+        {
+            dangling_explicit_file = true;
+        }
+        if line.trim_start().starts_with("```") {
+            fence_open = !fence_open;
+            if fence_open {
+                dangling_explicit_file = false;
+            }
+            continue;
+        }
+        if !fence_open {
+            if is_search_open_marker(line) {
+                in_search = true;
+                in_replace = false;
+                dangling_explicit_file = false;
+            } else if in_search && is_divider_marker(line) {
+                in_search = false;
+                in_replace = true;
+            } else if (in_search || in_replace) && is_replace_close_marker(line) {
+                in_search = false;
+                in_replace = false;
+            }
+        }
+    }
+
+    fence_open || dangling_explicit_file || in_search || in_replace
+}
+
+/// Seamlessly stitches a continuation stream chunk onto a mid-stream-truncated `prefix`:
+/// - Strips redundant re-opened `FILE: <same_path>` + opening ```` ```lang ```` headers if `prefix` was already inside an open fence
+/// - Deduplicates up to 20 overlapping boundary lines if the model echoed the last few lines of `prefix` for continuity
+pub fn stitch_continuation_chunk(prefix: &str, continuation: &str) -> String {
+    if continuation.is_empty() {
+        return prefix.to_string();
+    }
+    let prefix_fence_open = prefix
+        .lines()
+        .filter(|l| l.trim_start().starts_with("```"))
+        .count()
+        % 2
+        == 1;
+
+    let mut cont_slice = continuation;
+    if prefix_fence_open {
+        // Check if the model started the continuation with `[FILE: ...]\n```[lang]\n` instead of raw code lines
+        let c_lines: Vec<&str> = continuation.lines().collect();
+        let mut strip_lines = 0usize;
+        if let Some(first) = c_lines.first().map(|l| l.trim()) {
+            if (first.starts_with("FILE:") || first.starts_with("File:"))
+                && c_lines
+                    .get(1)
+                    .is_some_and(|l2| l2.trim_start().starts_with("```"))
+            {
+                strip_lines = 2;
+            } else if first.starts_with("```") && first.len() > 3 && c_lines.len() > 1 {
+                // Re-opened ` ```html ` or ` ```js ` header (NOT a bare closing ` ``` `!)
+                strip_lines = 1;
+            }
+        }
+        if strip_lines > 0 {
+            let mut byte_off = 0usize;
+            for _ in 0..strip_lines {
+                if let Some(nl) = cont_slice[byte_off..].find('\n') {
+                    byte_off += nl + 1;
+                }
+            }
+            cont_slice = &cont_slice[byte_off..];
+        }
+    }
+
+    // Line-level suffix/prefix overlap deduplication (up to 20 lines) when `prefix` ended on a newline
+    let pref_lines: Vec<&str> = prefix.lines().collect();
+    let cont_lines: Vec<&str> = cont_slice.lines().collect();
+    let max_overlap = pref_lines.len().min(cont_lines.len()).min(20);
+    let mut overlap_k = 0usize;
+    if prefix.ends_with('\n') {
+        for k in (1..=max_overlap).rev() {
+            let p_tail = &pref_lines[pref_lines.len() - k..];
+            let c_head = &cont_lines[..k];
+            let non_trivial = p_tail.iter().any(|l| !l.trim().is_empty());
+            if non_trivial && p_tail == c_head {
+                overlap_k = k;
+                break;
+            }
+        }
+    }
+
+    if overlap_k > 0 {
+        let mut byte_off = 0usize;
+        for _ in 0..overlap_k {
+            if let Some(nl) = cont_slice[byte_off..].find('\n') {
+                byte_off += nl + 1;
+            } else {
+                byte_off = cont_slice.len();
+                break;
+            }
+        }
+        return format!("{prefix}{}", &cont_slice[byte_off..]);
+    }
+
+    // Also handle mid-line suffix/prefix character overlap (up to 120 chars) if `prefix` was cut mid-token/mid-line!
+    if !prefix.ends_with('\n') {
+        let p_last_line = pref_lines.last().copied().unwrap_or("");
+        let c_first_line = cont_lines.first().copied().unwrap_or("");
+        let max_ch = p_last_line.len().min(c_first_line.len()).min(120);
+        for byte_k in (4..=max_ch).rev() {
+            if p_last_line.is_char_boundary(p_last_line.len() - byte_k)
+                && c_first_line.is_char_boundary(byte_k)
+                && p_last_line[p_last_line.len() - byte_k..] == c_first_line[..byte_k]
+            {
+                return format!("{prefix}{}", &cont_slice[byte_k..]);
+            }
+        }
+    }
+
+    format!("{prefix}{cont_slice}")
 }
 
 /// Applies an edit operation to an in-memory string (None if file does not yet exist).

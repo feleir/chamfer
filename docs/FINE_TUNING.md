@@ -1,8 +1,8 @@
-# Chamfer Model Post-Training & Apple Silicon QLoRA + ORPO Guide
+# Chamfer Model Creation, Mixed Quantization, Speculative `GEMM` & QLoRA + ORPO Guide
 
-Chamfer pairs its deterministic Rust harness (`<= 85`-word zero-tool-schema prompts, Tree-sitter + Personalized PageRank `RepoMap`, `< 5 ms` AST probes, and OS kernel-sandboxed unit-test verification) with **purpose-trained local 4-bit coding specialists** and an **offline self-distillation flywheel (`chamfer-dreamd` Pass 4)**.
+Chamfer pairs its deterministic Rust harness (`<= 85`-word zero-tool-schema prompts, Tree-sitter + Personalized PageRank `RepoMap`, `< 5 ms` AST probes, and OS kernel-sandboxed unit-test verification) with **generalizable local model-creation pipelines**—covering **sensitivity-protected `mixed_3_4` quantization (`14B` in `16 GB` RAM)**, **multi-architecture QLoRA + ORPO post-training**, **lossless `GEMV → GEMM` speculative decoding + $O(1)$ LCP prefix caching (`2.01×–2.26×` decode speedup)**, and **offline self-distillation (`chamfer-dreamd` Pass 4)**.
 
-All training code, dataset builders, anchor replay sets, LoRA adapters, and pre-fused 4-bit text-only MLX checkpoints are open-source (`Apache-2.0`) and reproducible on a **single `16 GB` Apple Silicon Mac (`5.57–6.00 GB` peak Metal RAM, `0` swap)** or any external CUDA GPU workstation.
+Every dataset builder, mixed-precision quantizer, multi-architecture QLoRA+ORPO trainer, LoRA fuser, and speculative `GEMM` server works out-of-the-box with **any compatible Hugging Face or local MLX base model** (`Qwen2.5`, `Qwen3`, `Qwen3.5`, `Llama-3.1/3.2/3.3`, `Gemma-3/4`, `Mistral`, `Phi-4`, `StarCoder2`, `DeepSeek-Coder-V2`) on a **single `16 GB` Apple Silicon Mac (`0` swap)** or any external CUDA GPU workstation.
 
 ---
 
@@ -10,32 +10,35 @@ All training code, dataset builders, anchor replay sets, LoRA adapters, and pre-
 
 | Artifact | Hugging Face Repository | Size | Role & When to Use |
 | :--- | :--- | :---: | :--- |
-| **Dual-Mode `<think>` Fused 4-Bit Model** *(Recommended Default)* | [`Feleir/chamfer-qwen3.5-4b-reasoner-v1`](https://huggingface.co/Feleir/chamfer-qwen3.5-4b-reasoner-v1) | `2.21 GB` | Vision-stripped (`-645 MB`, `Model route: LLM`) 4-bit MLX checkpoint with `reasoner-lora` fused in (`0 ms` adapter overhead). Fast zero-think Turn-0 `SEARCH/REPLACE` edits + `<think>` Turn-1 compiler/UT repair (**`40.0%` `BigCodeBench-Hard`**, **`+33.3%` Dream A/B**, **`83.3%` Polyglot / `48.0%` BCB-Hard / `33.3%` SWE-bench** as Tier-0 of `--routing-policy hybrid`). |
-| **Zero-Think Turn-0 Patch Fused 4-Bit Model** | [`Feleir/chamfer-qwen3.5-4b-patch-v1`](https://huggingface.co/Feleir/chamfer-qwen3.5-4b-patch-v1) | `2.21 GB` | Vision-stripped 4-bit MLX checkpoint optimized strictly for ultra-fast, zero-thinking Turn-0 `SEARCH/REPLACE` edits (**`-25.6%` faster Turn-0 wall time**, **`16.7%` standalone `4B` Aider Polyglot**). Pair with a larger Turn-1 reasoner in `--cascade`. |
-| **Dual-Mode `<think>` LoRA Adapter** | [`Feleir/chamfer-qwen3.5-4b-reasoner-lora`](https://huggingface.co/Feleir/chamfer-qwen3.5-4b-reasoner-lora) | `37.7 MB` | `bf16` rank-16 top-12-layer MLX QLoRA+ORPO adapter over `mlx-community/Qwen3.5-4B-MLX-4bit` (`0.5414 → 0.1320` ORPO loss [`-75.6%`], `0.00000` anchor KL drift). |
-| **Zero-Think Patch LoRA Adapter** | [`Feleir/chamfer-qwen3.5-4b-patch-lora`](https://huggingface.co/Feleir/chamfer-qwen3.5-4b-patch-lora) | `37.7 MB` | `bf16` rank-16 top-12-layer MLX QLoRA+ORPO adapter over `mlx-community/Qwen3.5-4B-MLX-4bit` (`0.2321 → 0.1444` ORPO loss [`-37.8%`], `0.00000` anchor KL drift). |
-| **Verified Contrastive SFT + ORPO Dataset** | [`datasets/Feleir/chamfer-code-patch-orpo`](https://huggingface.co/datasets/Feleir/chamfer-code-patch-orpo) | `180` pairs + `24` anchors | `chamfer_reasoner_orpo_v2.jsonl`, `chamfer_patch_orpo_v1.jsonl`, and `lora_anchor_replay.jsonl` — `100%` `rustc --test` / `unittest` verified with **`0` benchmark leakage**. |
+| **`14.7B` `mixed_3_4` Sensitivity-Quantized Coder** *(Highest Local Single-Model Capacity on `16 GB`)* | [`Feleir/chamfer-qwen2.5-coder-14b-mixed34`](https://huggingface.co/Feleir/chamfer-qwen2.5-coder-14b-mixed34) | `6.41 GiB` | Sensitivity-protected `mixed_3_4` (`group_size=64`) 14.7B coder running in **`7.24 GB` Metal RAM** co-resident with its `0.5B` speculative drafter (**`20.3–23.4 tok/s` [`2.01×–2.26×` speedup]**, `0` OOM up to `11.3k` tok; **`16.7%` first-shot `Aider Polyglot`**, **`36.0%` `BigCodeBench-Hard` in `-28.6%` fewer tokens**, **`48.0%` [`12/25`] `$0` local union with `7B-v1`**). |
+| **`7.6B` Self-Architect QLoRA+ORPO Specialist** *(Best Local Safe-Rust & `35.3 tok/s` Speed)* | [`Feleir/chamfer-qwen2.5-coder-7b-v1`](https://huggingface.co/Feleir/chamfer-qwen2.5-coder-7b-v1) | `3.99 GiB` | Fused 4-bit code-native `7.6B` specialist (`0 ms` LoRA overhead). Decodes at **`35.3–40.6 tok/s` (`2.04×–2.26×` speedup)** in `4.72 GB` Metal RAM with `--speculative`; **doubled `CRUST-Bench` `libbeaufort` unit-tested module solves (`1/4 → 2/4`)**, **`36.0%` `BigCodeBench-Hard` (`8/9` Ruff-clean)**, and generated a **4-module TypeScript shop webapp in `42.9s` (`0` mid-file truncations)**. |
+| **`7.6B` Self-Architect LoRA Adapter** | [`Feleir/chamfer-qwen2.5-coder-7b-lora`](https://huggingface.co/Feleir/chamfer-qwen2.5-coder-7b-lora) | `19.6 MB` | `bf16` rank-8 top-12-layer MLX QLoRA+ORPO adapter over `mlx-community/Qwen2.5-Coder-7B-Instruct-4bit` (`0.6784 → 0.1382` ORPO loss [`-79.6%`], `0.00000` anchor KL drift, `7.62 GB` peak training RAM). |
+| **Dual-Mode `<think>` Fused `4B` Model** *(Lightest `2.21 GB` Tier-0 Reasoner)* | [`Feleir/chamfer-qwen3.5-4b-reasoner-v1`](https://huggingface.co/Feleir/chamfer-qwen3.5-4b-reasoner-v1) | `2.21 GB` | Vision-stripped (`-645 MB`, `Model route: LLM`) 4-bit MLX checkpoint with `reasoner-lora` fused in (`0 ms` adapter overhead). **`40.0%` `BigCodeBench-Hard`**, **`+33.3%` Dream A/B**, **`83.3%` Polyglot / `48.0%` BCB-Hard / `33.3%` SWE-bench** as Tier-0 of `--routing-policy hybrid`. |
+| **Zero-Think Turn-0 Patch Fused `4B` Model** | [`Feleir/chamfer-qwen3.5-4b-patch-v1`](https://huggingface.co/Feleir/chamfer-qwen3.5-4b-patch-v1) | `2.21 GB` | Vision-stripped 4-bit MLX checkpoint optimized strictly for ultra-fast, zero-thinking Turn-0 `SEARCH/REPLACE` edits (**`-25.6%` faster Turn-0 wall time**, **`16.7%` standalone `4B` Aider Polyglot**). |
+| **Dual-Mode `<think>` `4B` LoRA Adapter** | [`Feleir/chamfer-qwen3.5-4b-reasoner-lora`](https://huggingface.co/Feleir/chamfer-qwen3.5-4b-reasoner-lora) | `37.7 MB` | `bf16` rank-16 top-12-layer MLX QLoRA+ORPO adapter over `mlx-community/Qwen3.5-4B-MLX-4bit` (`0.5414 → 0.1320` ORPO loss [`-75.6%`], `0.00000` anchor KL drift). |
+| **Zero-Think Patch `4B` LoRA Adapter** | [`Feleir/chamfer-qwen3.5-4b-patch-lora`](https://huggingface.co/Feleir/chamfer-qwen3.5-4b-patch-lora) | `37.7 MB` | `bf16` rank-16 top-12-layer MLX QLoRA+ORPO adapter over `mlx-community/Qwen3.5-4B-MLX-4bit` (`0.2321 → 0.1444` ORPO loss [`-37.8%`], `0.00000` anchor KL drift). |
+| **Verified Contrastive SFT + ORPO Dataset (`v1`–`v3`)** | [`datasets/Feleir/chamfer-code-patch-orpo`](https://huggingface.co/datasets/Feleir/chamfer-code-patch-orpo) | `180` pairs × `3` variants + `24` anchors | `chamfer_coder7b_architect_orpo_v3.jsonl` (`TARGET/CAUSE/CHANGE` Self-Architect blueprints), `chamfer_reasoner_orpo_v2.jsonl`, `chamfer_patch_orpo_v1.jsonl`, and `lora_anchor_replay.jsonl` — `100%` `rustc --test` / `unittest` verified with **`0` benchmark leakage**. |
 
 ### Quickstart: Running Published Models in Chamfer
 
-Chamfer automatically resolves short aliases (`vllm/chamfer-qwen3.5-4b-reasoner-v1` and `vllm/chamfer-qwen3.5-4b-patch-v1`) to a local `~/.cache/chamfer/fused/` directory if present, or pulls directly from `Feleir/...` on Hugging Face Hub on first launch:
+Chamfer automatically resolves short aliases (`chamfer-qwen2.5-coder-7b-v1`, `chamfer-qwen2.5-coder-14b-mixed34`, `chamfer-qwen3.5-4b-reasoner-v1`, `chamfer-qwen3.5-4b-patch-v1`)—or **any custom model you save under `~/.cache/chamfer/fused/<your-alias>`**—locally if present, or downloads directly from `Feleir/...` on Hugging Face Hub:
 
 ```bash
-# 1. Pure local ($0.00, ~3.6 GB active Metal RAM including 8-bit KV cache + bge-small embedder)
-chamfer --model vllm/chamfer-qwen3.5-4b-reasoner-v1
-# (Equivalent explicit Hugging Face repo ID):
-chamfer --model vllm/Feleir/chamfer-qwen3.5-4b-reasoner-v1
+# 1. Fast 7.6B Self-Architect specialist at 35.3–40.6 tok/s (2.04x GEMV->GEMM speculative decoding, 4.72 GB Metal RAM)
+chamfer vllm start chamfer-qwen2.5-coder-7b-v1 --speculative
+chamfer --model vllm/chamfer-qwen2.5-coder-7b-v1
 
-# 2. Verification-Gated Hybrid Routing ($0.00 Turn 0 locally -> bursts to cloud ONLY on UT failure)
+# 2. 14.7B mixed_3_4 specialist on a 16 GB Mac at 20.3–23.4 tok/s (7.24 GB Metal RAM, faster than stock 7B GEMV!)
+chamfer vllm start chamfer-qwen2.5-coder-14b-mixed34 --speculative
+chamfer --model vllm/chamfer-qwen2.5-coder-14b-mixed34
+
+# 3. Lightest 2.21 GB Qwen3.5-4B reasoner (~3.6 GB active Metal RAM with Q8 KV cache + bge-small embedder)
+chamfer --model vllm/chamfer-qwen3.5-4b-reasoner-v1
+
+# 4. Verification-Gated Hybrid Routing ($0.00 Turn 0 locally -> bursts to cloud ONLY on UT failure)
 chamfer --routing-policy hybrid \
   --hybrid-model gemini/gemini-3.1-flash-lite \
   --model vllm/chamfer-qwen3.5-4b-reasoner-v1
-
-# 3. Direct standalone OpenAI-compatible server via vllm-mlx
-vllm-mlx serve Feleir/chamfer-qwen3.5-4b-reasoner-v1 \
-  --continuous-batching --enable-prefix-cache \
-  --kv-cache-quantization --kv-cache-quantization-bits 8 \
-  --reasoning-parser qwen3
 ```
 
 ---
@@ -199,18 +202,90 @@ chamfer --model vllm/<your-custom-model-name>
 
 ---
 
-## 6. Packaging & Publishing Your Own Adapters to Hugging Face Hub
+## 6. Using Chamfer's Model-Creation Pipelines with *Any* Other Model
+
+Every mechanism used to build Chamfer's `4B`, `7B`, and `14B` models is fully parameterized and architecture-agnostic so you can create, quantize, fine-tune, fuse, speculatively serve, and evaluate **any** other open-weights model (`Llama-3.1/3.2/3.3`, `Qwen2.5/3/3.5`, `Gemma-3/4`, `Mistral`, `Phi-4`, `StarCoder2`, `DeepSeek-Coder-V2`, etc.).
+
+### 6.1 Universal Multi-Architecture QLoRA + ORPO Fine-Tuning (`chamfer dream train-lora`)
+`discover_lora_target_keys()` in [chamfer_mlx_tuner.py](file:///Users/feleir/workspace/harness/presets/chamfer_mlx_tuner.py) dynamically inspects the loaded model's layers to attach LoRA adapters to every safe attention & FFN projection (`q/k/v/o_proj`, `qkv_proj`, `c_attn/c_proj/c_fc`, `gate/up/down_proj`, `gate_up_proj`, `q_a/q_b/kv_b_proj`, `switch_mlp`, `linear_attn.{in_proj_z,out_proj}`) while automatically freezing recurrent SSM scan gates (`conv1d`, `in_proj_a/b/qkv`) and scalar MoE router gates (`gate`).
 
 ```bash
-# 1. Generate a standardized Apache-2.0 README.md model card inside your adapter directory
-~/.local/share/uv/tools/vllm-mlx/bin/python presets/chamfer_mlx_tuner.py package-tier-a \
-  --base-model mlx-community/Qwen3.5-4B-MLX-4bit \
-  --adapter-dir ~/.cache/chamfer/adapters/chamfer-qwen3.5-4b-reasoner-lora \
-  --repo-id <your-hf-username>/chamfer-qwen3.5-4b-reasoner-lora
+# Step A: Build any of the 3 compiler/UT-verified ORPO dataset variants (or bring your own JSONL!)
+python3 eval/build_chamfer_ft_dataset.py --with-architect-blueprints --out /tmp/chamfer_architect_orpo.jsonl
+# (Alternative: export directly from your own repository's verified coding episodes):
+chamfer dream export-dataset --out /tmp/my_repo_orpo.jsonl
 
-# 2. Authenticate once (token stays in ~/.cache/huggingface/token, outside Git) and upload
+# Step B: Train, verify KL/Frobenius trust-region gates, and fuse ANY base model in one CLI command!
+# Example 1: Llama 3.2 / 3.1, Gemma 4, Mistral, Qwen3, or Phi-4
+chamfer dream train-lora \
+  --model mlx-community/Llama-3.1-8B-Instruct-4bit \
+  --dataset /tmp/chamfer_architect_orpo.jsonl \
+  --rank 8 --layers 12 --iters 180 \
+  --alias my-llama31-8b-chamfer-v1
+
+# Run your newly created model immediately (also auto-listed in `chamfer vllm list` and TUI `/model`!):
+chamfer --model vllm/my-llama31-8b-chamfer-v1
+```
+
+*(For full hyperparameter control—including `--lr`, `--orpo-lambda`, `--scale`, `--max-seq-len`, `--epochs`, or custom `--lora-keys qkv_proj,o_proj,gate_up_proj,down_proj`—invoke `presets/chamfer_mlx_tuner.py train` followed by `presets/chamfer_mlx_tuner.py fuse --architect-blueprints` directly.)*
+
+### 6.2 Fitting `14B–32B` Models into Smaller Unified Memory via Streaming `mixed_3_4` Quantization
+`chamfer vllm quantize-mixed` streams layer-by-layer (`<= 8.35 GB` peak RAM for `14.7B`, dequantizing at most one layer at a time) from **either** a 4-bit MLX checkpoint or an unquantized BF16/FP16 Hugging Face checkpoint—protecting high-sensitivity boundary blocks, `mlp.down_proj`, `v_proj`/`o_proj`, and `embed_tokens`/`lm_head` at 4–6 bits while packing tolerant interior matrices to 3 bits:
+
+```bash
+# Fit ANY 14B model cleanly below macOS's ~11 GB Metal wired-memory ceiling on a 16 GB Mac (~18s):
+chamfer vllm quantize-mixed mlx-community/Qwen2.5-Coder-14B-Instruct-4bit \
+  --recipe mixed_3_4 \
+  --alias my-coder-14b-mixed34
+
+# Works equally on Qwen3-14B, Gemma-3-12B/27B, Phi-4-14B, or 32B models on 24–32 GB Macs:
+chamfer vllm quantize-mixed mlx-community/Qwen3-14B-4bit \
+  --recipe mixed_3_4 \
+  --alias my-qwen3-14b-mixed34
+```
+
+### 6.3 Running & Benchmarking Lossless `GEMV → GEMM` Speculative Decoding on Any Model
+Because single-stream `B=1` autoregressive decoding (`y = W x`) has arithmetic intensity `~3.55 FLOPs/byte` (`20×` below Apple M2's `72 FLOPs/byte` Roofline ridge point), verifying `K + 1 = 6` draft tokens in a single batched Metal `GEMM` sweep (`Y = W X`) costs nearly the same latency as 1 token while staying **100% mathematically lossless** (`O(1)` `KVCache.offset` rewind + `O(1)` Longest-Common-Prefix `ReusablePrefixKVCache` across multi-turn edits + universal multi-architecture EOS discovery):
+
+```bash
+# A) With an explicit (or auto-inferred) same-family small neural drafter (2.01x - 2.26x speedup):
+#    Auto-infers: Qwen2.5-Coder -> 0.5B, Qwen2.5 -> 0.5B, Qwen3 -> 0.6B, Llama-3 -> Llama-3.2-1B
+chamfer vllm start my-coder-14b-mixed34 --speculative
+#    Or pair ANY custom target + drafter explicitly:
+chamfer vllm start my-llama31-8b-chamfer-v1 \
+  --speculative \
+  --draft-model mlx-community/Llama-3.2-1B-Instruct-4bit
+
+# B) Zero-VRAM Suffix-Automaton GEMM mode (`0 MB` extra RAM — works on ANY trimmable-KVCache model
+#    even when no small family drafter exists!):
+chamfer vllm start my-custom-model --speculative --draft-model none
+
+# C) Benchmark GEMV vs. Suffix GEMM vs. Neural Draft GEMM vs. Hybrid GEMM on your hardware:
+chamfer vllm bench-speculative my-coder-14b-mixed34 \
+  --draft-model mlx-community/Qwen2.5-Coder-0.5B-Instruct-4bit \
+  --out eval/results/my_speculative_bench.json
+
+# D) Run the native C / ARM64 NEON packed multi-weight single-op matrix multiplication benchmark
+#    (Kronecker polynomial packing, Bit-Plane 64-weight AND+POPCNT, ARM NEON SDOT, T-MAC 4-weight/byte LUT):
+python3 eval/bench_packed_swar_lut_matmul.py
+```
+
+### 6.4 Evaluating & Publishing Your Custom Model
+
+```bash
+# 1. Evaluate your custom model across Chamfer's zero-tamper coding benchmarks:
+CHAMFER_DISABLE_AUTO_DREAM=1 chamfer bench polyglot --model vllm/<your-alias> --languages rust,python --limit-per-lang 3
+CHAMFER_DISABLE_AUTO_DREAM=1 chamfer bench crust --model vllm/<your-alias> --projects leftpad,CircularBuffer,bitset,libbeaufort
+CHAMFER_DISABLE_AUTO_DREAM=1 eval/.venv/bin/python eval/run_bigcodebench_hard.py --model-tag vllm/<your-alias> --limit 25 --ab-limit 0 --use-exec
+
+# 2. Generate a standardized Apache-2.0 README.md model card & upload to Hugging Face Hub:
+~/.local/share/uv/tools/vllm-mlx/bin/python presets/chamfer_mlx_tuner.py package-tier-a \
+  --base-model <source-hf-model> \
+  --adapter-dir <your-adapter-dir> \
+  --repo-id <your-hf-username>/<your-adapter-repo>
+
 ~/.local/share/uv/tools/vllm-mlx/bin/hf auth login
 ~/.local/share/uv/tools/vllm-mlx/bin/hf upload \
-  <your-hf-username>/chamfer-qwen3.5-4b-reasoner-lora \
-  ~/.cache/chamfer/adapters/chamfer-qwen3.5-4b-reasoner-lora .
+  <your-hf-username>/<your-fused-model-repo> \
+  ~/.cache/chamfer/fused/<your-alias> .
 ```

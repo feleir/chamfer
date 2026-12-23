@@ -12,9 +12,13 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+const EMBEDDED_SPECULATIVE_SERVER_PY: &str =
+    include_str!("../../../presets/chamfer_mlx_speculative.py");
+
 pub const DEFAULT_VLLM_MLX_PORT: u16 = 8000;
 pub const DEFAULT_VLLM_MLX_MODEL: &str = "mlx-community/Qwen3.5-4B-MLX-4bit";
 pub const DEFAULT_VLLM_EMBEDDING_MODEL: &str = "mlx-community/bge-small-en-v1.5-4bit";
+pub const DEFAULT_QWEN25_CODER_DRAFT_MODEL: &str = "mlx-community/Qwen2.5-Coder-0.5B-Instruct-4bit";
 
 #[derive(Debug, Clone)]
 pub struct VllmServeOptions {
@@ -590,6 +594,173 @@ impl VllmMlxManager {
         )
     }
 
+    /// Launches Chamfer's lossless Apple Silicon `GEMV -> GEMM` Hybrid Suffix + Neural Draft Speculative Server
+    /// (`presets/chamfer_mlx_speculative.py serve`) on `127.0.0.1:<port>/v1`.
+    pub async fn ensure_speculative_serving_with_progress<F>(
+        &self,
+        raw_model: &str,
+        explicit_draft_model: Option<&str>,
+        detach_daemon: bool,
+        pricing: &PricingRegistry,
+        mut on_progress: F,
+    ) -> Result<VllmMlxServerStatus>
+    where
+        F: FnMut(&str),
+    {
+        let hf_model = normalize_hf_model_id(raw_model);
+        let _boot_guard = self.boot_lock.lock().await;
+        let current = self.status().await;
+        if current.running {
+            let _ = self.stop_server().await;
+        }
+        unload_warm_ollama_models(pricing).await;
+
+        let py_bin = find_mlx_python_for_speculative().context(
+            "MLX Python interpreter not found (`~/.local/share/uv/tools/vllm-mlx/bin/python`). Install with: `uv tool install vllm-mlx`",
+        )?;
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        let cache_dir = PathBuf::from(home).join(".cache/chamfer");
+        std::fs::create_dir_all(&cache_dir)?;
+        let script_path = cache_dir.join("chamfer_mlx_speculative.py");
+        std::fs::write(&script_path, EMBEDDED_SPECULATIVE_SERVER_PY)?;
+
+        let serve_target = if let Some(local_dir) = resolve_local_fused_or_textonly_dir(&hf_model) {
+            local_dir.to_string_lossy().into_owned()
+        } else if let Some(remote) = resolve_remote_hf_alias(&hf_model) {
+            remote.to_string()
+        } else {
+            hf_model.clone()
+        };
+
+        let inferred_draft = match explicit_draft_model.map(str::trim) {
+            Some("none") | Some("off") | Some("") => None,
+            Some(explicit) => Some(explicit.to_string()),
+            None => infer_default_speculative_drafter(&hf_model),
+        };
+
+        let mut args = vec![
+            script_path.to_string_lossy().into_owned(),
+            "serve".to_string(),
+            "--model".to_string(),
+            serve_target,
+            "--served-model-name".to_string(),
+            hf_model.clone(),
+            "--host".to_string(),
+            "127.0.0.1".to_string(),
+            "--port".to_string(),
+            self.port.to_string(),
+        ];
+        if let Some(ref dm) = inferred_draft {
+            args.push("--draft-model".to_string());
+            args.push(dm.clone());
+        }
+
+        let log_path = self.log_file_path();
+        let log_file = std::fs::File::create(&log_path)?;
+        let log_err = log_file.try_clone()?;
+        let mut cmd = Command::new(&py_bin);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(log_err));
+        #[cfg(unix)]
+        if detach_daemon {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let child = cmd.spawn()?;
+        let pid = child.id();
+        let _ = std::fs::write(self.pid_file_path(), format!("{pid}\n"));
+        if !detach_daemon {
+            *self.session_child_pid.lock().unwrap() = Some(pid);
+        }
+        std::thread::spawn(move || {
+            let mut c = child;
+            let _ = c.wait();
+        });
+
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(300);
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let st = self.status().await;
+            if st.running && st.active_models.iter().any(|m| m == &hf_model) {
+                return Ok(st);
+            }
+            if !is_pid_alive(pid) {
+                let tail = read_log_tail(&log_path, 20);
+                bail!("speculative MLX server exited while loading '{hf_model}':\n{tail}");
+            }
+            on_progress(&format!(
+                "Loading speculative GEMM server for '{hf_model}' ({}s)...",
+                started.elapsed().as_secs()
+            ));
+        }
+        bail!(
+            "timed out waiting for speculative MLX server on :{}",
+            self.port
+        )
+    }
+
+    /// Runs Chamfer's `GEMV -> GEMM` Speculative Decoding benchmark (`gemv_baseline`, `suffix_gemm`,
+    /// `draft_gemm`, `hybrid_gemm`) across any target MLX model and optional neural draft model.
+    pub async fn run_speculative_benchmark(
+        &self,
+        raw_model: &str,
+        explicit_draft_model: Option<&str>,
+        out_json: Option<&Path>,
+    ) -> Result<serde_json::Value> {
+        let _ = self.stop_server().await;
+        let hf_model = normalize_hf_model_id(raw_model);
+        let py_bin = find_mlx_python_for_speculative().context(
+            "MLX Python interpreter not found (`~/.local/share/uv/tools/vllm-mlx/bin/python`). Install with: `uv tool install vllm-mlx`",
+        )?;
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        let cache_dir = PathBuf::from(home).join(".cache/chamfer");
+        std::fs::create_dir_all(&cache_dir)?;
+        let script_path = cache_dir.join("chamfer_mlx_speculative.py");
+        std::fs::write(&script_path, EMBEDDED_SPECULATIVE_SERVER_PY)?;
+
+        let serve_target = if let Some(local_dir) = resolve_local_fused_or_textonly_dir(&hf_model) {
+            local_dir.to_string_lossy().into_owned()
+        } else if let Some(remote) = resolve_remote_hf_alias(&hf_model) {
+            remote.to_string()
+        } else {
+            hf_model.clone()
+        };
+
+        let draft = match explicit_draft_model.map(str::trim) {
+            Some("none") | Some("off") | Some("") => String::new(),
+            Some(explicit) => explicit.to_string(),
+            None => infer_default_speculative_drafter(&hf_model).unwrap_or_default(),
+        };
+        let out_target = out_json
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| cache_dir.join("last_speculative_bench.json"));
+
+        let out = std::process::Command::new(&py_bin)
+            .arg(&script_path)
+            .arg("bench")
+            .arg("--model")
+            .arg(&serve_target)
+            .arg("--draft-model")
+            .arg(&draft)
+            .arg("--out")
+            .arg(&out_target)
+            .output()
+            .with_context(|| format!("failed invoking {}", py_bin.display()))?;
+        if !out.status.success() {
+            bail!(
+                "speculative GEMM benchmark failed:\n{}\n{}",
+                String::from_utf8_lossy(&out.stderr),
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+        let raw = std::fs::read_to_string(&out_target)
+            .unwrap_or_else(|_| String::from_utf8_lossy(&out.stdout).into_owned());
+        Ok(serde_json::from_str(&raw).unwrap_or_default())
+    }
+
     /// Stops any managed or user-owned `vllm-mlx` server running on `self.port`.
     pub async fn stop_server(&self) -> Result<bool> {
         let mut target_pids = Vec::new();
@@ -856,7 +1027,30 @@ pub fn resolve_remote_hf_alias(hf_model: &str) -> Option<&'static str> {
         "chamfer-qwen3.5-4b-patch-v1" | "feleir/chamfer-qwen3.5-4b-patch-v1" => {
             Some("Feleir/chamfer-qwen3.5-4b-patch-v1")
         }
+        "chamfer-qwen2.5-coder-7b-v1" | "feleir/chamfer-qwen2.5-coder-7b-v1" => {
+            Some("Feleir/chamfer-qwen2.5-coder-7b-v1")
+        }
+        "chamfer-qwen2.5-coder-14b-mixed34" | "feleir/chamfer-qwen2.5-coder-14b-mixed34" => {
+            Some("Feleir/chamfer-qwen2.5-coder-14b-mixed34")
+        }
         _ => None,
+    }
+}
+
+/// Automatically selects a compatible small neural draft model across model families when `--draft-model`
+/// is not explicitly provided; falls back to `None` (zero-VRAM Suffix-Automaton GEMM) on hybrid SSM or unknown families.
+pub fn infer_default_speculative_drafter(hf_model: &str) -> Option<String> {
+    let low = hf_model.to_ascii_lowercase();
+    if low.contains("qwen2.5-coder") {
+        Some(DEFAULT_QWEN25_CODER_DRAFT_MODEL.to_string())
+    } else if low.contains("qwen2.5") {
+        Some("mlx-community/Qwen2.5-0.5B-Instruct-4bit".to_string())
+    } else if low.contains("qwen3-") && !low.contains("qwen3.5") {
+        Some("mlx-community/Qwen3-0.6B-4bit".to_string())
+    } else if low.contains("llama-3") || low.contains("llama3") {
+        Some("mlx-community/Llama-3.2-1B-Instruct-4bit".to_string())
+    } else {
+        None
     }
 }
 
@@ -981,6 +1175,22 @@ pub fn write_models_config_yaml(
     Ok(path)
 }
 
+fn find_mlx_python_for_speculative() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("CHAMFER_MLX_PYTHON") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let uv_py = PathBuf::from(&home).join(".local/share/uv/tools/vllm-mlx/bin/python");
+        if uv_py.is_file() {
+            return Some(uv_py);
+        }
+    }
+    None
+}
+
 pub fn find_vllm_mlx_binary() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("CHAMFER_VLLM_MLX_BIN") {
         let p = PathBuf::from(explicit);
@@ -1065,13 +1275,21 @@ pub fn discover_mlx_models(custom_hf_hub_dir: Option<&Path>) -> Vec<VllmMlxCandi
                 let p = entry.path();
                 if p.is_dir() && is_valid_mlx_checkpoint_dir(&p) {
                     let bytes = compute_resolved_dir_bytes(&p);
+                    let meta_note = std::fs::read_to_string(p.join("chamfer_model_meta.json"))
+                        .ok()
+                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                        .and_then(|v| {
+                            v.get("summary")
+                                .and_then(|s| s.as_str())
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_else(|| {
+                            "Chamfer custom MLX checkpoint (0ms LoRA/quantized)".into()
+                        });
                     models.push(VllmMlxCandidateModel {
                         hf_id: name,
                         cached_bytes: if bytes > 0 { Some(bytes) } else { None },
-                        recommended_note: Some(
-                            "Chamfer fine-tuned 4-bit text-only MLX checkpoint (0ms LoRA overhead)"
-                                .into(),
-                        ),
+                        recommended_note: Some(meta_note),
                     });
                 }
             }
@@ -1102,8 +1320,20 @@ pub fn discover_mlx_models(custom_hf_hub_dir: Option<&Path>) -> Vec<VllmMlxCandi
             "~7.65 GB · calibrated OptiQ 4/8-bit Qwen 3.5 9B (fits 16GB M-series)",
         ),
         (
+            "Feleir/chamfer-qwen2.5-coder-7b-v1",
+            "~3.99 GiB · Chamfer QLoRA+ORPO Self-Architect 7.6B 4-bit code-native specialist (35.3 tok/s --speculative, 16GB M-series)",
+        ),
+        (
+            "Feleir/chamfer-qwen2.5-coder-14b-mixed34",
+            "~6.41 GiB · Chamfer sensitivity-protected mixed_3_4 14.7B code-native checkpoint (20.3 tok/s --speculative in 7.24GB Metal RAM on 16GB M-series!)",
+        ),
+        (
             "mlx-community/Qwen2.5-Coder-7B-Instruct-4bit",
-            "~4.28 GB · Code-native 7.6B 4-bit dense coder (fits 16GB M-series at ~40 tok/s)",
+            "~4.28 GB · Code-native 7.6B 4-bit dense coder (fits 16GB M-series; supports --speculative GEMM)",
+        ),
+        (
+            "mlx-community/Qwen3-14B-3bit",
+            "~6.03 GB · 14.8B 3-bit dense reasoner/coder fitting 16GB M-series below 11GB Metal limit",
         ),
         (
             "mlx-community/DeepSeek-Coder-V2-Lite-Instruct-4bit-mlx",
@@ -1290,7 +1520,10 @@ fn find_listening_vllm_pids(port: u16) -> Vec<u32> {
                 .ok()
                 .map(|o| {
                     let cmd = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
-                    cmd.contains("vllm-mlx") || cmd.contains("vllm_mlx") || cmd.contains("mlx_lm")
+                    cmd.contains("vllm-mlx")
+                        || cmd.contains("vllm_mlx")
+                        || cmd.contains("mlx_lm")
+                        || cmd.contains("chamfer_mlx_speculative")
                 })
                 .unwrap_or(false)
         })

@@ -1,7 +1,7 @@
 # Chamfer
 
 [![CI](https://github.com/feleir/chamfer/actions/workflows/ci.yml/badge.svg)](https://github.com/feleir/chamfer/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.6.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.7.0-blue.svg)](CHANGELOG.md)
 [![Rust 2024](https://img.shields.io/badge/rust-1.87%2B%20(2024)-orange.svg)](Cargo.toml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](LICENSE-MIT)
 
@@ -74,9 +74,12 @@ chamfer review --staged        # Local-first pre-commit / PR review (with strict
 cd /path/to/your/project
 chamfer
 
-# Manage Apple Silicon `vllm-mlx` (`list`, `start`, `optimize` [-630 MB text-only fusion], `status`, `stop`)
+# Manage Apple Silicon `vllm-mlx` (`list`, `start [--speculative]`, `quantize-mixed`, `bench-speculative`, `optimize`, `status`, `stop`)
 chamfer vllm list
-chamfer vllm start mlx-community/Qwen3.5-4B-MLX-4bit   # Co-serves bge-small-en-v1.5-4bit (~95 MB) by default
+chamfer vllm start chamfer-qwen2.5-coder-7b-v1 --speculative      # 35.3–40.6 tok/s (2.04x GEMV->GEMM, 4.72 GB Metal RAM)
+chamfer vllm start chamfer-qwen2.5-coder-14b-mixed34 --speculative # 14.7B in 7.24 GB Metal RAM at 20.3–23.4 tok/s on 16 GB Macs!
+chamfer vllm quantize-mixed mlx-community/Qwen2.5-Coder-14B-Instruct-4bit --recipe mixed_3_4 --alias my-coder-14b-mixed34
+chamfer vllm bench-speculative chamfer-qwen2.5-coder-7b-v1
 chamfer vllm optimize mlx-community/Qwen3.5-4B-MLX-4bit
 chamfer vllm stop
 
@@ -160,6 +163,7 @@ Because Chamfer averages **~4.8k–12k tokens** and **~1.15 API requests per tas
 See **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** for full methodology, static code-quality scoring (`cargo clippy`, `ruff`, McCabe Cyclomatic Complexity), zero-overfitting fast development validation, multi-model local evaluations (`2.205 GB` text-only `vllm/mlx-community/Qwen3.5-4B-MLX-4bit` + co-served `bge-small-en-v1.5-4bit`, `ollama/qwen3.5:4b → qwen3.5:9b` Speculative Cascade, `ollama/qwen3.5:9b`, Xiaomi `ollama/mimo-v2.6:9b`, Google `ollama/gemma4:e4b`, and Raw Ollama), comparisons against **published leaderboards & SWE-bench harness token studies**, and Chamfer's **`v0.1 → v0.2 → v0.3 → v0.4` benchmark-driven upgrades**:
 
 - **RepoMap + AST Span Slicing (`chamfer bench repomap`):** **`100%` (`4/4`) Top-1 localization** and **`-86.83%` input token reduction** (`3,501` vs. `26,590` naive tokens) across Chamfer's Rust workspace at `0` LLM token cost.
+- **Lossless `GEMV → GEMM` Speculative Decoding (`2.04×`), `14.7B` `mixed_3_4` in `16 GB` RAM, & `7.6B` Self-Architect ORPO (`v0.7.0`, [docs/FINE_TUNING.md](docs/FINE_TUNING.md)):** Pairing co-resident `0.5B` neural drafting + $O(1)$ LCP `ReusablePrefixKVCache` (`chamfer vllm start <model> --speculative`) lifted **`Feleir/chamfer-qwen2.5-coder-7b-v1` (`3.99 GiB`) from `17.35 → 35.32–40.57 tok/s` (`2.04×–2.26×`, `4.72 GB` Metal RAM, `2×` `CRUST-Bench` `libbeaufort` unit-tested module solves)** and ran **`14.7B` `Feleir/chamfer-qwen2.5-coder-14b-mixed34` (`6.41 GiB`) in `7.24 GB` Metal RAM at `20.32–23.43 tok/s` (`2.01×` — faster than stock `7B` `GEMV`, `0` OOMs up to `11.3k` tokens!)**, unlocking **`16.7%` first-shot `Pass@1` on `Aider Polyglot`** and a **`48.0%` (`12/25`) `$0.00` local `7B-v1 + 14B-mixed34` union (`52.0%–60.0%` with `4B`) on `BigCodeBench-Hard`**—matching Cloud Hybrid accuracy 100% offline. Native ARM64 NEON packed multi-weight single-op matmul kernels (`SDOT` & `T-MAC` 4-weights/byte `TBL` LUT, `eval/bench_packed_swar_lut_matmul.py`) verified **`5.95×–6.46×`** raw projection speedups on Apple M2, and `/plan` + 3-chunk `OUTPUT_WINDOW_CONTINUATION` (`~24k` output tokens) eliminated mid-file truncations on multi-file webapps.
 - **3-Gate Verification-Gated Hybrid & `Architect-Scribe` Routing (`--routing-policy hybrid` / `architect-hybrid`):** Direct Hybrid (`4B-reasoner-v1 → gemini-3.1-flash-lite` on UT failure) reached **`83.3%` (`5/6`, `96.9/100` code quality in `268s`) on `Aider Polyglot`**, **`48.0%` (`12/25`: `58%` of wins solved 100% locally at `$0.00`, `$0.033` total cloud cost) on `BigCodeBench-Hard`**, and **`33.3%` (`2/6` for `$0.031`) on blind `SWE-bench Verified`**, while `Architect-Scribe Hybrid` (`140`-word blueprint → local `Qwen2.5-Coder-7B` Scribe) solved **`rust::alphametics` (`10/10` tests in `226` Architect reasoning tok)**—giving **`100%` (`6/6`) combined Polyglot coverage**.
 - **Decomposed `Localize → Probe → Patch` Micro-Pipeline & Code-Native `7B` (`v0.6.0`):** Joint file+symbol micro-localization and `< 5 ms` pure-Rust `READ_SYMBOL:` / `GREP_SYMBOL:` AST probes **doubled blind `SWE-bench Verified` file localization (`16.7% → 33.3%`)**, while `4.28 GB` `vllm/mlx-community/Qwen2.5-Coder-7B-Instruct-4bit` (`100%` local `$0.00`) resolved **`16.7%` (`1/6`, `sympy-24539` in `285` code tok) on blind `SWE-bench Verified`**, lifted **`CRUST-Bench` compile pass to `25.0%` (`-62.5%` Clippy warnings)**, and achieved **`100%` (`9/9`) Ruff-clean first-shot solutions (`36.0%` `Pass@1`) on `BigCodeBench-Hard`**.
 - **44× Faster On-Device Apple M2 QLoRA + ORPO (`presets/chamfer_mlx_tuner.py`, [docs/FINE_TUNING.md](docs/FINE_TUNING.md)):** Trained and published two benchmark-disjoint compiler/UT-verified `Qwen3.5-4B` specialists (`Apache-2.0` on Hugging Face Hub: [`Feleir/chamfer-qwen3.5-4b-reasoner-v1`](https://huggingface.co/Feleir/chamfer-qwen3.5-4b-reasoner-v1), [`Feleir/chamfer-qwen3.5-4b-patch-v1`](https://huggingface.co/Feleir/chamfer-qwen3.5-4b-patch-v1), [`Feleir/chamfer-qwen3.5-4b-reasoner-lora`](https://huggingface.co/Feleir/chamfer-qwen3.5-4b-reasoner-lora), [`Feleir/chamfer-qwen3.5-4b-patch-lora`](https://huggingface.co/Feleir/chamfer-qwen3.5-4b-patch-lora), and [`datasets/Feleir/chamfer-code-patch-orpo`](https://huggingface.co/datasets/Feleir/chamfer-code-patch-orpo)) locally in **`5.57–6.00 GB` peak Metal RAM (`0` swap, `0.0` anchor KL forgetting)**: zero-think `patch-v1` unlocked `4B`'s first `Aider Polyglot` solve (`0% → 16.7%`, `-25.6%` faster), while `<think>`-preserved `reasoner-v1` recovered **`+16.0 pts` on `BigCodeBench-Hard` (`24% → 40%`)** and **`+33.3 pts` on Offline Dreaming A/B (`0% → 33.3%` first-shot)**.
@@ -190,11 +194,11 @@ chmod +x eval/lm_eval/run_lm_eval_ab.sh
 ## Documentation & Community
 
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md):** 12-crate workspace architecture, BSP TUI + OS pop-out windows, Tree-sitter PageRank RepoMap, OS kernel sandboxing, and `chamfer-dreamd` NREM/REM consolidation design.
-- **[docs/FINE_TUNING.md](docs/FINE_TUNING.md):** Apple Silicon `GatedDeltaNet` QLoRA + ORPO post-training methodology, Qwen 3.5 `<think>` chat-template masking, published `Feleir/*` Hugging Face checkpoints/adapters/dataset, and step-by-step reproduction guide.
-- **[docs/BENCHMARKS.md](docs/BENCHMARKS.md):** Full `v0.1 → v0.6` benchmark tables, static code quality scoring, and external leaderboard & SWE-bench harness token comparisons.
+- **[docs/FINE_TUNING.md](docs/FINE_TUNING.md):** Generalizable model-creation cookbook (`chamfer vllm quantize-mixed`, multi-architecture QLoRA + ORPO `chamfer dream train-lora`, `GEMV → GEMM` `--speculative` serving/benchmarking across any model family), published `Feleir/*` `4B`/`7B`/`14B` Hugging Face checkpoints/adapters/datasets, and step-by-step reproduction guide.
+- **[docs/BENCHMARKS.md](docs/BENCHMARKS.md):** Full `v0.1 → v0.7` benchmark tables, static code quality scoring, packed NEON matrix-multiply microbenchmarks, and external leaderboard & SWE-bench harness token comparisons.
 - **[CONTRIBUTING.md](CONTRIBUTING.md):** Zero-Prompt-Bloat & Zero-Overfitting engineering invariants, local dev checks, and extension seams.
 - **[SECURITY.md](SECURITY.md):** macOS Seatbelt / Linux Landlock defense-in-depth boundaries and private vulnerability reporting.
-- **[CHANGELOG.md](CHANGELOG.md):** Semantic release history (`v0.1.0` → `v0.6.0`).
+- **[CHANGELOG.md](CHANGELOG.md):** Semantic release history (`v0.1.0` → `v0.7.0`).
 
 ## License
 

@@ -1,4 +1,4 @@
-# Chamfer Empirical Benchmark & Competitive Evaluation Suite (`v0.1` → `v0.6` Validated)
+# Chamfer Empirical Benchmark & Competitive Evaluation Suite (`v0.1` → `v0.7` Validated)
 
 This document details **Chamfer's** modern 2025–2026 multi-horizon evaluation methodology (excluding saturated legacy benchmarks such as `HumanEval`), controlled **`v0.1` → `v0.2` → `v0.3` → `v0.4` harness & local-model stack ablations**, zero-overfitting fast development validation, multi-model local evaluations (**`vllm/mlx-community/Qwen3.5-4B-MLX-4bit` (`2.205 GB` text-only `LLM` route + co-served `bge-small-en-v1.5-4bit`)**, **`ollama/qwen3.5:4b → qwen3.5:9b` Speculative Cascade**, **`ollama/qwen3.5:9b`**, Xiaomi **`ollama/mimo-v2.6:9b`**, Google **`ollama/gemma4:e4b`**, and **Raw Ollama**), and comparisons against **published leaderboards & SWE-bench harness token studies**.
 
@@ -104,9 +104,44 @@ To directly address the `4B` monolithic-turn and parameter-capacity bottlenecks 
 | **Direct Hybrid + Opt A Symbol Localization** (`4B-reasoner-v1 → Flash-Lite`) | `2.21 GB` local Tier 0 | **`83.3%` (`5/6`)** *(**`100%` [`6/6`] union with `architect-hybrid`!**)* | **`48.0%` (`12/25`, `$0.033`)** | **`33.3%` (`2/6`) blind loc (`2×` vs `v0.5`)**, `16.7%–33.3%` resolved | — |
 
 **Key `v0.6.0` Empirical Takeaways:**
-1. **`4.2–4.7 GB` (`7B–9B` 4-bit) Is the True Physical Single-Model Ceiling on `16 GB` Apple Silicon:** `8.84 GB` `16B` Sparse MoEs breach macOS's `~11 GB` `iogpu` wired-memory limit once KV cache + 64-expert prefill activations allocate on `>= 3k`-token prompts, whereas `4.28 GB` `Qwen2.5-Coder-7B-Instruct-4bit` ran every suite with **`0` OOMs**, resolving blind `sympy__sympy-24539` 100% locally at `$0.00` and cutting `CRUST-Bench` Clippy warnings by `-62.5%`.
+1. **`4.2–4.7 GB` (`7B–9B` 4-bit) Is the True Physical Single-Model Ceiling on `16 GB` Apple Silicon *(for uniform 4-bit)*:** `8.84 GB` `16B` Sparse MoEs breach macOS's `~11 GB` `iogpu` wired-memory limit once KV cache + 64-expert prefill activations allocate on `>= 3k`-token prompts, whereas `4.28 GB` `Qwen2.5-Coder-7B-Instruct-4bit` ran every suite with **`0` OOMs**, resolving blind `sympy__sympy-24539` 100% locally at `$0.00` and cutting `CRUST-Bench` Clippy warnings by `-62.5%`.
 2. **Decomposed File+Symbol Micro-Localization + `< 5 ms` Rust AST Probes (`READ_SYMBOL:` / `GREP_SYMBOL:`) Doubled Blind `SWE-bench` Localization (`16.7% → 33.3%`)** across both `4B` and `7B` backbones without adding a single word to the `<= 85`-word system contract.
 3. **`Architect-Blueprint → Local Scribe` Unlocks Algorithmic Tasks Local Models Cannot Plan Alone:** Giving local `Qwen2.5-Coder-7B` a concise `226`-reasoning-token Architect blueprint enabled the local `7B` Scribe to write and pass all **`10/10` unit tests of `rust::alphametics`**, achieving `100%` (`6/6`) combined Polyglot coverage alongside direct `hybrid` routing.
+
+### 2.6 `v0.7.0` Matrix-Multiplication Acceleration, `14.7B` `mixed_3_4` in `16 GB` RAM, `7.6B` Self-Architect ORPO, & Zero-Truncation Greenfield Waves
+
+In `v0.7.0`, we attacked the fundamental physical bottlenecks of local coding AI on `16 GB` Apple Silicon (**memory-bandwidth-bound `B=1` `GEMV` at `~3.55 FLOPs/byte` vs. M2's `72 FLOPs/byte` Roofline ridge point**, the **`11 GB` `iogpu` wired-memory parameter ceiling**, **packed multi-weight single-op integer/LUT matrix multiplication**, and **multi-file greenfield mid-file truncation**):
+
+#### A. Track 1 — Lossless `GEMV → GEMM` Speculative Decoding + $O(1)$ LCP `ReusablePrefixKVCache` (`presets/chamfer_mlx_speculative.py`)
+
+| Target Model (`16 GB` Apple M2) | Co-Resident Drafter | Total Metal RAM | `B=1` `GEMV` Baseline | Zero-VRAM Suffix `GEMM` (`K=12`) | **Neural Draft `GEMM` (`K=5`)** | Accepted Tok / Weight Sweep |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Qwen2.5-Coder-7B-Instruct-4bit` / `7b-v1`** (`3.99 GiB`) | `Qwen2.5-Coder-0.5B-4bit` (`0.27 GiB`) | **`4.721 GB`** | `17.35 tok/s` | `19.24 tok/s` (`1.25×` on W2 Rust) | **`35.32 tok/s` (`2.036×`; peaks `40.57 tok/s` [`2.26×`])** | **`4.35` tok/sweep** (`exact=True`) |
+| **`Feleir/chamfer-qwen2.5-coder-14b-mixed34`** (`6.41 GiB`) | `Qwen2.5-Coder-0.5B-4bit` (`0.27 GiB`) | **`7.242 GB`** | `10.13 tok/s` | `11.18 tok/s` (`1.18×` on W2 Rust) | **`20.32 tok/s` (`2.005×`; peaks `23.43 tok/s` [`2.09×`])** | **`4.39` tok/sweep** (`exact=True`) |
+
+- **Key Result:** `14.7B` `mixed_3_4` + `0.5B` speculative `GEMM` decodes at **`20.32–23.43 tok/s`** inside **`7.24 GB` Metal RAM**—running a **14.7-billion-parameter model faster than stock `7.6B` `B=1` `GEMV` (`17.35 tok/s`)** on a `16 GB` MacBook with `0` OOMs even on `11,292`-token `CRUST-Bench` waves! Adding $O(1)$ pointer-rewound `ReusablePrefixKVCache` (`14,755–17,484` cached tokens/Polyglot run) cut multi-turn prefill wall-clock time by **`~40%–50%`**.
+
+#### B. Native C / ARM64 NEON Packed Multi-Weight Single-Op Matrix Multiplication Microbenchmark (`eval/bench_packed_swar_lut_matmul.py`)
+Benchmarked across a `4096 × 11008` (`45.09M`-parameter) FFN projection on Apple M2 (`exact_algebra_verified = true` against exact integer dot product):
+- **Unpack-to-FP32 Baseline (`dequant → FMA`):** `7.043 ms` (`1.00×`, `180.3 MB` unpacked traffic)
+- **Kronecker Substitution (`4` `int4` weights packed in `u64` polynomial multiply):** `3.617 ms` (**`1.95×`**, `0` unpack)
+- **Bit-Plane `AND + POPCNT` (`64` binary weight bits/op via `vcntq_u8`):** `2.348 ms` (**`3.00×`**, `22.5 MB` @ 4-bit)
+- **ARMv8.4 NEON `SDOT` (`vdotq_s32`, `16` `int8` MACs/instruction on packed `W4A8`):** `1.183 ms` (**`5.95×`**, `22.5 MB`)
+- **`T-MAC` Precomputed Activation LUT (`vqtbl1q_u8`, `4` 2-bit weights/byte × `16` bytes = `64` weights looked up in 1 instruction, `0` multipliers):** **`1.091 ms` (`6.46×` speedup, `11.3 MB`)**
+
+#### C. End-to-End `v0.7.0` Local Coding Benchmark Head-to-Head (`16 GB` Apple M2, `$0.00` 100% Offline)
+
+| Model / Architecture (`v0.7.0`, `$0.00` Offline) | Metal Footprint (+ `0.5B` Drafter) | Decode Speed | `Aider Polyglot` (`6` Py+Rust) | `BigCodeBench-Hard` (`25` Multi-Lib) | `CRUST-Bench` (`4` C → Safe Rust) | Track 4 Full Shop Webapp (`4` TS Modules) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Stock `Qwen2.5-Coder-7B-Instruct-4bit`** *(v0.6 baseline)* | `4.28 GB` | `17.35 tok/s` | `0.0%` (`0/6`) | `36.0%` (`9/25`) · `1.80` CC | `25.0%` compile · **`1/4`** `libbeaufort` UTs · `12` warns | — |
+| **[`Feleir/chamfer-qwen2.5-coder-7b-v1`](https://huggingface.co/Feleir/chamfer-qwen2.5-coder-7b-v1)** *(Track 1 + Track 3 QLoRA+ORPO)* | **`4.72 GB`** (`0` OOM) | **`35.3–40.6 tok/s` (`2.04×`)** | `0.0%` (`3/6` zero-lint, `17.5k` cached tok, `-24.6%` wall time) | **`36.0%` (`9/25` P@1, `8/9` Ruff-clean, `1.84` CC, `0.0` KL forgetting)** | **`25.0%` compile (`CircularBuffer`) · `2/4` (`50%`, `2×`!) `libbeaufort` UTs · `100%` `0 unsafe`** | **`PASS` (`42.9s`, `4` files, `0` mid-file truncations)** |
+| **[`Feleir/chamfer-qwen2.5-coder-14b-mixed34`](https://huggingface.co/Feleir/chamfer-qwen2.5-coder-14b-mixed34)** *(Track 1 + Track 2 `14.7B` `mixed_3_4`)* | **`7.24 GB`** (`0` OOM @ `11.3k` tok!) | **`20.3–23.4 tok/s` (`2.01×`)** | **`16.7%` (`1/6` first-shot `Pass@1` on `affine-cipher`, `94.0/100` qual; `13/20` UTs on `book-store` vs `3/20` on `7B`!)** | **`36.0%` (`9/25` P@1 in `4,990` avg tok — `-28.6%` fewer tokens than `7B`, `1.80` CC; solves `BCB/13, 89, 139`)** | **`100%` `0 unsafe` · `7` total Clippy warns (`-78.1%` vs `4B`)** | Supported (`/plan` + 3-chunk `~24k` continuation) |
+| **`$0.00` Local Specialist Union (`7B-v1 + 14B-mixed34` / `+ 4B`)** | Sequential / Cascade in `16 GB` | `20.3–40.6 tok/s` | **`16.7%` (`33.3%` with local `9B`)** | **`48.0%` (`12/25`, `7B-v1 + 14B-mixed34` — ties Cloud Hybrid at `$0.00`!) · `52.0%–60.0%` (`13–15/25`) with `4B`!** | **`25.0%` compile · `2/4` `libbeaufort` UTs · `7` min warns** | **`PASS` (`0` truncations)** |
+
+**Key `v0.7.0` Scientific Conclusions:**
+1. **`mixed_3_4` Sensitivity Quantization + `0.5B` Speculative `GEMM` Shatters the `16 GB` `7B/9B` Ceiling:** `14.7B` `chamfer-qwen2.5-coder-14b-mixed34` runs `100%` offline on a `16 GB` M2 with `0` OOMs up to `11,292` input tokens, decoding faster than stock `7B` while unlocking first-shot `Aider Polyglot` (`python::affine-cipher`) and `3` additional hard `BigCodeBench-Hard` tasks (`BCB/13`, `BCB/89`, `BCB/139`)—bringing the **`$0.00` local `7B-v1 + 14B-mixed34` union to `48.0%` (`12/25`, matching our `4B → Gemini 3.1 Flash-Lite` cloud hybrid at zero API cost!)** and **`52.0%–60.0%` (`13–15/25`)** alongside `Qwen3.5-4B`!
+2. **Domain Post-Training (`QLoRA + ORPO`) Beats `2×` Raw Parameter Scale on Strict Systems Contracts (`CRUST-Bench`):** While untuned `14.7B` dominated broad specification synthesis (`Aider Polyglot` & `-28.6%` token frugality on `BigCodeBench-Hard`), our `180`-pair compiler-verified `7.6B` ORPO specialist (`chamfer-qwen2.5-coder-7b-v1`) outperformed untuned `14.7B` on C-to-Safe-Rust migration (`CircularBuffer` compile pass + `2/4` `libbeaufort` unit-tested modules vs. `0/4` on untuned `14.7B`). Both techniques compose directly via `chamfer vllm quantize-mixed` + `chamfer dream train-lora` ([FINE_TUNING.md](FINE_TUNING.md)).
+3. **Zero Mid-File Truncation on Full Multi-File Webapps (`Track 4`):** Lifting legacy `2,560`-token output clamps to `8,192` (`12,288` with thinking), rejecting/salvaging unclosed EOF ```` ``` ```` fences, adding 3-chunk overlap-deduplicated `OUTPUT_WINDOW_CONTINUATION` streaming (`~24,576` contiguous code tokens), and adding `/plan <goal>` greenfield wave subagent decomposition generated complete multi-module webapps in `42.9s` with `0` truncated files.
 
 ---
 

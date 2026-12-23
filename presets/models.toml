@@ -146,6 +146,54 @@ input_cost_per_1m_usd = 0.0
 cached_input_cost_per_1m_usd = 0.0
 output_cost_per_1m_usd = 0.0
 
+[models."vllm/chamfer-qwen2.5-coder-7b-v1"]
+provider = "vllm"
+model_name = "chamfer-qwen2.5-coder-7b-v1"
+preferred_edit_format = "search_replace"
+default_num_ctx = 16384
+temperature = 0.05
+supports_thinking = true
+default_thinking = false
+input_cost_per_1m_usd = 0.0
+cached_input_cost_per_1m_usd = 0.0
+output_cost_per_1m_usd = 0.0
+
+[models."vllm/Feleir/chamfer-qwen2.5-coder-7b-v1"]
+provider = "vllm"
+model_name = "Feleir/chamfer-qwen2.5-coder-7b-v1"
+preferred_edit_format = "search_replace"
+default_num_ctx = 16384
+temperature = 0.05
+supports_thinking = true
+default_thinking = false
+input_cost_per_1m_usd = 0.0
+cached_input_cost_per_1m_usd = 0.0
+output_cost_per_1m_usd = 0.0
+
+[models."vllm/chamfer-qwen2.5-coder-14b-mixed34"]
+provider = "vllm"
+model_name = "chamfer-qwen2.5-coder-14b-mixed34"
+preferred_edit_format = "search_replace"
+default_num_ctx = 12288
+temperature = 0.05
+supports_thinking = false
+default_thinking = false
+input_cost_per_1m_usd = 0.0
+cached_input_cost_per_1m_usd = 0.0
+output_cost_per_1m_usd = 0.0
+
+[models."vllm/Feleir/chamfer-qwen2.5-coder-14b-mixed34"]
+provider = "vllm"
+model_name = "Feleir/chamfer-qwen2.5-coder-14b-mixed34"
+preferred_edit_format = "search_replace"
+default_num_ctx = 12288
+temperature = 0.05
+supports_thinking = false
+default_thinking = false
+input_cost_per_1m_usd = 0.0
+cached_input_cost_per_1m_usd = 0.0
+output_cost_per_1m_usd = 0.0
+
 [models."vllm/mlx-community/Qwen3.5-4B-MLX-4bit"]
 provider = "vllm"
 model_name = "mlx-community/Qwen3.5-4B-MLX-4bit"
@@ -237,6 +285,18 @@ preferred_edit_format = "search_replace"
 default_num_ctx = 16384
 temperature = 0.05
 supports_thinking = false
+default_thinking = false
+input_cost_per_1m_usd = 0.0
+cached_input_cost_per_1m_usd = 0.0
+output_cost_per_1m_usd = 0.0
+
+[models."vllm/mlx-community/Qwen3-14B-3bit"]
+provider = "vllm"
+model_name = "mlx-community/Qwen3-14B-3bit"
+preferred_edit_format = "search_replace"
+default_num_ctx = 16384
+temperature = 0.05
+supports_thinking = true
 default_thinking = false
 input_cost_per_1m_usd = 0.0
 cached_input_cost_per_1m_usd = 0.0

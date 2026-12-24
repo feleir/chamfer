@@ -401,9 +401,22 @@ private struct CoderRunCard: View {
                             .padding(.vertical, 2)
                             .background(Color.secondary.opacity(0.14))
                             .clipShape(Capsule())
-                        Text("\(run.totalTokens) tok")
+                        if run.tokensPerSec > 0 {
+                            Label(
+                                String(format: "%.1f tok/s", run.tokensPerSec),
+                                systemImage: "gauge.with.dots.needle.67percent"
+                            )
+                            .font(ChamferTheme.metaFont(state.ui.fontDelta, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.blue)
+                        }
+                        Text("\(run.totalTokens) tok (\(run.outputTokens) out)")
                             .font(ChamferTheme.monoFont(state.ui.fontDelta))
                             .foregroundStyle(.secondary)
+                        if run.durationMs > 0 {
+                            Text(String(format: "%.1fs", Double(run.durationMs) / 1000.0))
+                                .font(ChamferTheme.metaFont(state.ui.fontDelta).monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                        }
                         if let tier = run.combineTier {
                             Text("merge: \(tier)")
                                 .font(ChamferTheme.monoFont(state.ui.fontDelta))

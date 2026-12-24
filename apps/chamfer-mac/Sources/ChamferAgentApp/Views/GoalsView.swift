@@ -153,8 +153,12 @@ struct GoalsView: View {
                             if state.isSubmittingGoal, let pendingText = state.ui.optimisticUserMessage {
                                 UserBubbleView(text: pendingText, delta: state.ui.fontDelta)
                                     .id("optimistic-user")
-                                ThinkingIndicatorRow(text: state.ui.liveActivityText ?? "Thinking locally…", delta: state.ui.fontDelta)
-                                    .id("optimistic-thinking")
+                                ThinkingIndicatorRow(
+                                    text: state.ui.liveActivityText ?? "Thinking locally…",
+                                    steps: state.ui.liveActivityLog,
+                                    delta: state.ui.fontDelta
+                                )
+                                .id("optimistic-thinking")
                             }
 
                             Color.clear
@@ -182,7 +186,11 @@ struct GoalsView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
                         UserBubbleView(text: pendingText, delta: state.ui.fontDelta)
-                        ThinkingIndicatorRow(text: state.ui.liveActivityText ?? "Thinking locally…", delta: state.ui.fontDelta)
+                        ThinkingIndicatorRow(
+                            text: state.ui.liveActivityText ?? "Thinking locally…",
+                            steps: state.ui.liveActivityLog,
+                            delta: state.ui.fontDelta
+                        )
                     }
                     .frame(maxWidth: ChamferTheme.chatMeasure, alignment: .leading)
                     .padding(.horizontal, 24)
@@ -403,11 +411,34 @@ private struct ChatMessageRow: View {
                                             .textSelection(.enabled)
                                     }
                                     .padding(14)
-                                    .frame(width: 340, alignment: .leading)
+                                    .frame(width: 380, alignment: .leading)
                                 }
                             }
                         }
                     }
+                }
+
+                // Real measured speed & token telemetry
+                if message.tokensPerSec > 0 || message.outputTokens > 0 {
+                    HStack(spacing: 10) {
+                        if message.tokensPerSec > 0 {
+                            Label(
+                                String(format: "%.1f tok/s", message.tokensPerSec),
+                                systemImage: "gauge.with.dots.needle.67percent"
+                            )
+                            .foregroundStyle(.secondary)
+                        }
+                        if message.outputTokens > 0 {
+                            Text("\(message.outputTokens) out · \(message.inputTokens) in")
+                                .foregroundStyle(.tertiary)
+                        }
+                        if message.durationMs > 0 {
+                            Text(String(format: "%.1fs", Double(message.durationMs) / 1000.0))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .font(ChamferTheme.metaFont(d).monospacedDigit())
+                    .padding(.top, 2)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -440,17 +471,38 @@ private struct UserBubbleView: View {
 
 private struct ThinkingIndicatorRow: View {
     let text: String
+    let steps: [String]
     let delta: CGFloat
 
     var body: some View {
-        HStack(spacing: 8) {
-            ProgressView()
-                .controlSize(.small)
-            Text(text)
-                .font(ChamferTheme.uiFont(delta))
-                .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(text)
+                    .font(ChamferTheme.uiFont(delta, weight: .medium))
+                    .foregroundStyle(.primary)
+            }
+            if steps.count > 1 {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(Array(steps.dropLast().enumerated()), id: \.offset) { _, step in
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(ChamferTheme.metaFont(delta))
+                                .foregroundStyle(.green)
+                            Text(step)
+                                .font(ChamferTheme.metaFont(delta))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                .padding(.leading, 22)
+            }
         }
-        .padding(.vertical, 4)
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .chamferCard(cornerRadius: 10)
     }
 }
 

@@ -348,6 +348,18 @@ struct LocalEnginePopover: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
+                if let tps = state.ui.lastMeasuredTokPerSec, tps > 0 {
+                    HStack {
+                        Text("Last Speed")
+                            .font(ChamferTheme.metaFont(state.ui.fontDelta))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(String(format: "%.1f tok/s", tps))
+                            .font(ChamferTheme.metaFont(state.ui.fontDelta, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(.green)
+                    }
+                }
+
                 if let h = state.health {
                     HStack {
                         Text("Tools Ready")

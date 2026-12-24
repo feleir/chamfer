@@ -223,6 +223,10 @@ public struct GoalMessageRecord: Codable, Equatable, Identifiable, Sendable {
     public let content: String
     public let toolSummaries: [String]
     public let citations: [CitationRecord]
+    public let inputTokens: Int
+    public let outputTokens: Int
+    public let durationMs: Int
+    public let tokensPerSec: Double
     public let timestampUtc: String
 
     public init(
@@ -231,6 +235,10 @@ public struct GoalMessageRecord: Codable, Equatable, Identifiable, Sendable {
         content: String,
         toolSummaries: [String] = [],
         citations: [CitationRecord] = [],
+        inputTokens: Int = 0,
+        outputTokens: Int = 0,
+        durationMs: Int = 0,
+        tokensPerSec: Double = 0.0,
         timestampUtc: String
     ) {
         self.id = id
@@ -238,12 +246,20 @@ public struct GoalMessageRecord: Codable, Equatable, Identifiable, Sendable {
         self.content = content
         self.toolSummaries = toolSummaries
         self.citations = citations
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.durationMs = durationMs
+        self.tokensPerSec = tokensPerSec
         self.timestampUtc = timestampUtc
     }
 
     enum CodingKeys: String, CodingKey {
         case id, role, content, citations
         case toolSummaries = "tool_summaries"
+        case inputTokens = "input_tokens"
+        case outputTokens = "output_tokens"
+        case durationMs = "duration_ms"
+        case tokensPerSec = "tokens_per_sec"
         case timestampUtc = "timestamp_utc"
     }
 
@@ -254,6 +270,10 @@ public struct GoalMessageRecord: Codable, Equatable, Identifiable, Sendable {
         self.content = try c.decode(String.self, forKey: .content)
         self.toolSummaries = try c.decodeIfPresent([String].self, forKey: .toolSummaries) ?? []
         self.citations = try c.decodeIfPresent([CitationRecord].self, forKey: .citations) ?? []
+        self.inputTokens = try c.decodeIfPresent(Int.self, forKey: .inputTokens) ?? 0
+        self.outputTokens = try c.decodeIfPresent(Int.self, forKey: .outputTokens) ?? 0
+        self.durationMs = try c.decodeIfPresent(Int.self, forKey: .durationMs) ?? 0
+        self.tokensPerSec = try c.decodeIfPresent(Double.self, forKey: .tokensPerSec) ?? 0.0
         self.timestampUtc = try c.decodeIfPresent(String.self, forKey: .timestampUtc) ?? ""
     }
 }
@@ -598,13 +618,15 @@ public struct AgentEventEnvelope: Codable, Equatable, Sendable {
     public let state: String?
     public let targetModel: String?
     public let toolName: String?
+    public let phase: String?
+    public let detail: String?
     public let connectorId: String?
     public let connected: Bool?
     public let approval: ApprovalRequest?
     public let receipt: DreamPassReceipt?
 
     enum CodingKeys: String, CodingKey {
-        case type, summary, message, state, connected, approval, receipt
+        case type, summary, message, state, phase, detail, connected, approval, receipt
         case goalId = "goal_id"
         case targetModel = "target_model"
         case toolName = "tool_name"
@@ -820,6 +842,8 @@ public struct CoderRunRecord: Codable, Equatable, Identifiable, Sendable {
     public let inputTokens: Int
     public let outputTokens: Int
     public let totalTokens: Int
+    public let durationMs: Int
+    public let tokensPerSec: Double
     public let costUsd: Double
     public let combineTier: String?
     public let subagents: [SubagentExecutionSummary]
@@ -839,9 +863,37 @@ public struct CoderRunRecord: Codable, Equatable, Identifiable, Sendable {
         case inputTokens = "input_tokens"
         case outputTokens = "output_tokens"
         case totalTokens = "total_tokens"
+        case durationMs = "duration_ms"
+        case tokensPerSec = "tokens_per_sec"
         case costUsd = "cost_usd"
         case combineTier = "combine_tier"
         case createdAt = "created_at"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.repoPath = try c.decode(String.self, forKey: .repoPath)
+        self.prompt = try c.decode(String.self, forKey: .prompt)
+        self.model = try c.decode(String.self, forKey: .model)
+        self.executionMode = try c.decode(String.self, forKey: .executionMode)
+        self.status = try c.decode(String.self, forKey: .status)
+        self.responseText = try c.decodeIfPresent(String.self, forKey: .responseText)
+        self.unifiedDiff = try c.decodeIfPresent(String.self, forKey: .unifiedDiff) ?? ""
+        self.filesChanged = try c.decodeIfPresent([String].self, forKey: .filesChanged) ?? []
+        self.verifiedOk = try c.decodeIfPresent(Bool.self, forKey: .verifiedOk)
+        self.testsPassed = try c.decodeIfPresent(Int.self, forKey: .testsPassed) ?? 0
+        self.testsFailed = try c.decodeIfPresent(Int.self, forKey: .testsFailed) ?? 0
+        self.verifyOutput = try c.decodeIfPresent(String.self, forKey: .verifyOutput) ?? ""
+        self.inputTokens = try c.decodeIfPresent(Int.self, forKey: .inputTokens) ?? 0
+        self.outputTokens = try c.decodeIfPresent(Int.self, forKey: .outputTokens) ?? 0
+        self.totalTokens = try c.decodeIfPresent(Int.self, forKey: .totalTokens) ?? 0
+        self.durationMs = try c.decodeIfPresent(Int.self, forKey: .durationMs) ?? 0
+        self.tokensPerSec = try c.decodeIfPresent(Double.self, forKey: .tokensPerSec) ?? 0.0
+        self.costUsd = try c.decodeIfPresent(Double.self, forKey: .costUsd) ?? 0.0
+        self.combineTier = try c.decodeIfPresent(String.self, forKey: .combineTier)
+        self.subagents = try c.decodeIfPresent([SubagentExecutionSummary].self, forKey: .subagents) ?? []
+        self.createdAt = try c.decode(String.self, forKey: .createdAt)
     }
 }
 

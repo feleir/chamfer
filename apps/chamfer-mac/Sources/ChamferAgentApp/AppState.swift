@@ -37,6 +37,8 @@ public final class AgentUIState {
     public var activeGoalId: String?
     public var optimisticUserMessage: String?
     public var liveActivityText: String?
+    public var liveActivityLog: [String] = []
+    public var lastMeasuredTokPerSec: Double?
     public var expandedToolMessageIds: Set<String> = []
     public var activeCitationPopoverId: String?
 
@@ -298,9 +300,20 @@ public final class AgentAppState {
                 ui.hideDownloadBanner = false
                 await refreshHealthAndQueues()
             }
+        case "activity":
+            if let detail = event.detail, !detail.isEmpty {
+                ui.liveActivityText = detail
+                if ui.liveActivityLog.last != detail {
+                    ui.liveActivityLog.append(detail)
+                    if ui.liveActivityLog.count > 12 {
+                        ui.liveActivityLog.removeFirst(ui.liveActivityLog.count - 12)
+                    }
+                }
+            }
         case "tool_executed":
             if let tn = event.toolName {
-                ui.liveActivityText = ChamferTheme.friendlyToolSummary(tn) + "…"
+                let msg = ChamferTheme.friendlyToolSummary(tn)
+                ui.liveActivityText = msg
             }
             await refreshHealthAndQueues()
         case "approval_required":
@@ -423,15 +436,19 @@ public final class AgentAppState {
 
         isSubmittingGoal = true
         ui.optimisticUserMessage = trimmed
+        ui.liveActivityLog = []
         if runtimeStatus?.state == "starting" {
             ui.liveActivityText = "Waiting for local model to finish loading (~8s)…"
+            ui.liveActivityLog.append("Waiting for local Apple Silicon MLX model…")
         } else {
-            ui.liveActivityText = "Thinking locally…"
+            ui.liveActivityText = "Analyzing request locally…"
+            ui.liveActivityLog.append("Analyzing request locally…")
         }
         defer {
             isSubmittingGoal = false
             ui.optimisticUserMessage = nil
             ui.liveActivityText = nil
+            ui.liveActivityLog = []
         }
 
         do {
@@ -441,6 +458,9 @@ public final class AgentAppState {
             } else {
                 updated = try await client.submitGoal(prompt: trimmed)
                 ui.activeGoalId = updated.id
+            }
+            if let lastAssist = updated.messages.last(where: { $0.role == "assistant" && $0.tokensPerSec > 0 }) {
+                ui.lastMeasuredTokPerSec = lastAssist.tokensPerSec
             }
             await refreshAll()
             ui.activeGoalId = updated.id
@@ -865,7 +885,11 @@ public final class AgentAppState {
             if !rec.unifiedDiff.isEmpty {
                 expandedCoderRunIds.insert(rec.id)
             }
-            showToast("Finished (\(rec.filesChanged.count) files · \(rec.totalTokens) tok).")
+            if rec.tokensPerSec > 0 {
+                ui.lastMeasuredTokPerSec = rec.tokensPerSec
+            }
+            let speedStr = rec.tokensPerSec > 0 ? String(format: " · %.1f tok/s", rec.tokensPerSec) : ""
+            showToast("Finished (\(rec.filesChanged.count) files · \(rec.totalTokens) tok\(speedStr)).")
             await refreshCoderState()
         } catch {
             showToast(error.localizedDescription, isError: true)

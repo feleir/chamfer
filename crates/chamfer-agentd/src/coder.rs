@@ -49,6 +49,10 @@ pub struct CoderRunRecord {
     pub input_tokens: u32,
     pub output_tokens: u32,
     pub total_tokens: u32,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub tokens_per_sec: f64,
     pub cost_usd: f64,
     pub combine_tier: Option<String>,
     pub subagents: Vec<SubagentExecutionSummary>,
@@ -222,8 +226,10 @@ impl CoderEngine {
             ..Default::default()
         };
 
+        let run_start = std::time::Instant::now();
         let outcome =
             run_autonomous_agent_or_subagents(&deps, llm, req, None, input.force_subagents).await?;
+        let duration_ms = run_start.elapsed().as_millis().max(1) as u64;
 
         let files_changed = outcome.receipt.files_changed.clone();
         let distilled_fail = outcome.receipt.verification.distilled_failure.clone();
@@ -265,6 +271,12 @@ impl CoderEngine {
         };
 
         let usage = &outcome.receipt.tokens;
+        let out_tok = usage.total_output_tokens();
+        let tps = if duration_ms > 0 && out_tok > 0 {
+            ((out_tok as f64 / (duration_ms as f64 / 1000.0)) * 10.0).round() / 10.0
+        } else {
+            0.0
+        };
         let record = CoderRunRecord {
             id: format!("code-{}", &Uuid::new_v4().simple().to_string()[..10]),
             repo_path: repo_key,
@@ -280,8 +292,10 @@ impl CoderEngine {
             tests_failed,
             verify_output,
             input_tokens: usage.input_tokens,
-            output_tokens: usage.total_output_tokens(),
+            output_tokens: out_tok,
             total_tokens: usage.total_tokens(),
+            duration_ms,
+            tokens_per_sec: tps,
             cost_usd: outcome.receipt.cost_usd,
             combine_tier: outcome.combine_tier,
             subagents: outcome.subagents,

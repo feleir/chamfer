@@ -66,6 +66,14 @@ pub struct GoalMessageRecord {
     pub tool_summaries: Vec<String>,
     #[serde(default)]
     pub citations: Vec<CitationRecord>,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub tokens_per_sec: f64,
     pub timestamp_utc: String,
 }
 
@@ -928,6 +936,10 @@ fn row_to_goal(r: &rusqlite::Row<'_>) -> rusqlite::Result<GoalRecord> {
             content: prompt.clone(),
             tool_summaries: Vec::new(),
             citations: Vec::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+            duration_ms: 0,
+            tokens_per_sec: 0.0,
             timestamp_utc: created_at.clone(),
         });
         if let Some(ref resp) = final_response {
@@ -937,6 +949,10 @@ fn row_to_goal(r: &rusqlite::Row<'_>) -> rusqlite::Result<GoalRecord> {
                 content: resp.clone(),
                 tool_summaries: Vec::new(),
                 citations: citations.clone(),
+                input_tokens: 0,
+                output_tokens: 0,
+                duration_ms: 0,
+                tokens_per_sec: 0.0,
                 timestamp_utc: updated_at.clone(),
             });
         }

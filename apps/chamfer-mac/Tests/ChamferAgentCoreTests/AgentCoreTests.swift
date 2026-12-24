@@ -169,7 +169,7 @@ struct AgentCoreTests {
           "final_response": "Done",
           "messages": [
             {"id": "m1", "role": "user", "content": "Summarize Elena's email", "timestamp_utc": "2026-12-24T10:00:00Z"},
-            {"id": "m2", "role": "assistant", "content": "Freeze moved to Jan 6.", "tool_summaries": ["gmail_search"], "citations": [{"source":"gmail:1","label":"Elena","snippet":"Jan 6"}], "timestamp_utc": "2026-12-24T10:00:02Z"},
+            {"id": "m2", "role": "assistant", "content": "Freeze moved to Jan 6.", "tool_summaries": ["Live Gmail (1 message) [gmail_search]"], "citations": [{"source":"gmail:live_search","label":"Live Gmail","snippet":"Jan 6"}], "input_tokens": 640, "output_tokens": 42, "duration_ms": 1500, "tokens_per_sec": 28.0, "timestamp_utc": "2026-12-24T10:00:02Z"},
             {"id": "m3", "role": "user", "content": "Now draft a short reply", "timestamp_utc": "2026-12-24T10:01:00Z"}
           ],
           "steps": [],
@@ -180,7 +180,9 @@ struct AgentCoreTests {
         """
         let goal = try JSONDecoder().decode(GoalRecord.self, from: Data(goalJson.utf8))
         #expect(goal.messages.count == 3)
-        #expect(goal.messages[1].toolSummaries == ["gmail_search"])
+        #expect(goal.messages[1].toolSummaries == ["Live Gmail (1 message) [gmail_search]"])
+        #expect(goal.messages[1].tokensPerSec == 28.0)
+        #expect(goal.messages[1].outputTokens == 42)
         #expect(goal.effectiveMessages.count == 3)
 
         let connJson = """

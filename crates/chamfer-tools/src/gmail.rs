@@ -438,7 +438,11 @@ impl GmailConnector {
         match tool_name {
             "gmail_search" => {
                 let q = args.get("query").and_then(Value::as_str).unwrap_or("");
-                let max_r = args.get("max_results").and_then(Value::as_u64).unwrap_or(5);
+                let max_r = args
+                    .get("max_results")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(5)
+                    .clamp(1, 10);
                 let resp = self
                     .client
                     .get(format!("{}/messages", self.base_url))
@@ -451,11 +455,112 @@ impl GmailConnector {
                 if !status.is_success() {
                     bail!("Gmail API search failed ({status}): {body}");
                 }
+                let list_val: Value = serde_json::from_str(&body).unwrap_or_default();
+                let ids: Vec<(usize, String)> = list_val
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .enumerate()
+                            .filter_map(|(idx, item)| {
+                                item.get("id")
+                                    .and_then(Value::as_str)
+                                    .map(|id| (idx, id.to_string()))
+                            })
+                            .take(max_r as usize)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                // Fetch real headers + snippets concurrently so the model never receives bare IDs!
+                let mut set = tokio::task::JoinSet::new();
+                for (idx, mid) in ids {
+                    let client = self.client.clone();
+                    let url = format!("{}/messages/{mid}", self.base_url);
+                    let tok = token.to_string();
+                    set.spawn(async move {
+                        let res = client
+                            .get(url)
+                            .bearer_auth(&tok)
+                            .query(&[
+                                ("format", "metadata"),
+                                ("metadataHeaders", "From"),
+                                ("metadataHeaders", "To"),
+                                ("metadataHeaders", "Subject"),
+                                ("metadataHeaders", "Date"),
+                            ])
+                            .send()
+                            .await;
+                        let Ok(r) = res else {
+                            return (idx, json!({"id": mid, "error": "metadata fetch failed"}));
+                        };
+                        let Ok(v) = r.json::<Value>().await else {
+                            return (idx, json!({"id": mid, "error": "metadata parse failed"}));
+                        };
+                        let headers = v.pointer("/payload/headers").and_then(Value::as_array);
+                        let from = extract_gmail_header(headers, "From");
+                        let to = extract_gmail_header(headers, "To");
+                        let subject = extract_gmail_header(headers, "Subject");
+                        let date = extract_gmail_header(headers, "Date");
+                        let snippet = v
+                            .get("snippet")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let thread_id = v
+                            .get("threadId")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&mid)
+                            .to_string();
+                        (
+                            idx,
+                            json!({
+                                "id": mid,
+                                "thread_id": thread_id,
+                                "from": from,
+                                "to": to,
+                                "subject": subject,
+                                "date": date,
+                                "snippet": snippet,
+                            }),
+                        )
+                    });
+                }
+
+                let mut hydrated: Vec<(usize, Value)> = Vec::new();
+                while let Some(Ok(item)) = set.join_next().await {
+                    hydrated.push(item);
+                }
+                hydrated.sort_by_key(|(idx, _)| *idx);
+                let items: Vec<Value> = hydrated.into_iter().map(|(_, v)| v).collect();
+
+                let result_payload = json!({
+                    "source": "live_gmail",
+                    "query": q,
+                    "count": items.len(),
+                    "messages": items,
+                });
+                let preview_subjects: Vec<String> = items
+                    .iter()
+                    .take(3)
+                    .filter_map(|m| m.get("subject").and_then(Value::as_str))
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(48).collect())
+                    .collect();
+                let label = if preview_subjects.is_empty() {
+                    format!("Live Gmail ({} messages for `{}`)", items.len(), q)
+                } else {
+                    format!(
+                        "Live Gmail ({} messages: {})",
+                        items.len(),
+                        preview_subjects.join(" · ")
+                    )
+                };
                 Ok(ToolExecutionResult {
-                    source_tag: "gmail:search".into(),
-                    content: body,
+                    source_tag: "gmail:live_search".into(),
+                    content: serde_json::to_string_pretty(&result_payload)?,
                     external_untrusted: true,
-                    citation_label: Some(format!("Gmail live search: {q}")),
+                    citation_label: Some(label),
                 })
             }
             "gmail_get_message" => {
@@ -475,11 +580,32 @@ impl GmailConnector {
                 if !status.is_success() {
                     bail!("Gmail API get_message failed ({status}): {body}");
                 }
+                let val: Value = serde_json::from_str(&body).unwrap_or_default();
+                let headers = val.pointer("/payload/headers").and_then(Value::as_array);
+                let from = extract_gmail_header(headers, "From");
+                let to = extract_gmail_header(headers, "To");
+                let subject = extract_gmail_header(headers, "Subject");
+                let date = extract_gmail_header(headers, "Date");
+                let snippet = val
+                    .get("snippet")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let decoded_body =
+                    extract_gmail_body(val.get("payload")).unwrap_or_else(|| snippet.clone());
+                let capped_body: String = decoded_body.chars().take(4000).collect();
+                let clean_text = format!(
+                    "Source: Live Gmail (id={mid})\nFrom: {from}\nTo: {to}\nSubject: {subject}\nDate: {date}\n\n{capped_body}"
+                );
                 Ok(ToolExecutionResult {
-                    source_tag: format!("gmail:{mid}"),
-                    content: body,
+                    source_tag: format!("gmail:live:{mid}"),
+                    content: clean_text,
                     external_untrusted: true,
-                    citation_label: Some(format!("Gmail message {mid}")),
+                    citation_label: Some(if subject.is_empty() {
+                        format!("Live Gmail message {mid}")
+                    } else {
+                        format!("Live Gmail: {subject}")
+                    }),
                 })
             }
             "gmail_list_drafts" => {
@@ -586,6 +712,89 @@ impl GmailConnector {
             other => bail!("unknown gmail tool `{other}`"),
         }
     }
+}
+
+fn extract_gmail_header(headers: Option<&Vec<Value>>, name: &str) -> String {
+    let Some(list) = headers else {
+        return String::new();
+    };
+    list.iter()
+        .find(|h| {
+            h.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        })
+        .and_then(|h| h.get("value").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string()
+}
+
+fn extract_gmail_body(payload: Option<&Value>) -> Option<String> {
+    let payload = payload?;
+    let mime = payload
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if mime == "text/plain"
+        && let Some(data) = payload.pointer("/body/data").and_then(Value::as_str)
+        && let Some(decoded) = base64url_decode_utf8(data)
+        && !decoded.trim().is_empty()
+    {
+        return Some(decoded);
+    }
+    if let Some(parts) = payload.get("parts").and_then(Value::as_array) {
+        // Prefer text/plain first
+        for p in parts {
+            if p.get("mimeType").and_then(Value::as_str) == Some("text/plain")
+                && let Some(text) = extract_gmail_body(Some(p))
+            {
+                return Some(text);
+            }
+        }
+        // Recurse into multipart children
+        for p in parts {
+            if let Some(text) = extract_gmail_body(Some(p)) {
+                return Some(text);
+            }
+        }
+    }
+    if let Some(data) = payload.pointer("/body/data").and_then(Value::as_str)
+        && let Some(decoded) = base64url_decode_utf8(data)
+        && !decoded.trim().is_empty()
+    {
+        return Some(decoded);
+    }
+    None
+}
+
+fn base64url_decode_utf8(input: &str) -> Option<String> {
+    let mut vals: Vec<u8> = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            b'=' | b'\n' | b'\r' | b' ' => continue,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    let mut bytes = Vec::with_capacity(vals.len() * 3 / 4);
+    for chunk in vals.chunks(4) {
+        if chunk.len() < 2 {
+            break;
+        }
+        bytes.push((chunk[0] << 2) | (chunk[1] >> 4));
+        if chunk.len() > 2 {
+            bytes.push((chunk[1] << 4) | (chunk[2] >> 2));
+        }
+        if chunk.len() > 3 {
+            bytes.push((chunk[2] << 6) | chunk[3]);
+        }
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn base64url_encode(input: &[u8]) -> String {

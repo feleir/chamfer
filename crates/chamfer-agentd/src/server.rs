@@ -1274,10 +1274,55 @@ async fn test_connector(Path(id): Path<String>) -> Result<Json<Value>, (StatusCo
                 })?;
             if !resp.status().is_success() {
                 let code = resp.status();
+                let raw_body = resp.text().await.unwrap_or_default();
+                let parsed: Value = serde_json::from_str(&raw_body).unwrap_or_default();
+                let google_msg = parsed
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let reason = parsed
+                    .pointer("/error/errors/0/reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let activation_url = parsed
+                    .pointer("/error/details")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| {
+                        arr.iter().find_map(|d| {
+                            d.pointer("/metadata/activationUrl")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
+                    });
+
+                let friendly = if reason == "accessNotConfigured"
+                    || google_msg.contains("has not been used in project")
+                    || google_msg.contains("it is disabled")
+                {
+                    if let Some(ref url) = activation_url {
+                        format!(
+                            "Gmail API is disabled in your Google Cloud project. Click Enable at {url}, wait ~30 seconds, then click Test again (no need to sign in again)."
+                        )
+                    } else {
+                        "Gmail API is not enabled in your Google Cloud project. Open Google Cloud Console → APIs & Services → Library → Gmail API → Enable, then click Test again.".into()
+                    }
+                } else if reason == "insufficientPermissions"
+                    || google_msg.contains("insufficient authentication scopes")
+                {
+                    "Missing Gmail permissions. Click Sign in with Google again and make sure all Gmail checkboxes are ticked on Google's consent screen.".into()
+                } else if !google_msg.is_empty() {
+                    format!("Google API error (HTTP {code}): {google_msg}")
+                } else {
+                    format!(
+                        "Google rejected the saved token (HTTP {code}). Try signing in again or pasting a fresh token."
+                    )
+                };
+
                 return Err((
                     StatusCode::BAD_REQUEST,
                     Json(json!({
-                        "error": format!("Google rejected the saved token (HTTP {code}). Try signing in again or pasting a fresh token.")
+                        "error": friendly,
+                        "action_url": activation_url
                     })),
                 ));
             }

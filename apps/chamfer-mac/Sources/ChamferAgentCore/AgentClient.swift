@@ -9,9 +9,12 @@ public enum AgentClientError: LocalizedError, Sendable {
         case .invalidURL(let url):
             return "Invalid Chamfer daemon URL: \(url)"
         case .httpError(let code, let body):
+            struct ErrorPayload: Decodable {
+                let error: String?
+            }
             if let data = body.data(using: .utf8),
-               let obj = try? JSONDecoder().decode([String: String].self, from: data),
-               let message = obj["error"], !message.isEmpty {
+               let obj = try? JSONDecoder().decode(ErrorPayload.self, from: data),
+               let message = obj.error, !message.isEmpty {
                 return message
             }
             let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)

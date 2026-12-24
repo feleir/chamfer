@@ -385,16 +385,25 @@ private struct ConnectGmailSheet: View {
                     VStack(alignment: .leading, spacing: 14) {
                         // Step 1
                         VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text("Step 1 — Create a free Google Desktop OAuth Client (one-time)")
+                            HStack(spacing: 8) {
+                                Text("Step 1 — Enable Gmail API & create a Desktop OAuth Client")
                                     .font(.callout.weight(.semibold))
                                 Spacer()
+                                Button {
+                                    if let url = URL(string: "https://console.cloud.google.com/apis/library/gmail.googleapis.com") {
+                                        NSWorkspace.shared.open(url)
+                                    }
+                                } label: {
+                                    Label("Enable Gmail API", systemImage: "power")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
                                 Button {
                                     if let url = URL(string: "https://console.cloud.google.com/apis/credentials") {
                                         NSWorkspace.shared.open(url)
                                     }
                                 } label: {
-                                    Label("Open Google Cloud Console", systemImage: "arrow.up.right.square")
+                                    Label("Credentials", systemImage: "arrow.up.right.square")
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
@@ -540,9 +549,11 @@ private struct ConnectGmailSheet: View {
     @ViewBuilder
     private var sheetStatusFeedback: some View {
         if let err = state.ui.connectorSheetError {
-            HStack(spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
-                Text(err).font(.caption)
+                Text(LocalizedStringKey(err))
+                    .font(.caption)
+                    .textSelection(.enabled)
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)

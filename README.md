@@ -12,7 +12,7 @@
 **Chamfer** is an open-source, low-token, local-first agentic suite written in **Rust** (plus a native **SwiftUI** macOS companion app), shipping two complementary products from one monorepo:
 
 - **Chamfer Coder** (`chamfer` CLI & 60fps BSP TUI): a deterministic, low-token code-generation harness with Tree-sitter + PageRank RepoMap, OS kernel sandboxing, structural AST merging, and offline Dreaming.
-- **Chamfer Agent** (`chamfer-agentd` + native macOS `ChamferAgent.app` — see [docs/CHAMFER_AGENT.md](docs/CHAMFER_AGENT.md)): a local-first personal assistant with first-party **Gmail & Slack** (macOS Keychain + demo sandbox), 15-line declarative `connector.toml` & Seatbelt-confined MCP stdio connectors, structural `<untrusted_content>` taint tracking + human **Action Approval Queue**, and **Personal Dreaming**.
+- **Unified macOS App (`Chamfer.app` — see [docs/CHAMFER_AGENT.md](docs/CHAMFER_AGENT.md)):** a single double-click native SwiftUI app with the Rust engine statically linked in-process (`1` executable, macOS 14+). Choose your experience on launch (or toggle anytime in the toolbar): **Personal Assistant** (Gmail, Slack, macOS Calendar & Reminders, 15-line TOML / Seatbelt MCP connectors, Approval Queue, Personal Dreaming) or **Coding Workspace** (native folder picker, Tree-sitter PageRank RepoMap, kernel-sandboxed unit tests, visual diffs, and Code Dreaming — with automatic single-slot `16 GB` MLX model swapping). Launch from any terminal folder via `chamfer app .`.
 
 Both share the same engineering objective: run capable, private, `$0.00`-API-cost `30B`-class sparse MoE models on **low-RAM consumer hardware — primarily 16 GB Apple Silicon Macs (such as an M2 MacBook), plus 8 GB compact and 24 GB+ performance tiers — without Docker daemons, cloud lock-in, or unified-memory swap thrashing**, while optionally supporting verification-gated cloud escalation when local unit tests fail.
 
@@ -206,14 +206,18 @@ chamfer skill install
 chamfer ledger stats && chamfer ledger turns
 ```
 
-### 4. Chamfer Agent — Single-Executable macOS Personal Assistant (`ChamferAgent.app` + CLI)
+### 4. Unified macOS Desktop App (`Chamfer.app` — Personal Assistant + Coding Workspace)
 
 ```bash
-# Build & double-click the self-contained macOS SwiftUI + embedded Rust app (ONE binary, macOS 14+)
+# Build & double-click the unified single-executable macOS app (ONE binary, macOS 14+)
 ./scripts/build-chamfer-mac.sh
-open apps/chamfer-mac/.build/ChamferAgent.app
+open apps/chamfer-mac/.build/Chamfer.app
 
-# Or use the standalone CLI (shares ~/.config/chamfer/agent.toml & macOS Keychain)
+# Or launch straight into Coding Workspace on any folder from your terminal:
+chamfer app .
+chamfer app --mode assistant
+
+# Standalone personal-assistant CLI (shares ~/.config/chamfer/agent.toml & macOS Keychain)
 cargo install --path crates/chamfer-agentd
 chamfer-agentd --demo ask "Check CloudHost invoice in Gmail and Slack #finance-ops"
 chamfer-agentd config show

@@ -19,11 +19,16 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+chamfer-context.workspace = true
 chamfer-core.workspace = true
+chamfer-dream.workspace = true
 chamfer-llm.workspace = true
 chamfer-memory.workspace = true
 chamfer-policy.workspace = true
+chamfer-sandbox.workspace = true
+chamfer-swarm.workspace = true
 chamfer-tools.workspace = true
+chamfer-vcs.workspace = true
 chrono.workspace = true
 clap.workspace = true
 futures.workspace = true

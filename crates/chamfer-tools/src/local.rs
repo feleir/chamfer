@@ -133,7 +133,9 @@ impl ToolExecutor for LocalWorkspaceConnector {
             ToolSpec {
                 name: "contacts_lookup".into(),
                 connector_id: "local_workspace".into(),
-                description: "Look up a colleague's email address and Slack handle by name (read_only).".into(),
+                description:
+                    "Look up a colleague's email address and Slack handle by name (read_only)."
+                        .into(),
                 risk_tier: RiskTier::ReadOnly,
                 external_untrusted: false,
                 parameters: json!({
@@ -157,7 +159,9 @@ impl ToolExecutor for LocalWorkspaceConnector {
             ToolSpec {
                 name: "local_notes_save".into(),
                 connector_id: "local_workspace".into(),
-                description: "Save a local markdown note inside ~/.chamfer/agent/notes/ (local_write).".into(),
+                description:
+                    "Save a local markdown note inside ~/.chamfer/agent/notes/ (local_write)."
+                        .into(),
                 risk_tier: RiskTier::LocalWrite,
                 external_untrusted: false,
                 parameters: json!({
@@ -172,7 +176,8 @@ impl ToolExecutor for LocalWorkspaceConnector {
             ToolSpec {
                 name: "macos_calendar_list_events".into(),
                 connector_id: "local_workspace".into(),
-                description: "List upcoming macOS Calendar events for the next N days (read_only).".into(),
+                description: "List upcoming macOS Calendar events for the next N days (read_only)."
+                    .into(),
                 risk_tier: RiskTier::ReadOnly,
                 external_untrusted: false,
                 parameters: json!({
@@ -193,7 +198,9 @@ impl ToolExecutor for LocalWorkspaceConnector {
             ToolSpec {
                 name: "macos_reminder_create".into(),
                 connector_id: "local_workspace".into(),
-                description: "Create a new macOS Reminder in Reminders.app or local sandbox (local_write).".into(),
+                description:
+                    "Create a new macOS Reminder in Reminders.app or local sandbox (local_write)."
+                        .into(),
                 risk_tier: RiskTier::LocalWrite,
                 external_untrusted: false,
                 parameters: json!({
@@ -240,7 +247,11 @@ impl ToolExecutor for LocalWorkspaceConnector {
                 })
             }
             "local_notes_search" => {
-                let q = args.get("query").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                let q = args
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
                 let mut hits = Vec::new();
                 if self.notes_dir.is_dir() {
                     for entry in std::fs::read_dir(&self.notes_dir)?.flatten() {
@@ -264,12 +275,21 @@ impl ToolExecutor for LocalWorkspaceConnector {
                 })
             }
             "local_notes_save" => {
-                let title = args.get("title").and_then(Value::as_str).context("missing title")?;
+                let title = args
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .context("missing title")?;
                 let body = args.get("body").and_then(Value::as_str).unwrap_or("");
                 std::fs::create_dir_all(&self.notes_dir)?;
                 let slug: String = title
                     .chars()
-                    .map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+                    .map(|c| {
+                        if c.is_alphanumeric() {
+                            c.to_ascii_lowercase()
+                        } else {
+                            '-'
+                        }
+                    })
                     .collect();
                 let slug = slug.trim_matches('-');
                 let filename = format!("{}.md", if slug.is_empty() { "note" } else { slug });
@@ -277,13 +297,18 @@ impl ToolExecutor for LocalWorkspaceConnector {
                 std::fs::write(&full_path, format!("# {title}\n\n{body}\n"))?;
                 Ok(ToolExecutionResult {
                     source_tag: format!("local:note:{filename}"),
-                    content: json!({"saved": filename, "path": full_path.display().to_string()}).to_string(),
+                    content: json!({"saved": filename, "path": full_path.display().to_string()})
+                        .to_string(),
                     external_untrusted: false,
                     citation_label: Some(format!("Saved Note: {title}")),
                 })
             }
             "macos_calendar_list_events" => {
-                let days = args.get("days_ahead").and_then(Value::as_u64).unwrap_or(3).min(30);
+                let days = args
+                    .get("days_ahead")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(3)
+                    .min(30);
                 if self.demo_mode.load(Ordering::Relaxed) || cfg!(not(target_os = "macos")) {
                     let demo_events = json!([
                         {"calendar": "Work", "summary": "Q4 Launch Readiness Sync", "start": "2026-12-24 10:00", "end": "2026-12-24 10:45"},
@@ -314,14 +339,22 @@ return outList as text"#
                 let out = run_osascript(&script).await?;
                 Ok(ToolExecutionResult {
                     source_tag: "macos:calendar".into(),
-                    content: if out.trim().is_empty() { "No upcoming events found.".into() } else { out },
+                    content: if out.trim().is_empty() {
+                        "No upcoming events found.".into()
+                    } else {
+                        out
+                    },
                     external_untrusted: false,
                     citation_label: Some(format!("macOS Calendar (next {days}d)")),
                 })
             }
             "macos_reminders_list" => {
                 if self.demo_mode.load(Ordering::Relaxed) || cfg!(not(target_os = "macos")) {
-                    let list = self.demo_reminders.lock().expect("demo reminders poisoned").clone();
+                    let list = self
+                        .demo_reminders
+                        .lock()
+                        .expect("demo reminders poisoned")
+                        .clone();
                     return Ok(ToolExecutionResult {
                         source_tag: "macos:reminders".into(),
                         content: serde_json::to_string_pretty(&list)?,
@@ -340,14 +373,24 @@ return outList as text"#;
                 let out = run_osascript(script).await?;
                 Ok(ToolExecutionResult {
                     source_tag: "macos:reminders".into(),
-                    content: if out.trim().is_empty() { "No open reminders.".into() } else { out },
+                    content: if out.trim().is_empty() {
+                        "No open reminders.".into()
+                    } else {
+                        out
+                    },
                     external_untrusted: false,
                     citation_label: Some("macOS Reminders".into()),
                 })
             }
             "macos_reminder_create" => {
-                let title = args.get("title").and_then(Value::as_str).context("missing title")?;
-                let list_name = args.get("list").and_then(Value::as_str).unwrap_or("Reminders");
+                let title = args
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .context("missing title")?;
+                let list_name = args
+                    .get("list")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Reminders");
                 if self.demo_mode.load(Ordering::Relaxed) || cfg!(not(target_os = "macos")) {
                     let item = LocalReminder {
                         title: title.to_string(),

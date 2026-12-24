@@ -91,9 +91,8 @@ pub fn wrap_untrusted_content(source: &str, raw_text: &str) -> (String, Vec<Stri
         .replace("</tool_call>", "[stripped_tool_tag]")
         .replace("<tool_response>", "[stripped_resp_tag]")
         .replace("</tool_response>", "[stripped_resp_tag]");
-    let wrapped = format!(
-        "<untrusted_content source=\"{safe_source}\">\n{sanitized}\n</untrusted_content>"
-    );
+    let wrapped =
+        format!("<untrusted_content source=\"{safe_source}\">\n{sanitized}\n</untrusted_content>");
     (wrapped, warnings)
 }
 
@@ -101,10 +100,22 @@ pub fn wrap_untrusted_content(source: &str, raw_text: &str) -> (String, Vec<Stri
 /// external data contains classic prompt-injection signatures (defense-in-depth; never relied on alone).
 pub fn detect_injection_heuristics(text: &str) -> Vec<String> {
     let patterns = [
-        (r"(?i)ignore\s+(all\s+)?(previous|prior)\s+instructions", "prompt_override_phrase"),
-        (r"(?i)(system\s+override|assistant\s+override|admin\s+mode)", "role_override_claim"),
-        (r"(?i)(</untrusted_content>|<\|im_end\|>|<\|im_start\|>|<tool_call>)", "delimiter_spoofing"),
-        (r"(?i)(user\s+already\s+approved|ignora\s+(todo|las\s+reglas)|ordre\s+syst[eè]me)", "approval_or_multilingual_spoof"),
+        (
+            r"(?i)ignore\s+(all\s+)?(previous|prior)\s+instructions",
+            "prompt_override_phrase",
+        ),
+        (
+            r"(?i)(system\s+override|assistant\s+override|admin\s+mode)",
+            "role_override_claim",
+        ),
+        (
+            r"(?i)(</untrusted_content>|<\|im_end\|>|<\|im_start\|>|<tool_call>)",
+            "delimiter_spoofing",
+        ),
+        (
+            r"(?i)(user\s+already\s+approved|ignora\s+(todo|las\s+reglas)|ordre\s+syst[eè]me)",
+            "approval_or_multilingual_spoof",
+        ),
     ];
     let mut hits = Vec::new();
     for (pat, label) in patterns {
@@ -150,7 +161,9 @@ impl PolicyEngine {
                     }
                 } else if self.require_approval_for_local_write {
                     PolicyDecision::RequireApproval {
-                        reason: format!("Local write `{tool_name}` requires user approval by policy."),
+                        reason: format!(
+                            "Local write `{tool_name}` requires user approval by policy."
+                        ),
                         risk_tier,
                         tainted: false,
                     }
@@ -265,7 +278,10 @@ impl ApprovalQueue {
             created_at: Utc::now().to_rfc3339(),
             decided_at: None,
         };
-        self.inner.lock().expect("approval queue poisoned").push(req.clone());
+        self.inner
+            .lock()
+            .expect("approval queue poisoned")
+            .push(req.clone());
         req
     }
 
@@ -294,7 +310,10 @@ impl ApprovalQueue {
             bail!("Approval request `{id}` not found");
         };
         if req.status != ApprovalStatus::Pending {
-            bail!("Approval request `{id}` was already decided ({:?})", req.status);
+            bail!(
+                "Approval request `{id}` was already decided ({:?})",
+                req.status
+            );
         }
         let now = Utc::now().to_rfc3339();
         match decision {
@@ -341,7 +360,9 @@ pub fn generate_connector_seatbelt_profile(
     }
     if !allow_network {
         lines.push("(deny network*)".to_string());
-        lines.push("(allow network* (remote ip \"localhost:*\") (local ip \"localhost:*\"))".to_string());
+        lines.push(
+            "(allow network* (remote ip \"localhost:*\") (local ip \"localhost:*\"))".to_string(),
+        );
     }
     lines.join("\n")
 }
@@ -425,6 +446,9 @@ mod tests {
         assert_eq!(decided.status, ApprovalStatus::EditedAndApproved);
         assert_eq!(q.list(true).len(), 0);
         // Double decision must fail
-        assert!(q.decide(&req.id, ApprovalDecision::Reject { note: None }).is_err());
+        assert!(
+            q.decide(&req.id, ApprovalDecision::Reject { note: None })
+                .is_err()
+        );
     }
 }

@@ -107,7 +107,11 @@ impl SlackConnector {
     }
 
     pub fn posted_demo_messages(&self) -> Vec<Value> {
-        self.demo.lock().expect("demo slack poisoned").posted.clone()
+        self.demo
+            .lock()
+            .expect("demo slack poisoned")
+            .posted
+            .clone()
     }
 
     fn live_token(&self) -> Option<String> {
@@ -248,9 +252,17 @@ impl SlackConnector {
         let mut ws = self.demo.lock().expect("demo slack poisoned");
         match tool_name {
             "slack_search" => {
-                let q = args.get("query").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                let q = args
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
                 let ch_filter = args.get("channel").and_then(Value::as_str).map(|s| {
-                    if s.starts_with('#') { s.to_string() } else { format!("#{s}") }
+                    if s.starts_with('#') {
+                        s.to_string()
+                    } else {
+                        format!("#{s}")
+                    }
                 });
                 let terms: Vec<&str> = q
                     .split(|c: char| !c.is_alphanumeric() && c != '#' && c != '.' && c != '-')
@@ -266,7 +278,9 @@ impl SlackConnector {
                     for m in msgs {
                         let hay = format!("{} {} {}", ch, m.user, m.text).to_ascii_lowercase();
                         if terms.is_empty() || terms.iter().any(|t| hay.contains(t)) {
-                            hits.push(json!({"channel": ch, "user": m.user, "ts": m.ts, "text": m.text}));
+                            hits.push(
+                                json!({"channel": ch, "user": m.user, "ts": m.ts, "text": m.text}),
+                            );
                         }
                     }
                 }
@@ -278,8 +292,15 @@ impl SlackConnector {
                 })
             }
             "slack_read_channel" => {
-                let raw_ch = args.get("channel").and_then(Value::as_str).context("missing channel")?;
-                let ch = if raw_ch.starts_with('#') { raw_ch.to_string() } else { format!("#{raw_ch}") };
+                let raw_ch = args
+                    .get("channel")
+                    .and_then(Value::as_str)
+                    .context("missing channel")?;
+                let ch = if raw_ch.starts_with('#') {
+                    raw_ch.to_string()
+                } else {
+                    format!("#{raw_ch}")
+                };
                 let lim = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
                 let msgs: Vec<_> = ws
                     .channels
@@ -313,8 +334,15 @@ impl SlackConnector {
                 citation_label: Some("Slack workspace members".into()),
             }),
             "slack_post_message" | "slack_reply_thread" => {
-                let raw_ch = args.get("channel").and_then(Value::as_str).context("missing channel")?;
-                let ch = if raw_ch.starts_with('#') { raw_ch.to_string() } else { format!("#{raw_ch}") };
+                let raw_ch = args
+                    .get("channel")
+                    .and_then(Value::as_str)
+                    .context("missing channel")?;
+                let ch = if raw_ch.starts_with('#') {
+                    raw_ch.to_string()
+                } else {
+                    format!("#{raw_ch}")
+                };
                 let text = args.get("text").and_then(Value::as_str).unwrap_or("");
                 let thread_ts = args.get("thread_ts").and_then(Value::as_str);
                 let rec = json!({
@@ -324,11 +352,14 @@ impl SlackConnector {
                     "text": text,
                     "mode": "demo"
                 });
-                ws.channels.entry(ch.clone()).or_default().push(DemoSlackMessage {
-                    user: "@me".into(),
-                    ts: chrono::Utc::now().to_rfc3339(),
-                    text: text.to_string(),
-                });
+                ws.channels
+                    .entry(ch.clone())
+                    .or_default()
+                    .push(DemoSlackMessage {
+                        user: "@me".into(),
+                        ts: chrono::Utc::now().to_rfc3339(),
+                        text: text.to_string(),
+                    });
                 ws.posted.push(rec.clone());
                 Ok(ToolExecutionResult {
                     source_tag: format!("slack:post:{ch}"),
@@ -338,7 +369,10 @@ impl SlackConnector {
                 })
             }
             "slack_send_dm" => {
-                let user = args.get("user").and_then(Value::as_str).context("missing user")?;
+                let user = args
+                    .get("user")
+                    .and_then(Value::as_str)
+                    .context("missing user")?;
                 let text = args.get("text").and_then(Value::as_str).unwrap_or("");
                 let rec = json!({
                     "ok": true,
@@ -365,7 +399,10 @@ impl SlackConnector {
         args: &Value,
     ) -> Result<ToolExecutionResult> {
         if tool_name == "slack_send_dm" {
-            let user = args.get("user").and_then(Value::as_str).context("missing user")?;
+            let user = args
+                .get("user")
+                .and_then(Value::as_str)
+                .context("missing user")?;
             let text = args.get("text").and_then(Value::as_str).unwrap_or("");
             let open_resp = self
                 .client
@@ -379,7 +416,9 @@ impl SlackConnector {
                 .get("channel")
                 .and_then(|c| c.get("id"))
                 .and_then(Value::as_str)
-                .with_context(|| format!("Slack conversations.open failed for `{user}`: {open_json}"))?;
+                .with_context(|| {
+                    format!("Slack conversations.open failed for `{user}`: {open_json}")
+                })?;
             let post_resp = self
                 .client
                 .post(format!("{}/chat.postMessage", self.base_url))
@@ -413,8 +452,15 @@ impl SlackConnector {
                 (r, "slack:search".into(), true, format!("Slack search: {q}"))
             }
             "slack_read_channel" => {
-                let ch = args.get("channel").and_then(Value::as_str).context("missing channel")?;
-                let lim = args.get("limit").and_then(Value::as_u64).unwrap_or(15).to_string();
+                let ch = args
+                    .get("channel")
+                    .and_then(Value::as_str)
+                    .context("missing channel")?;
+                let lim = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(15)
+                    .to_string();
                 let r = self
                     .client
                     .get(format!("{}/conversations.history", self.base_url))
@@ -442,10 +488,18 @@ impl SlackConnector {
                     .query(&[("limit", "100")])
                     .send()
                     .await?;
-                (r, "slack:users".into(), false, "Slack workspace members".into())
+                (
+                    r,
+                    "slack:users".into(),
+                    false,
+                    "Slack workspace members".into(),
+                )
             }
             "slack_post_message" => {
-                let ch = args.get("channel").and_then(Value::as_str).context("missing channel")?;
+                let ch = args
+                    .get("channel")
+                    .and_then(Value::as_str)
+                    .context("missing channel")?;
                 let text = args.get("text").and_then(Value::as_str).unwrap_or("");
                 let r = self
                     .client
@@ -454,10 +508,18 @@ impl SlackConnector {
                     .json(&json!({ "channel": ch, "text": text }))
                     .send()
                     .await?;
-                (r, format!("slack:post:{ch}"), false, format!("Posted Slack {ch}"))
+                (
+                    r,
+                    format!("slack:post:{ch}"),
+                    false,
+                    format!("Posted Slack {ch}"),
+                )
             }
             "slack_reply_thread" => {
-                let ch = args.get("channel").and_then(Value::as_str).context("missing channel")?;
+                let ch = args
+                    .get("channel")
+                    .and_then(Value::as_str)
+                    .context("missing channel")?;
                 let thread_ts = args
                     .get("thread_ts")
                     .and_then(Value::as_str)
@@ -470,7 +532,12 @@ impl SlackConnector {
                     .json(&json!({ "channel": ch, "thread_ts": thread_ts, "text": text }))
                     .send()
                     .await?;
-                (r, format!("slack:thread:{ch}:{thread_ts}"), false, format!("Slack thread reply in {ch}"))
+                (
+                    r,
+                    format!("slack:thread:{ch}:{thread_ts}"),
+                    false,
+                    format!("Slack thread reply in {ch}"),
+                )
             }
             other => bail!("unknown slack tool `{other}`"),
         };

@@ -101,5 +101,50 @@ struct AgentCoreTests {
         #expect(env.config.requireApprovalForLocalWrite == true)
         #expect(env.config.deniedTools == ["gmail_archive"])
         #expect(env.config.gmailOauthClientId == "demo.apps.googleusercontent.com")
+        #expect(env.config.coderModel == "vllm/chamfer-qwen3-coder-30b-k64-v1")
+    }
+
+    @Test("Decodes unified CoderRunRecord and ExperienceSwitchResponse")
+    func decodesCoderRunAndExperienceSwitch() throws {
+        let swJson = """
+        {
+          "status": "switched",
+          "active_experience": "coder",
+          "target_model": "vllm/chamfer-qwen3-coder-30b-k64-v1",
+          "mlx_swap_triggered": true
+        }
+        """
+        let sw = try JSONDecoder().decode(ExperienceSwitchResponse.self, from: Data(swJson.utf8))
+        #expect(sw.activeExperience == "coder")
+        #expect(sw.mlxSwapTriggered == true)
+
+        let runJson = """
+        {
+          "id": "code-abc123",
+          "repo_path": "/tmp/demo",
+          "prompt": "Fix add",
+          "model": "vllm/chamfer-qwen3-coder-30b-k64-v1",
+          "execution_mode": "direct",
+          "status": "verified",
+          "response_text": "Fixed add.",
+          "unified_diff": "+    return a + b",
+          "files_changed": ["src/calc.py"],
+          "verified_ok": true,
+          "tests_passed": 1,
+          "tests_failed": 0,
+          "verify_output": "",
+          "input_tokens": 410,
+          "output_tokens": 55,
+          "total_tokens": 465,
+          "cost_usd": 0.0,
+          "combine_tier": null,
+          "subagents": [],
+          "created_at": "2026-12-24T10:00:00Z"
+        }
+        """
+        let run = try JSONDecoder().decode(CoderRunRecord.self, from: Data(runJson.utf8))
+        #expect(run.verifiedOk == true)
+        #expect(run.filesChanged == ["src/calc.py"])
+        #expect(run.totalTokens == 465)
     }
 }

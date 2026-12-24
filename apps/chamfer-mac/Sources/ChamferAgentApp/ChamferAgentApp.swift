@@ -16,6 +16,20 @@ struct ChamferAgentApp: App {
 
     init() {
         let state = AgentAppState()
+        let args = CommandLine.arguments
+        for idx in 0..<args.count {
+            if args[idx] == "--mode", idx + 1 < args.count {
+                let val = args[idx + 1].lowercased()
+                if val == "coder" || val == "coding" {
+                    state.launchModeOverride = .coder
+                } else if val == "assistant" || val == "agent" {
+                    state.launchModeOverride = .assistant
+                }
+            } else if args[idx] == "--repo", idx + 1 < args.count {
+                state.launchRepoOverride = args[idx + 1]
+            }
+        }
+
         var boundPort: UInt16 = 7878
         let rc = chamfer_agentd_start_embedded(nil, &boundPort)
         if rc == 0 {
@@ -26,14 +40,14 @@ struct ChamferAgentApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("Chamfer Agent") {
-            MainContentView(state: appState)
-                .frame(minWidth: 980, minHeight: 680)
+        WindowGroup("Chamfer") {
+            RootExperienceView(state: appState)
+                .frame(minWidth: 1000, minHeight: 700)
                 .task {
                     appState.start()
                 }
         }
-        .defaultSize(width: 1140, height: 760)
+        .defaultSize(width: 1180, height: 780)
 
         MenuBarExtra {
             MenuBarQuickView(state: appState)
@@ -42,7 +56,7 @@ struct ChamferAgentApp: App {
         } label: {
             let count = appState.pendingApprovals.count
             HStack(spacing: 4) {
-                Image(systemName: count > 0 ? "shield.lefthalf.filled.badge.checkmark" : "sparkles")
+                Image(systemName: count > 0 ? "shield.lefthalf.filled.badge.checkmark" : "cube.transparent")
                 if count > 0 {
                     Text("\(count)")
                 }
@@ -52,7 +66,119 @@ struct ChamferAgentApp: App {
     }
 }
 
-struct MainContentView: View {
+struct RootExperienceView: View {
+    @Bindable var state: AgentAppState
+
+    var body: some View {
+        Group {
+            if state.experience == .picker {
+                ExperiencePickerView(state: state)
+            } else {
+                UnifiedWorkspaceView(state: state)
+            }
+        }
+    }
+}
+
+struct UnifiedWorkspaceView: View {
+    @Bindable var state: AgentAppState
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Unified Top Experience Switcher Bar
+            HStack(spacing: 12) {
+                Button {
+                    state.experience = .picker
+                } label: {
+                    Label("Home", systemImage: "square.grid.2x2")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Picker(
+                    "Experience",
+                    selection: Binding(
+                        get: { state.experience },
+                        set: { next in
+                            Task { await state.selectExperience(next) }
+                        }
+                    )
+                ) {
+                    Label("Personal Assistant", systemImage: "sparkles").tag(AppExperience.assistant)
+                    Label("Coding Workspace", systemImage: "chevron.left.forwardslash.chevron.right").tag(AppExperience.coder)
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 340)
+
+                Spacer()
+
+                if let h = state.health {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(h.mlxRunning == true ? Color.green : Color.orange)
+                            .frame(width: 7, height: 7)
+                        Text(state.experience == .coder ? state.config.coderModel : state.config.model)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Button {
+                    state.experience = .assistant
+                    state.selectedTab = .settings
+                } label: {
+                    Image(systemName: "gearshape")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Settings & Policy")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(Color(nsColor: .windowBackgroundColor))
+
+            Divider()
+
+            if let err = state.errorMessage {
+                HStack {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                    Text(err)
+                        .font(.caption)
+                    Spacer()
+                    Button("Dismiss") { state.errorMessage = nil }
+                        .buttonStyle(.borderless)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color.red.opacity(0.10))
+            } else if let msg = state.statusMessage {
+                HStack {
+                    Image(systemName: "info.circle.fill")
+                        .foregroundStyle(.blue)
+                    Text(msg)
+                        .font(.caption)
+                        .lineLimit(1)
+                    Spacer()
+                    Button("Clear") { state.statusMessage = nil }
+                        .buttonStyle(.borderless)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(Color.blue.opacity(0.08))
+            }
+
+            if state.experience == .coder {
+                CoderWorkspaceView(state: state)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                AssistantSplitView(state: state)
+            }
+        }
+    }
+}
+
+struct AssistantSplitView: View {
     @Bindable var state: AgentAppState
 
     var body: some View {
@@ -93,10 +219,6 @@ struct MainContentView: View {
                         .help("Refresh engine state")
                     }
                     if let h = state.health {
-                        Text(h.model)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
                         Text("\(h.connectors) connectors · \(h.tools) tools")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
@@ -104,56 +226,25 @@ struct MainContentView: View {
                 }
                 .padding(10)
             }
-            .navigationTitle("Chamfer Agent")
+            .navigationTitle("Assistant")
         } detail: {
-            VStack(spacing: 0) {
-                if let err = state.errorMessage {
-                    HStack {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.red)
-                        Text(err)
-                            .font(.caption)
-                        Spacer()
-                        Button("Dismiss") { state.errorMessage = nil }
-                            .buttonStyle(.borderless)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(Color.red.opacity(0.10))
-                } else if let msg = state.statusMessage {
-                    HStack {
-                        Image(systemName: "info.circle.fill")
-                            .foregroundStyle(.blue)
-                        Text(msg)
-                            .font(.caption)
-                            .lineLimit(1)
-                        Spacer()
-                        Button("Clear") { state.statusMessage = nil }
-                            .buttonStyle(.borderless)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
-                    .background(Color.blue.opacity(0.08))
+            Group {
+                switch state.selectedTab {
+                case .goals:
+                    GoalsView(state: state)
+                case .approvals:
+                    ApprovalsView(state: state)
+                case .connectors:
+                    ConnectorsView(state: state)
+                case .memory:
+                    MemoryDreamView(state: state)
+                case .audit:
+                    AuditLogView(state: state)
+                case .settings:
+                    SettingsView(state: state)
                 }
-
-                Group {
-                    switch state.selectedTab {
-                    case .goals:
-                        GoalsView(state: state)
-                    case .approvals:
-                        ApprovalsView(state: state)
-                    case .connectors:
-                        ConnectorsView(state: state)
-                    case .memory:
-                        MemoryDreamView(state: state)
-                    case .audit:
-                        AuditLogView(state: state)
-                    case .settings:
-                        SettingsView(state: state)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 }
@@ -164,7 +255,7 @@ struct MenuBarQuickView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Chamfer Agent")
+                Text("Chamfer")
                     .font(.headline)
                 Spacer()
                 Circle()
@@ -175,8 +266,26 @@ struct MenuBarQuickView: View {
                     .foregroundStyle(.secondary)
             }
 
+            HStack(spacing: 8) {
+                Button {
+                    Task { await state.selectExperience(.assistant) }
+                    NSApp.activate(ignoringOtherApps: true)
+                } label: {
+                    Label("Assistant", systemImage: "sparkles").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    Task { await state.selectExperience(.coder) }
+                    NSApp.activate(ignoringOtherApps: true)
+                } label: {
+                    Label("Coder", systemImage: "chevron.left.forwardslash.chevron.right").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+            }
+
             HStack(spacing: 6) {
-                TextField("Ask Chamfer Agent...", text: $state.quickPrompt)
+                TextField("Quick Assistant Goal...", text: $state.quickPrompt)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { submit() }
                 Button("Run") { submit() }
@@ -201,6 +310,7 @@ struct MenuBarQuickView: View {
                         }
                         Spacer()
                         Button("Review") {
+                            state.experience = .assistant
                             state.selectedTab = .approvals
                             NSApp.activate(ignoringOtherApps: true)
                         }
@@ -211,7 +321,7 @@ struct MenuBarQuickView: View {
 
             Divider()
             HStack {
-                Button("Open Window") {
+                Button("Open Chamfer") {
                     NSApp.activate(ignoringOtherApps: true)
                 }
                 Spacer()

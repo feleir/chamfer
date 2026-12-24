@@ -67,11 +67,19 @@ impl GmailConnector {
 
     /// Injects an extra demo message (used for red-team / integration tests).
     pub fn push_demo_email(&self, email: DemoEmail) {
-        self.demo.lock().expect("demo mailbox poisoned").messages.push(email);
+        self.demo
+            .lock()
+            .expect("demo mailbox poisoned")
+            .messages
+            .push(email);
     }
 
     pub fn sent_demo_emails(&self) -> Vec<Value> {
-        self.demo.lock().expect("demo mailbox poisoned").sent.clone()
+        self.demo
+            .lock()
+            .expect("demo mailbox poisoned")
+            .sent
+            .clone()
     }
 
     fn live_token(&self) -> Option<String> {
@@ -255,8 +263,15 @@ impl GmailConnector {
         let mut mb = self.demo.lock().expect("demo mailbox poisoned");
         match tool_name {
             "gmail_search" => {
-                let q = args.get("query").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
-                let max_r = args.get("max_results").and_then(Value::as_u64).unwrap_or(10) as usize;
+                let q = args
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let max_r = args
+                    .get("max_results")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(10) as usize;
                 let terms: Vec<&str> = q
                     .split(|c: char| !c.is_alphanumeric() && c != '#' && c != '.' && c != '-')
                     .filter(|t| t.len() >= 2)
@@ -266,7 +281,8 @@ impl GmailConnector {
                     if mb.archived_ids.contains(&m.id) && !q.contains("archive") {
                         continue;
                     }
-                    let hay = format!("{} {} {} {}", m.from, m.subject, m.body, m.date).to_ascii_lowercase();
+                    let hay = format!("{} {} {} {}", m.from, m.subject, m.body, m.date)
+                        .to_ascii_lowercase();
                     if terms.is_empty() || terms.iter().any(|t| hay.contains(t)) {
                         hits.push(json!({
                             "id": m.id,
@@ -312,7 +328,10 @@ impl GmailConnector {
                 })
             }
             "gmail_list_drafts" => {
-                let max_r = args.get("max_results").and_then(Value::as_u64).unwrap_or(10) as usize;
+                let max_r = args
+                    .get("max_results")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(10) as usize;
                 let drafts: Vec<_> = mb.drafts.iter().rev().take(max_r).cloned().collect();
                 Ok(ToolExecutionResult {
                     source_tag: "gmail:drafts".into(),
@@ -346,7 +365,8 @@ impl GmailConnector {
                 mb.archived_ids.insert(mid.to_string());
                 Ok(ToolExecutionResult {
                     source_tag: format!("gmail:archive:{mid}"),
-                    content: json!({"archived": true, "message_id": mid, "mode": "demo"}).to_string(),
+                    content: json!({"archived": true, "message_id": mid, "mode": "demo"})
+                        .to_string(),
                     external_untrusted: false,
                     citation_label: Some(format!("Archived Gmail {mid}")),
                 })
@@ -354,10 +374,7 @@ impl GmailConnector {
             "gmail_send" | "gmail_reply_thread" => {
                 let id = format!("sent_{}", mb.sent.len() + 1);
                 let reply_to = args.get("message_id").and_then(Value::as_str);
-                let thread_id = args
-                    .get("thread_id")
-                    .and_then(Value::as_str)
-                    .or(reply_to);
+                let thread_id = args.get("thread_id").and_then(Value::as_str).or(reply_to);
                 let subject = args
                     .get("subject")
                     .and_then(Value::as_str)
@@ -444,7 +461,10 @@ impl GmailConnector {
                 })
             }
             "gmail_list_drafts" => {
-                let max_r = args.get("max_results").and_then(Value::as_u64).unwrap_or(10);
+                let max_r = args
+                    .get("max_results")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(10);
                 let resp = self
                     .client
                     .get(format!("{}/drafts", self.base_url))
@@ -489,7 +509,10 @@ impl GmailConnector {
                 })
             }
             "gmail_create_draft" | "gmail_send" | "gmail_reply_thread" => {
-                let to = args.get("to").and_then(Value::as_str).context("missing to")?;
+                let to = args
+                    .get("to")
+                    .and_then(Value::as_str)
+                    .context("missing to")?;
                 let subject = args.get("subject").and_then(Value::as_str).unwrap_or("Re:");
                 let body_txt = args.get("body").and_then(Value::as_str).unwrap_or("");
                 let reply_mid = args.get("message_id").and_then(Value::as_str);

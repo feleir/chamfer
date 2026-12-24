@@ -1,3 +1,4 @@
+use crate::coder::{CoderEngine, CoderRunInput};
 use crate::config::AgentConfig;
 use crate::orchestrator::AgentOrchestrator;
 use anyhow::{Context, Result};
@@ -11,7 +12,7 @@ use axum::{
     },
     routing::{delete, get, post},
 };
-use chamfer_llm::{PricingRegistry, ProviderRouter};
+use chamfer_llm::{PricingRegistry, ProviderRouter, VllmMlxManager};
 use chamfer_memory::AgentMemoryStore;
 use chamfer_policy::ApprovalDecision;
 use chamfer_tools::{
@@ -38,6 +39,8 @@ pub struct PendingOAuth {
 #[derive(Clone)]
 pub struct AppState {
     pub agent: Arc<AgentOrchestrator>,
+    pub coder: CoderEngine,
+    pub active_experience: Arc<RwLock<String>>,
     pub connectors_dir: PathBuf,
     pub config_path: PathBuf,
     pub config: Arc<RwLock<AgentConfig>>,
@@ -51,6 +54,8 @@ impl AppState {
     pub fn for_testing(agent: Arc<AgentOrchestrator>, dir: PathBuf) -> Self {
         Self {
             agent,
+            coder: CoderEngine::new(),
+            active_experience: Arc::new(RwLock::new("assistant".into())),
             connectors_dir: dir.join("connectors"),
             config_path: dir.join("agent.toml"),
             config: Arc::new(RwLock::new(AgentConfig::default())),
@@ -113,15 +118,19 @@ pub async fn build_runtime_state(
 
     let policy = cfg.build_policy();
     let agent = Arc::new(AgentOrchestrator::new(
-        &cfg.model,
-        llm,
-        tools,
-        memory,
-        policy,
+        &cfg.model, llm, tools, memory, policy,
     ));
+
+    let initial_exp = if cfg.default_experience == "coder" {
+        "coder".to_string()
+    } else {
+        "assistant".to_string()
+    };
 
     Ok(AppState {
         agent,
+        coder: CoderEngine::new(),
+        active_experience: Arc::new(RwLock::new(initial_exp)),
         connectors_dir: conn_dir,
         config_path,
         config: Arc::new(RwLock::new(cfg)),
@@ -137,13 +146,23 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/health", get(health))
         .route("/v1/events", get(sse_events))
         .route("/v1/config", get(get_config).put(update_config))
+        .route("/v1/experience/switch", post(switch_experience))
+        .route("/v1/coder/state", get(coder_state))
+        .route("/v1/coder/open", post(coder_open_repo))
+        .route("/v1/coder/plan", post(coder_plan_task))
+        .route("/v1/coder/run", post(coder_run_task))
+        .route("/v1/coder/clear", post(coder_clear_chat))
+        .route("/v1/coder/dream", post(coder_run_dream))
         .route("/v1/goals", get(list_goals).post(submit_goal))
         .route("/v1/goals/{id}", get(get_goal))
         .route("/v1/approvals", get(list_approvals))
         .route("/v1/approvals/{id}/decide", post(decide_approval))
         .route("/v1/connectors", get(list_connectors))
         .route("/v1/connectors/secret", post(save_connector_secret))
-        .route("/v1/connectors/declarative", post(install_declarative_connector))
+        .route(
+            "/v1/connectors/declarative",
+            post(install_declarative_connector),
+        )
         .route("/v1/mcp/add", post(add_mcp_server))
         .route("/v1/oauth/gmail/start", post(start_gmail_oauth))
         .route("/v1/oauth/gmail/callback", get(gmail_oauth_callback))
@@ -160,10 +179,20 @@ async fn health(State(st): State<AppState>) -> Json<Value> {
     let connectors = st.agent.tools.list_connectors();
     let dream = st.agent.memory.dream_stats().ok();
     let cfg = st.config.read().expect("config lock poisoned").clone();
+    let active_experience = st
+        .active_experience
+        .read()
+        .expect("experience lock poisoned")
+        .clone();
+    let mlx_status = VllmMlxManager::default().status().await;
     Json(json!({
         "status": "ok",
         "service": "chamfer-agentd",
+        "active_experience": active_experience,
         "model": st.agent.model_spec(),
+        "coder_model": cfg.coder_model,
+        "mlx_running": mlx_status.running,
+        "mlx_active_models": mlx_status.active_models,
         "demo_mode": cfg.demo_mode,
         "offline": cfg.offline,
         "pending_approvals": pending_approvals,
@@ -171,6 +200,239 @@ async fn health(State(st): State<AppState>) -> Json<Value> {
         "tools": st.agent.tools.all_tools().len(),
         "dream": dream,
     }))
+}
+
+#[derive(Deserialize)]
+struct SwitchExperienceBody {
+    experience: String,
+    #[serde(default)]
+    skip_mlx_swap: bool,
+}
+
+/// Switches between `"assistant"` and `"coder"` experiences, cleanly swapping the single
+/// active MLX slot on 16 GB Apple Silicon Macs (`chamfer-assistant-30b-k64-v1` <-> `chamfer-qwen3-coder-30b-k64-v1`).
+async fn switch_experience(
+    State(st): State<AppState>,
+    Json(body): Json<SwitchExperienceBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let exp = match body.experience.trim().to_ascii_lowercase().as_str() {
+        "coder" | "coding" => "coder".to_string(),
+        "assistant" | "agent" => "assistant".to_string(),
+        other => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(
+                    json!({"error": format!("unknown experience `{other}` (use `assistant` or `coder`)")}),
+                ),
+            ));
+        }
+    };
+
+    *st.active_experience
+        .write()
+        .expect("experience lock poisoned") = exp.clone();
+
+    let cfg = st.config.read().expect("config lock poisoned").clone();
+    let target_model = if exp == "coder" {
+        cfg.coder_model.clone()
+    } else {
+        cfg.model.clone()
+    };
+
+    let mut swap_triggered = false;
+    if !body.skip_mlx_swap && cfg.auto_start_mlx && target_model.starts_with("vllm/") {
+        swap_triggered = true;
+        let model_for_bg = target_model.clone();
+        tokio::spawn(async move {
+            let (_, model_id) = PricingRegistry::split_model_spec(&model_for_bg);
+            if let Ok(pricing) = PricingRegistry::load_builtin() {
+                let mgr = VllmMlxManager::default();
+                let cur = mgr.status().await;
+                if !(cur.running && cur.active_models.iter().any(|m| m == &model_id)) {
+                    let _ = mgr
+                        .ensure_speculative_serving_with_progress(
+                            &model_id,
+                            None,
+                            true,
+                            &pricing,
+                            |_| {},
+                        )
+                        .await;
+                }
+            }
+        });
+    }
+
+    Ok(Json(json!({
+        "status": "switched",
+        "active_experience": exp,
+        "target_model": target_model,
+        "mlx_swap_triggered": swap_triggered
+    })))
+}
+
+async fn coder_state(State(st): State<AppState>) -> Json<Value> {
+    let cfg = st.config.read().expect("config lock poisoned").clone();
+    let mlx = VllmMlxManager::default().status().await;
+    Json(json!({
+        "coder_model": cfg.coder_model,
+        "active_repo": st.coder.active_repo(),
+        "recent_repos": cfg.recent_repos,
+        "runs": st.coder.list_runs(),
+        "mlx_running": mlx.running,
+        "mlx_active_models": mlx.active_models,
+    }))
+}
+
+#[derive(Deserialize)]
+struct OpenRepoBody {
+    repo_path: String,
+}
+
+async fn coder_open_repo(
+    State(st): State<AppState>,
+    Json(body): Json<OpenRepoBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let overview = st
+        .coder
+        .open_repo(&PathBuf::from(&body.repo_path))
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": e.to_string()})),
+            )
+        })?;
+
+    let updated_cfg = {
+        let mut guard = st.config.write().expect("config lock poisoned");
+        guard.push_recent_repo(&overview.repo_path);
+        guard.clone()
+    };
+    let _ = updated_cfg.save(&st.config_path);
+
+    Ok(Json(json!({
+        "repo": overview,
+        "recent_repos": updated_cfg.recent_repos
+    })))
+}
+
+#[derive(Deserialize)]
+struct PlanTaskBody {
+    repo_path: Option<String>,
+    prompt: String,
+}
+
+async fn coder_plan_task(
+    State(st): State<AppState>,
+    Json(body): Json<PlanTaskBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let target = match body.repo_path.as_deref() {
+        Some(p) if !p.trim().is_empty() => PathBuf::from(p),
+        _ => match st.coder.active_repo() {
+            Some(ov) => PathBuf::from(ov.repo_path),
+            None => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "Open a project folder first"})),
+                ));
+            }
+        },
+    };
+    let cfg = st.config.read().expect("config lock poisoned").clone();
+    st.coder
+        .plan_task(&target, &body.prompt, &cfg.coder_model, cfg.offline)
+        .await
+        .map(Json)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+        })
+}
+
+async fn coder_run_task(
+    State(st): State<AppState>,
+    Json(body): Json<CoderRunInput>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if body.prompt.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "prompt must not be empty"})),
+        ));
+    }
+    let cfg = st.config.read().expect("config lock poisoned").clone();
+    let rec = st
+        .coder
+        .run_task(body, &cfg.coder_model, cfg.offline)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+        })?;
+
+    let _ = st.agent.memory.record_audit(
+        None,
+        "coder_run",
+        Some(&rec.execution_mode),
+        Some(&rec.status),
+        false,
+        &format!(
+            "repo={} files={:?} tokens={} verified={:?}",
+            rec.repo_path, rec.files_changed, rec.total_tokens, rec.verified_ok
+        ),
+    );
+    Ok(Json(serde_json::to_value(rec).unwrap_or_default()))
+}
+
+#[derive(Deserialize)]
+struct RepoOnlyBody {
+    repo_path: Option<String>,
+}
+
+async fn coder_clear_chat(
+    State(st): State<AppState>,
+    Json(body): Json<RepoOnlyBody>,
+) -> Json<Value> {
+    let key = body
+        .repo_path
+        .or_else(|| st.coder.active_repo().map(|r| r.repo_path))
+        .unwrap_or_default();
+    if !key.is_empty() {
+        st.coder.clear_conversation(&key);
+    }
+    Json(json!({"status": "cleared", "repo_path": key}))
+}
+
+async fn coder_run_dream(
+    State(st): State<AppState>,
+    Json(body): Json<RepoOnlyBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let target = match body.repo_path.as_deref() {
+        Some(p) if !p.trim().is_empty() => PathBuf::from(p),
+        _ => match st.coder.active_repo() {
+            Some(ov) => PathBuf::from(ov.repo_path),
+            None => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "Open a project folder first"})),
+                ));
+            }
+        },
+    };
+    let cfg = st.config.read().expect("config lock poisoned").clone();
+    st.coder
+        .run_code_dream(&target, &cfg.coder_model, cfg.offline)
+        .await
+        .map(Json)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+        })
 }
 
 async fn get_config(State(st): State<AppState>) -> Json<Value> {
@@ -195,12 +457,19 @@ async fn update_config(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let prev = st.config.read().expect("config lock poisoned").clone();
     if new_cfg.model != prev.model || new_cfg.offline != prev.offline {
-        let pricing = PricingRegistry::load_builtin()
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+        let pricing = PricingRegistry::load_builtin().map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+        })?;
         let router = ProviderRouter::new(pricing, None).with_offline(new_cfg.offline);
-        let llm = router
-            .resolve(&new_cfg.model)
-            .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))))?;
+        let llm = router.resolve(&new_cfg.model).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": e.to_string()})),
+            )
+        })?;
         st.agent.set_model_and_llm(new_cfg.model.clone(), llm);
     }
 
@@ -215,9 +484,12 @@ async fn update_config(
         l.set_demo_mode(new_cfg.demo_mode);
     }
 
-    new_cfg
-        .save(&st.config_path)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+    new_cfg.save(&st.config_path).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+    })?;
     *st.config.write().expect("config lock poisoned") = new_cfg.clone();
 
     let _ = st.agent.memory.record_audit(
@@ -249,7 +521,12 @@ async fn add_mcp_server(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let conn = McpStdioConnector::connect(mcp_cfg.clone())
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))))?;
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": e.to_string()})),
+            )
+        })?;
     let status = conn.status();
     st.agent.tools.register(Arc::new(conn));
 
@@ -483,7 +760,12 @@ async fn list_goals(State(st): State<AppState>) -> Result<Json<Value>, (StatusCo
         .memory
         .list_goals(50)
         .map(|g| Json(json!({ "goals": g })))
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+        })
 }
 
 async fn get_goal(
@@ -492,8 +774,14 @@ async fn get_goal(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     match st.agent.memory.get_goal(&id) {
         Ok(Some(g)) => Ok(Json(serde_json::to_value(g).unwrap_or_default())),
-        Ok(None) => Err((StatusCode::NOT_FOUND, Json(json!({"error": "goal not found"})))),
-        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()})))),
+        Ok(None) => Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "goal not found"})),
+        )),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )),
     }
 }
 
@@ -517,7 +805,10 @@ async fn decide_approval(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     match st.agent.decide_approval(&id, decision).await {
         Ok((req, output)) => Ok(Json(json!({ "approval": req, "execution_output": output }))),
-        Err(err) => Err((StatusCode::BAD_REQUEST, Json(json!({"error": err.to_string()})))),
+        Err(err) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": err.to_string()})),
+        )),
     }
 }
 
@@ -539,7 +830,12 @@ async fn save_connector_secret(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     write_secret(&body.keychain_service, &body.token)
         .map(|_| Json(json!({"status": "saved_to_keychain", "service": body.keychain_service})))
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))))
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": e.to_string()})),
+            )
+        })
 }
 
 #[derive(Deserialize)]
@@ -552,8 +848,12 @@ async fn install_declarative_connector(
     State(st): State<AppState>,
     Json(body): Json<DeclarativeBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let conn = DeclarativeConnector::from_toml_str(&body.toml_content)
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))))?;
+    let conn = DeclarativeConnector::from_toml_str(&body.toml_content).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": e.to_string()})),
+        )
+    })?;
     let safe_name: String = body
         .filename
         .chars()
@@ -566,11 +866,17 @@ async fn install_declarative_connector(
     };
     let _ = std::fs::create_dir_all(&st.connectors_dir);
     let path = st.connectors_dir.join(&final_name);
-    std::fs::write(&path, &body.toml_content)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+    std::fs::write(&path, &body.toml_content).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+    })?;
     let status = conn.status();
     st.agent.tools.register(Arc::new(conn));
-    Ok(Json(json!({"status": "installed", "path": path.display().to_string(), "connector": status})))
+    Ok(Json(
+        json!({"status": "installed", "path": path.display().to_string(), "connector": status}),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -587,12 +893,22 @@ async fn list_memory(
         .agent
         .memory
         .list_facts(mq.domain.as_deref())
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+        })?;
     let episodes = st
         .agent
         .memory
         .search_episodes(mq.q.as_deref().unwrap_or(""), None, 12)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+        })?;
     Ok(Json(json!({ "facts": facts, "episodes": episodes })))
 }
 
@@ -628,7 +944,12 @@ async fn upsert_memory(
             body.confidence,
         )
         .map(|f| Json(serde_json::to_value(f).unwrap_or_default()))
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))))
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": e.to_string()})),
+            )
+        })
 }
 
 async fn delete_memory(
@@ -639,7 +960,12 @@ async fn delete_memory(
         .memory
         .delete_fact(&id)
         .map(|deleted| Json(json!({ "deleted": deleted, "id": id })))
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+        })
 }
 
 async fn dream_stats(State(st): State<AppState>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
@@ -647,14 +973,24 @@ async fn dream_stats(State(st): State<AppState>) -> Result<Json<Value>, (StatusC
         .memory
         .dream_stats()
         .map(|s| Json(serde_json::to_value(s).unwrap_or_default()))
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+        })
 }
 
 async fn run_dream(State(st): State<AppState>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     st.agent
         .run_dream_pass()
         .map(|r| Json(serde_json::to_value(r).unwrap_or_default()))
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+        })
 }
 
 async fn list_audit(State(st): State<AppState>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
@@ -662,5 +998,10 @@ async fn list_audit(State(st): State<AppState>) -> Result<Json<Value>, (StatusCo
         .memory
         .list_audit(100)
         .map(|entries| Json(json!({ "audit": entries })))
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+        })
 }

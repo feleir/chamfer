@@ -6,12 +6,22 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-/// Persistent configuration stored at `~/.config/chamfer/agent.toml`.
-/// Never stores plaintext OAuth or API secrets — credentials live strictly in OS Keychain.
+pub const DEFAULT_CODER_MODEL: &str = "vllm/chamfer-qwen3-coder-30b-k64-v1";
+
+/// Persistent unified configuration stored at `~/.config/chamfer/agent.toml`.
+/// Shared by the unified macOS `Chamfer.app` (Personal Assistant + Coding Workspace)
+/// and `chamfer-agentd` CLI. Credentials live strictly in macOS Keychain.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentConfig {
     #[serde(default = "default_model")]
     pub model: String,
+    #[serde(default = "default_coder_model")]
+    pub coder_model: String,
+    /// `"picker"` (show experience chooser on launch), `"assistant"`, or `"coder"`.
+    #[serde(default = "default_experience")]
+    pub default_experience: String,
+    #[serde(default)]
+    pub recent_repos: Vec<String>,
     #[serde(default = "default_bind")]
     pub bind: String,
     #[serde(default)]
@@ -36,6 +46,14 @@ fn default_model() -> String {
     DEFAULT_ASSISTANT_MODEL.to_string()
 }
 
+fn default_coder_model() -> String {
+    DEFAULT_CODER_MODEL.to_string()
+}
+
+fn default_experience() -> String {
+    "picker".to_string()
+}
+
 fn default_bind() -> String {
     "127.0.0.1:7878".to_string()
 }
@@ -52,6 +70,9 @@ impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             model: default_model(),
+            coder_model: default_coder_model(),
+            default_experience: default_experience(),
+            recent_repos: Vec::new(),
             bind: default_bind(),
             demo_mode: false,
             offline: false,
@@ -100,9 +121,14 @@ impl AgentConfig {
                 .with_context(|| format!("failed creating {}", parent.display()))?;
         }
         let body = toml::to_string_pretty(self).context("failed serializing agent.toml")?;
-        std::fs::write(path, body)
-            .with_context(|| format!("failed writing {}", path.display()))?;
+        std::fs::write(path, body).with_context(|| format!("failed writing {}", path.display()))?;
         Ok(())
+    }
+
+    pub fn push_recent_repo(&mut self, repo_path: &str) {
+        self.recent_repos.retain(|r| r != repo_path);
+        self.recent_repos.insert(0, repo_path.to_string());
+        self.recent_repos.truncate(12);
     }
 
     pub fn build_policy(&self) -> PolicyEngine {

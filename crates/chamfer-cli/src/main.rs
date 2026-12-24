@@ -356,6 +356,15 @@ enum Commands {
         #[command(subcommand)]
         action: BenchAction,
     },
+
+    /// Launch the unified native macOS Chamfer.app (Personal Assistant + Coding Workspace)
+    App {
+        /// Optional project folder to open directly in Coding Workspace mode (defaults to `--repo` if `--mode coder`)
+        path: Option<PathBuf>,
+        /// Startup experience (`picker`, `coder`, or `assistant`)
+        #[arg(long)]
+        mode: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -830,6 +839,9 @@ async fn main() -> Result<()> {
                 scorecard: Arc::new(Mutex::new(Default::default())),
             };
             run_eval_proxy_server(&bind, state).await?;
+        }
+        Commands::App { path, mode } => {
+            launch_unified_macos_app(path.as_deref(), mode.as_deref(), &cli.repo)?;
         }
         Commands::Bench { action } => match action {
             BenchAction::Repomap { queries } => {
@@ -4653,6 +4665,77 @@ async fn cmd_review(
         println!("\n=== Local AI Review ($0.00) ===\n{}", r.content.trim());
     }
     Ok(())
+}
+
+fn launch_unified_macos_app(
+    explicit_path: Option<&Path>,
+    explicit_mode: Option<&str>,
+    fallback_repo: &Path,
+) -> Result<()> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (explicit_path, explicit_mode, fallback_repo);
+        anyhow::bail!(
+            "`chamfer app` launches the native macOS SwiftUI Chamfer.app (macOS 14+ only). Use `chamfer` for the cross-platform TUI."
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        let mut candidates = vec![
+            PathBuf::from("/Applications/Chamfer.app"),
+            PathBuf::from(&home).join("Applications/Chamfer.app"),
+            PathBuf::from("apps/chamfer-mac/.build/Chamfer.app"),
+        ];
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(root) = exe
+                .parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent())
+        {
+            candidates.push(root.join("apps/chamfer-mac/.build/Chamfer.app"));
+        }
+
+        let app_bundle = candidates.into_iter().find(|p| p.is_dir()).with_context(|| {
+            "Chamfer.app not found in /Applications, ~/Applications, or apps/chamfer-mac/.build/Chamfer.app.\nBuild it with: ./scripts/build-chamfer-mac.sh"
+        })?;
+
+        let mut open_args: Vec<String> = vec!["-a".into(), app_bundle.display().to_string()];
+        let mut pass_args: Vec<String> = Vec::new();
+        if let Some(m) = explicit_mode {
+            pass_args.push("--mode".into());
+            pass_args.push(m.to_string());
+        } else if explicit_path.is_some() {
+            pass_args.push("--mode".into());
+            pass_args.push("coder".into());
+        }
+        if let Some(p) = explicit_path.or_else(|| {
+            if explicit_mode == Some("coder") {
+                Some(fallback_repo)
+            } else {
+                None
+            }
+        }) {
+            let canon = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+            pass_args.push("--repo".into());
+            pass_args.push(canon.display().to_string());
+        }
+        if !pass_args.is_empty() {
+            open_args.push("--args".into());
+            open_args.extend(pass_args);
+        }
+
+        let status = std::process::Command::new("/usr/bin/open")
+            .args(&open_args)
+            .status()
+            .context("failed invoking /usr/bin/open for Chamfer.app")?;
+        if !status.success() {
+            anyhow::bail!("failed launching {}", app_bundle.display());
+        }
+        println!("Launched {}", app_bundle.display());
+        Ok(())
+    }
 }
 
 #[cfg(test)]

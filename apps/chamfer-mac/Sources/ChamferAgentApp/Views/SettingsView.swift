@@ -31,12 +31,39 @@ struct SettingsView: View {
 
                 // Model & Runtime
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Local Model & Runtime")
+                    Text("Experience & Local Models")
                         .font(.headline)
 
                     HStack {
-                        Text("Preset Model")
-                            .frame(width: 140, alignment: .leading)
+                        Text("On Launch")
+                            .frame(width: 150, alignment: .leading)
+                        Picker("", selection: $state.config.defaultExperience) {
+                            Text("Ask me (Experience Picker)").tag("picker")
+                            Text("Personal Assistant").tag("assistant")
+                            Text("Coding Workspace").tag("coder")
+                        }
+                        .labelsHidden()
+                    }
+
+                    HStack {
+                        Text("Assistant Model")
+                            .frame(width: 150, alignment: .leading)
+                        TextField("vllm/chamfer-assistant-30b-k64-v1", text: $state.config.model)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption.monospaced())
+                    }
+
+                    HStack {
+                        Text("Coder Model")
+                            .frame(width: 150, alignment: .leading)
+                        TextField("vllm/chamfer-qwen3-coder-30b-k64-v1", text: $state.config.coderModel)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption.monospaced())
+                    }
+
+                    HStack {
+                        Text("Quick Preset")
+                            .frame(width: 150, alignment: .leading)
                         Picker("", selection: $state.config.model) {
                             ForEach(state.recommendedModels, id: \.self) { m in
                                 Text(m).tag(m)
@@ -48,15 +75,7 @@ struct SettingsView: View {
                         .labelsHidden()
                     }
 
-                    HStack {
-                        Text("Custom Model Spec")
-                            .frame(width: 140, alignment: .leading)
-                        TextField("vllm/chamfer-assistant-30b-k64-v1", text: $state.config.model)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.caption.monospaced())
-                    }
-
-                    Toggle("Auto-start Apple Silicon MLX server on app launch", isOn: $state.config.autoStartMlx)
+                    Toggle("Auto-start & auto-swap single 16 GB Apple Silicon MLX slot", isOn: $state.config.autoStartMlx)
                     Toggle("Force Demo Sandbox Mode (ignore live Gmail/Slack/Calendar)", isOn: $state.config.demoMode)
                     Toggle("Offline Air-Gap Lock (block all cloud LLM endpoints)", isOn: $state.config.offline)
                 }

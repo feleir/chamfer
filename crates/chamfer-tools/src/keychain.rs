@@ -1,4 +1,7 @@
-use anyhow::{Context, Result, bail};
+#[cfg(target_os = "macos")]
+use anyhow::Context;
+use anyhow::{Result, bail};
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
 /// Reads a connector credential without plaintext storage:
@@ -57,7 +60,9 @@ pub fn write_secret(keychain_service: &str, secret_value: &str) -> Result<()> {
                 secret_value.trim(),
             ])
             .status()
-            .with_context(|| format!("failed to invoke macOS security CLI for `{keychain_service}`"))?;
+            .with_context(|| {
+                format!("failed to invoke macOS security CLI for `{keychain_service}`")
+            })?;
         if !status.success() {
             bail!("macOS Keychain rejected saving secret for `{keychain_service}`");
         }

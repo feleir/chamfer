@@ -106,14 +106,25 @@ public struct DreamStats: Codable, Equatable, Sendable {
 public struct HealthResponse: Codable, Equatable, Sendable {
     public let status: String
     public let service: String
+    public let activeExperience: String?
     public let model: String
+    public let coderModel: String?
+    public let mlxRunning: Bool?
+    public let mlxActiveModels: [String]?
+    public let demoMode: Bool?
+    public let offline: Bool?
     public let pendingApprovals: Int
     public let connectors: Int
     public let tools: Int
     public let dream: DreamStats?
 
     enum CodingKeys: String, CodingKey {
-        case status, service, model, connectors, tools, dream
+        case status, service, model, offline, connectors, tools, dream
+        case activeExperience = "active_experience"
+        case coderModel = "coder_model"
+        case mlxRunning = "mlx_running"
+        case mlxActiveModels = "mlx_active_models"
+        case demoMode = "demo_mode"
         case pendingApprovals = "pending_approvals"
     }
 }
@@ -475,6 +486,9 @@ public struct McpServerConfig: Codable, Equatable, Identifiable, Sendable {
 
 public struct AgentConfigModel: Codable, Equatable, Sendable {
     public var model: String
+    public var coderModel: String
+    public var defaultExperience: String
+    public var recentRepos: [String]
     public var bind: String
     public var demoMode: Bool
     public var offline: Bool
@@ -487,6 +501,9 @@ public struct AgentConfigModel: Codable, Equatable, Sendable {
 
     public init(
         model: String = "vllm/chamfer-assistant-30b-k64-v1",
+        coderModel: String = "vllm/chamfer-qwen3-coder-30b-k64-v1",
+        defaultExperience: String = "picker",
+        recentRepos: [String] = [],
         bind: String = "127.0.0.1:7878",
         demoMode: Bool = false,
         offline: Bool = false,
@@ -498,6 +515,9 @@ public struct AgentConfigModel: Codable, Equatable, Sendable {
         mcpServers: [McpServerConfig] = []
     ) {
         self.model = model
+        self.coderModel = coderModel
+        self.defaultExperience = defaultExperience
+        self.recentRepos = recentRepos
         self.bind = bind
         self.demoMode = demoMode
         self.offline = offline
@@ -511,6 +531,9 @@ public struct AgentConfigModel: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case model, bind, offline
+        case coderModel = "coder_model"
+        case defaultExperience = "default_experience"
+        case recentRepos = "recent_repos"
         case demoMode = "demo_mode"
         case autoStartMlx = "auto_start_mlx"
         case speculativeMode = "speculative_mode"
@@ -518,6 +541,161 @@ public struct AgentConfigModel: Codable, Equatable, Sendable {
         case deniedTools = "denied_tools"
         case gmailOauthClientId = "gmail_oauth_client_id"
         case mcpServers = "mcp_servers"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.model = try c.decodeIfPresent(String.self, forKey: .model) ?? "vllm/chamfer-assistant-30b-k64-v1"
+        self.coderModel = try c.decodeIfPresent(String.self, forKey: .coderModel) ?? "vllm/chamfer-qwen3-coder-30b-k64-v1"
+        self.defaultExperience = try c.decodeIfPresent(String.self, forKey: .defaultExperience) ?? "picker"
+        self.recentRepos = try c.decodeIfPresent([String].self, forKey: .recentRepos) ?? []
+        self.bind = try c.decodeIfPresent(String.self, forKey: .bind) ?? "127.0.0.1:7878"
+        self.demoMode = try c.decodeIfPresent(Bool.self, forKey: .demoMode) ?? false
+        self.offline = try c.decodeIfPresent(Bool.self, forKey: .offline) ?? false
+        self.autoStartMlx = try c.decodeIfPresent(Bool.self, forKey: .autoStartMlx) ?? true
+        self.speculativeMode = try c.decodeIfPresent(String.self, forKey: .speculativeMode) ?? "suffix"
+        self.requireApprovalForLocalWrite = try c.decodeIfPresent(Bool.self, forKey: .requireApprovalForLocalWrite) ?? false
+        self.deniedTools = try c.decodeIfPresent([String].self, forKey: .deniedTools) ?? []
+        self.gmailOauthClientId = try c.decodeIfPresent(String.self, forKey: .gmailOauthClientId)
+        self.mcpServers = try c.decodeIfPresent([McpServerConfig].self, forKey: .mcpServers) ?? []
+    }
+}
+
+// MARK: - Unified Experience Switcher & Coding Workspace
+
+public struct ExperienceSwitchResponse: Codable, Sendable {
+    public let status: String
+    public let activeExperience: String
+    public let targetModel: String
+    public let mlxSwapTriggered: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case activeExperience = "active_experience"
+        case targetModel = "target_model"
+        case mlxSwapTriggered = "mlx_swap_triggered"
+    }
+}
+
+public struct RepoOverview: Codable, Equatable, Sendable {
+    public let repoPath: String
+    public let repoName: String
+    public let isGitRepo: Bool
+    public let branch: String
+    public let dirtyFiles: [String]
+    public let indexedFiles: Int
+    public let totalSymbols: Int
+    public let topFiles: [String]
+    public let repomapPreview: String
+
+    enum CodingKeys: String, CodingKey {
+        case branch
+        case repoPath = "repo_path"
+        case repoName = "repo_name"
+        case isGitRepo = "is_git_repo"
+        case dirtyFiles = "dirty_files"
+        case indexedFiles = "indexed_files"
+        case totalSymbols = "total_symbols"
+        case topFiles = "top_files"
+        case repomapPreview = "repomap_preview"
+    }
+}
+
+public struct OpenRepoResponse: Codable, Sendable {
+    public let repo: RepoOverview
+    public let recentRepos: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case repo
+        case recentRepos = "recent_repos"
+    }
+}
+
+public struct SubagentExecutionSummary: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { "\(wave)-\(agentId)" }
+    public let agentId: String
+    public let wave: Int
+    public let ownedFiles: [String]
+    public let filesChanged: [String]
+    public let status: String
+    public let tokens: Int
+
+    enum CodingKeys: String, CodingKey {
+        case wave, status, tokens
+        case agentId = "agent_id"
+        case ownedFiles = "owned_files"
+        case filesChanged = "files_changed"
+    }
+}
+
+public struct CoderRunRecord: Codable, Equatable, Identifiable, Sendable {
+    public let id: String
+    public let repoPath: String
+    public let prompt: String
+    public let model: String
+    public let executionMode: String
+    public let status: String
+    public let responseText: String?
+    public let unifiedDiff: String
+    public let filesChanged: [String]
+    public let verifiedOk: Bool?
+    public let testsPassed: Int
+    public let testsFailed: Int
+    public let verifyOutput: String
+    public let inputTokens: Int
+    public let outputTokens: Int
+    public let totalTokens: Int
+    public let costUsd: Double
+    public let combineTier: String?
+    public let subagents: [SubagentExecutionSummary]
+    public let createdAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, prompt, model, status, subagents
+        case repoPath = "repo_path"
+        case executionMode = "execution_mode"
+        case responseText = "response_text"
+        case unifiedDiff = "unified_diff"
+        case filesChanged = "files_changed"
+        case verifiedOk = "verified_ok"
+        case testsPassed = "tests_passed"
+        case testsFailed = "tests_failed"
+        case verifyOutput = "verify_output"
+        case inputTokens = "input_tokens"
+        case outputTokens = "output_tokens"
+        case totalTokens = "total_tokens"
+        case costUsd = "cost_usd"
+        case combineTier = "combine_tier"
+        case createdAt = "created_at"
+    }
+}
+
+public struct CoderStateResponse: Codable, Sendable {
+    public let coderModel: String
+    public let activeRepo: RepoOverview?
+    public let recentRepos: [String]
+    public let runs: [CoderRunRecord]
+    public let mlxRunning: Bool
+    public let mlxActiveModels: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case runs
+        case coderModel = "coder_model"
+        case activeRepo = "active_repo"
+        case recentRepos = "recent_repos"
+        case mlxRunning = "mlx_running"
+        case mlxActiveModels = "mlx_active_models"
+    }
+}
+
+public struct CoderPlanResponse: Codable, Sendable {
+    public let mode: String
+    public let preview: String
+    public let sharedContract: String?
+
+    enum CodingKeys: String, CodingKey {
+        case mode, preview
+        case sharedContract = "shared_contract"
     }
 }
 

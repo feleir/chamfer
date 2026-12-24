@@ -96,7 +96,8 @@ impl DeclarativeConnector {
         if self.meta.allowed_hosts.is_empty() {
             return Ok(());
         }
-        let parsed = reqwest::Url::parse(url).with_context(|| format!("invalid tool URL `{url}`"))?;
+        let parsed =
+            reqwest::Url::parse(url).with_context(|| format!("invalid tool URL `{url}`"))?;
         let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
         let allowed = self.meta.allowed_hosts.iter().any(|h| {
             let h_low = h.to_ascii_lowercase();
@@ -175,7 +176,9 @@ impl ToolExecutor for DeclarativeConnector {
             .tools
             .iter()
             .find(|t| t.name == tool_name)
-            .with_context(|| format!("unknown tool `{tool_name}` on connector `{}`", self.meta.id))?;
+            .with_context(|| {
+                format!("unknown tool `{tool_name}` on connector `{}`", self.meta.id)
+            })?;
 
         // Interpolate `{param}` placeholders in URL path safely
         let mut final_url = def.url.clone();
@@ -222,11 +225,18 @@ impl ToolExecutor for DeclarativeConnector {
             req = req.json(args);
         }
 
-        let resp = req.send().await.with_context(|| format!("HTTP call failed for `{tool_name}`"))?;
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("HTTP call failed for `{tool_name}`"))?;
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            bail!("Connector `{}` `{tool_name}` HTTP {status}: {}", self.meta.id, &body[..body.len().min(300)]);
+            bail!(
+                "Connector `{}` `{tool_name}` HTTP {status}: {}",
+                self.meta.id,
+                &body[..body.len().min(300)]
+            );
         }
         Ok(ToolExecutionResult {
             source_tag: format!("{}:{tool_name}", self.meta.id),

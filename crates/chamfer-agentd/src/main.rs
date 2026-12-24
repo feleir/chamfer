@@ -253,7 +253,8 @@ async fn main() -> Result<()> {
         }
         Commands::Doctor => {
             let hw = probe_hardware();
-            let state = build_runtime_state(cfg.clone(), cfg_path.clone(), cli.memory_db.clone()).await?;
+            let state =
+                build_runtime_state(cfg.clone(), cfg_path.clone(), cli.memory_db.clone()).await?;
             let dream = state.agent.memory.dream_stats()?;
             println!(
                 "{}",

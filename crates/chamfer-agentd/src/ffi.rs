@@ -73,7 +73,12 @@ pub unsafe extern "C" fn chamfer_agentd_start_embedded(
             rt.block_on(async move {
                 let cfg = AgentConfig::load_or_default(&config_path);
                 let auto_start_mlx = cfg.auto_start_mlx;
-                let model_for_mlx = cfg.model.clone();
+                let default_exp = cfg.default_experience.clone();
+                let model_for_mlx = if default_exp == "coder" {
+                    cfg.coder_model.clone()
+                } else {
+                    cfg.model.clone()
+                };
                 let bind_str = cfg.bind.clone();
 
                 let state: AppState = match build_runtime_state(cfg, config_path, None).await {
@@ -84,18 +89,20 @@ pub unsafe extern "C" fn chamfer_agentd_start_embedded(
                     }
                 };
 
-                // Warm up MLX in background so the native macOS UI opens instantaneously (<100 ms)
-                if auto_start_mlx && model_for_mlx.starts_with("vllm/") {
+                // If the user pinned a default experience (not "picker"), pre-warm that single MLX slot
+                // in the background using speculative Suffix GEMM so the UI opens instantaneously (<100 ms).
+                if auto_start_mlx && default_exp != "picker" && model_for_mlx.starts_with("vllm/") {
                     tokio::spawn(async move {
                         let (_, model_id) =
                             chamfer_llm::PricingRegistry::split_model_spec(&model_for_mlx);
                         if let Ok(pricing) = chamfer_llm::PricingRegistry::load_builtin() {
                             let mgr = chamfer_llm::VllmMlxManager::default();
                             let st = mgr.status().await;
-                            if !st.running {
+                            if !(st.running && st.active_models.iter().any(|m| m == &model_id)) {
                                 let _ = mgr
-                                    .ensure_serving_with_progress(
+                                    .ensure_speculative_serving_with_progress(
                                         &model_id,
+                                        None,
                                         true,
                                         &pricing,
                                         |_msg| {},

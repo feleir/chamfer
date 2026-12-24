@@ -163,6 +163,72 @@ public struct AgentClient: Sendable {
         return try await perform(try makeRequest(path: "/v1/oauth/gmail/start", method: "POST", body: body))
     }
 
+    public func switchExperience(_ experience: String, skipMlxSwap: Bool = false) async throws -> ExperienceSwitchResponse {
+        struct Payload: Encodable {
+            let experience: String
+            let skip_mlx_swap: Bool
+        }
+        let body = try JSONEncoder().encode(Payload(experience: experience, skip_mlx_swap: skipMlxSwap))
+        return try await perform(try makeRequest(path: "/v1/experience/switch", method: "POST", body: body))
+    }
+
+    public func coderState() async throws -> CoderStateResponse {
+        try await perform(try makeRequest(path: "/v1/coder/state"))
+    }
+
+    public func coderOpenRepo(path: String) async throws -> OpenRepoResponse {
+        let body = try JSONEncoder().encode(["repo_path": path])
+        return try await perform(try makeRequest(path: "/v1/coder/open", method: "POST", body: body))
+    }
+
+    public func coderPlanTask(repoPath: String?, prompt: String) async throws -> CoderPlanResponse {
+        struct Payload: Encodable {
+            let repo_path: String?
+            let prompt: String
+        }
+        let body = try JSONEncoder().encode(Payload(repo_path: repoPath, prompt: prompt))
+        return try await perform(try makeRequest(path: "/v1/coder/plan", method: "POST", body: body))
+    }
+
+    public func coderRunTask(
+        repoPath: String?,
+        prompt: String,
+        autoApply: Bool,
+        verify: Bool,
+        forceSubagents: Bool
+    ) async throws -> CoderRunRecord {
+        struct Payload: Encodable {
+            let repo_path: String?
+            let prompt: String
+            let auto_apply: Bool
+            let verify: Bool
+            let force_subagents: Bool
+        }
+        let body = try JSONEncoder().encode(
+            Payload(
+                repo_path: repoPath,
+                prompt: prompt,
+                auto_apply: autoApply,
+                verify: verify,
+                force_subagents: forceSubagents
+            )
+        )
+        return try await perform(try makeRequest(path: "/v1/coder/run", method: "POST", body: body))
+    }
+
+    public func coderClearChat(repoPath: String?) async throws {
+        struct Payload: Encodable { let repo_path: String? }
+        let body = try JSONEncoder().encode(Payload(repo_path: repoPath))
+        let req = try makeRequest(path: "/v1/coder/clear", method: "POST", body: body)
+        _ = try await session.data(for: req)
+    }
+
+    public func coderRunDream(repoPath: String?) async throws -> JSONValue {
+        struct Payload: Encodable { let repo_path: String? }
+        let body = try JSONEncoder().encode(Payload(repo_path: repoPath))
+        return try await perform(try makeRequest(path: "/v1/coder/dream", method: "POST", body: body))
+    }
+
     /// Streams live Server-Sent Events from `/v1/events`.
     public func eventStream() -> AsyncStream<AgentEventEnvelope> {
         let req = try? makeRequest(path: "/v1/events")

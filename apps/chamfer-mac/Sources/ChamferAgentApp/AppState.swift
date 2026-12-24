@@ -2,6 +2,14 @@ import Foundation
 import Observation
 import ChamferAgentCore
 
+public enum AppExperience: String, CaseIterable, Identifiable, Sendable {
+    case picker
+    case assistant
+    case coder
+
+    public var id: String { rawValue }
+}
+
 public enum AppTab: String, CaseIterable, Identifiable, Sendable {
     case goals = "Goals"
     case approvals = "Approvals"
@@ -28,7 +36,26 @@ public enum AppTab: String, CaseIterable, Identifiable, Sendable {
 @Observable
 public final class AgentAppState {
     public var daemonURLString: String = "http://127.0.0.1:7878"
+    public var experience: AppExperience = .picker
+    public var launchRepoOverride: String?
+    public var launchModeOverride: AppExperience?
+    public var hasAppliedStartupExperience: Bool = false
     public var selectedTab: AppTab = .goals
+
+    // Coding Workspace state
+    public var activeRepo: RepoOverview?
+    public var recentRepos: [String] = []
+    public var coderRuns: [CoderRunRecord] = []
+    public var coderPromptText: String = ""
+    public var coderAutoApply: Bool = true
+    public var coderVerify: Bool = true
+    public var coderForceSubagents: Bool = false
+    public var isRunningCoder: Bool = false
+    public var isPlanningCoder: Bool = false
+    public var isRunningCodeDream: Bool = false
+    public var coderPlanPreview: String?
+    public var showRepoMapPreview: Bool = false
+    public var expandedCoderRunIds: Set<String> = []
 
     public var health: HealthResponse?
     public var goals: [GoalRecord] = []
@@ -191,6 +218,7 @@ public final class AgentAppState {
             async let m = client.listMemory()
             async let au = client.listAudit()
             async let cfg = client.getConfig()
+            async let cs = client.coderState()
 
             goals = try await g
             approvals = try await a
@@ -209,6 +237,24 @@ public final class AgentAppState {
             }
             deniedToolsInput = cfgEnv.config.deniedTools.joined(separator: ", ")
             gmailClientIdInput = cfgEnv.config.gmailOauthClientId ?? ""
+
+            let coderResp = try await cs
+            activeRepo = coderResp.activeRepo
+            recentRepos = coderResp.recentRepos
+            coderRuns = coderResp.runs
+
+            if !hasAppliedStartupExperience {
+                hasAppliedStartupExperience = true
+                if let forced = launchModeOverride {
+                    await selectExperience(forced, openRepoPath: launchRepoOverride)
+                } else if let repo = launchRepoOverride {
+                    await selectExperience(.coder, openRepoPath: repo)
+                } else if cfgEnv.config.defaultExperience == "assistant" {
+                    await selectExperience(.assistant)
+                } else if cfgEnv.config.defaultExperience == "coder" {
+                    await selectExperience(.coder)
+                }
+            }
         } catch {
             isConnected = false
             errorMessage = "Daemon unreachable at \(daemonURLString). Launch `chamfer-agentd serve`."
@@ -372,6 +418,114 @@ public final class AgentAppState {
         } catch {
             errorMessage = error.localizedDescription
             return nil
+        }
+    }
+
+    // MARK: - Unified Experience Switcher & Coding Workspace
+
+    public func selectExperience(_ target: AppExperience, openRepoPath: String? = nil) async {
+        experience = target
+        if target == .picker {
+            return
+        }
+        errorMessage = nil
+        do {
+            let resp = try await client.switchExperience(target.rawValue)
+            if resp.mlxSwapTriggered {
+                statusMessage = "Switched to \(target == .coder ? "Coding Workspace" : "Personal Assistant") · loading \(resp.targetModel) in single 16 GB MLX slot..."
+            } else {
+                statusMessage = "Active workspace: \(target == .coder ? "Coding" : "Personal Assistant") (\(resp.targetModel))"
+            }
+            if let path = openRepoPath, !path.isEmpty {
+                await openRepoFolder(path: path)
+            } else {
+                await refreshCoderState()
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func refreshCoderState() async {
+        do {
+            let cs = try await client.coderState()
+            activeRepo = cs.activeRepo
+            recentRepos = cs.recentRepos
+            coderRuns = cs.runs
+        } catch {
+            // Non-fatal
+        }
+    }
+
+    public func openRepoFolder(path: String) async {
+        errorMessage = nil
+        do {
+            let resp = try await client.coderOpenRepo(path: path)
+            activeRepo = resp.repo
+            recentRepos = resp.recentRepos
+            statusMessage = "Indexed \(resp.repo.repoName) (\(resp.repo.indexedFiles) files, \(resp.repo.totalSymbols) AST symbols)."
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func planCoderTask() async {
+        let prompt = coderPromptText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else { return }
+        isPlanningCoder = true
+        errorMessage = nil
+        defer { isPlanningCoder = false }
+        do {
+            let resp = try await client.coderPlanTask(repoPath: activeRepo?.repoPath, prompt: prompt)
+            coderPlanPreview = resp.preview
+            statusMessage = "Generated \(resp.mode) plan preview."
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func runCoderTask() async {
+        let prompt = coderPromptText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else { return }
+        isRunningCoder = true
+        errorMessage = nil
+        coderPromptText = ""
+        statusMessage = "Running Chamfer Coder in kernel-sandboxed Git worktree..."
+        defer { isRunningCoder = false }
+        do {
+            let rec = try await client.coderRunTask(
+                repoPath: activeRepo?.repoPath,
+                prompt: prompt,
+                autoApply: coderAutoApply,
+                verify: coderVerify,
+                forceSubagents: coderForceSubagents
+            )
+            statusMessage = "Coder finished (\(rec.status), \(rec.totalTokens) tok, \(rec.filesChanged.count) files)."
+            await refreshCoderState()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func clearCoderChat() async {
+        do {
+            try await client.coderClearChat(repoPath: activeRepo?.repoPath)
+            coderPlanPreview = nil
+            statusMessage = "Cleared coding conversation context."
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func runCodeDream() async {
+        isRunningCodeDream = true
+        errorMessage = nil
+        defer { isRunningCodeDream = false }
+        do {
+            _ = try await client.coderRunDream(repoPath: activeRepo?.repoPath)
+            statusMessage = "Completed offline Code Dreaming cycle on \(activeRepo?.repoName ?? "repo")."
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 }

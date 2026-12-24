@@ -1,9 +1,12 @@
 use crate::{ConnectorStatus, ToolExecutionResult, ToolExecutor, ToolSpec};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use chamfer_policy::{RiskTier, generate_connector_seatbelt_profile};
+use chamfer_policy::RiskTier;
+#[cfg(target_os = "macos")]
+use chamfer_policy::generate_connector_seatbelt_profile;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(target_os = "macos")]
 use std::path::PathBuf;
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

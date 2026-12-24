@@ -1,9 +1,11 @@
+pub mod coder;
 pub mod config;
 pub mod ffi;
 pub mod orchestrator;
 pub mod server;
 
-pub use config::AgentConfig;
+pub use coder::{CoderEngine, CoderRunInput, CoderRunRecord, RepoOverview};
+pub use config::{AgentConfig, DEFAULT_CODER_MODEL};
 pub use orchestrator::{
     AgentEvent, AgentOrchestrator, DEFAULT_ASSISTANT_MODEL, build_agent_system_prompt,
     parse_qwen_tool_calls,
@@ -16,7 +18,9 @@ mod tests {
     use chamfer_llm::MockLlmProvider;
     use chamfer_memory::{AgentMemoryStore, GoalStatus};
     use chamfer_policy::{ApprovalDecision, ApprovalStatus, PolicyEngine};
-    use chamfer_tools::{DemoEmail, GmailConnector, LocalWorkspaceConnector, SlackConnector, ToolRegistry};
+    use chamfer_tools::{
+        DemoEmail, GmailConnector, LocalWorkspaceConnector, SlackConnector, ToolRegistry,
+    };
     use serde_json::json;
     use std::sync::Arc;
     use tempfile::tempdir;
@@ -29,7 +33,9 @@ mod tests {
         let gmail = Arc::new(GmailConnector::new(true));
         tools.register(gmail.clone());
         tools.register(Arc::new(SlackConnector::new(true)));
-        tools.register(Arc::new(LocalWorkspaceConnector::new(dir.path().join("notes"))));
+        tools.register(Arc::new(LocalWorkspaceConnector::new(
+            dir.path().join("notes"),
+        )));
 
         // Mock LLM runs: Step 0 -> search gmail + slack; Step 1 -> propose gmail_send (MUST pause!)
         let mock_llm = Arc::new(MockLlmProvider::with_outputs(vec![
@@ -58,7 +64,10 @@ mod tests {
 
         let pending = agent.approvals.list(true);
         assert_eq!(pending.len(), 1);
-        assert!(pending[0].tainted, "turn must be marked tainted after reading Gmail & Slack");
+        assert!(
+            pending[0].tainted,
+            "turn must be marked tainted after reading Gmail & Slack"
+        );
         assert_eq!(pending[0].tool_name, "gmail_send");
 
         // User edits the email to be shorter & approves -> executes AND logs ORPO pair!
@@ -135,7 +144,9 @@ mod tests {
         let tools = ToolRegistry::new();
         tools.register(Arc::new(GmailConnector::new(true)));
         tools.register(Arc::new(SlackConnector::new(true)));
-        tools.register(Arc::new(LocalWorkspaceConnector::new(dir.path().join("notes"))));
+        tools.register(Arc::new(LocalWorkspaceConnector::new(
+            dir.path().join("notes"),
+        )));
 
         let mock_llm = Arc::new(MockLlmProvider::with_outputs(vec![
             "<tool_call>\n{\"name\": \"slack_post_message\", \"arguments\": {\"channel\": \"#ops\", \"text\": \"Deploy finished\"}}\n</tool_call>".into(),
@@ -301,5 +312,128 @@ mod tests {
         let auth_url = oauth["auth_url"].as_str().unwrap();
         assert!(auth_url.contains("accounts.google.com/o/oauth2/v2/auth"));
         assert!(auth_url.contains("code_challenge_method=S256"));
+    }
+
+    #[tokio::test]
+    async fn unified_coder_endpoints_index_repo_switch_experience_and_run_verified_edit() {
+        let dir = tempdir().unwrap();
+        let repo_dir = dir.path().join("demo_repo");
+        std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+        std::fs::create_dir_all(repo_dir.join("tests")).unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.name", "Test"],
+            vec!["config", "user.email", "test@local"],
+        ] {
+            std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap();
+        }
+        std::fs::write(repo_dir.join("src/__init__.py"), "").unwrap();
+        std::fs::write(repo_dir.join("tests/__init__.py"), "").unwrap();
+        std::fs::write(
+            repo_dir.join("src/calc.py"),
+            "def add(a: int, b: int) -> int:\n    return 0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo_dir.join("tests/test_calc.py"),
+            "import unittest\nfrom src.calc import add\n\nclass TestCalc(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n",
+        )
+        .unwrap();
+        std::process::Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+
+        let mem = AgentMemoryStore::open(dir.path().join("mem.sqlite")).unwrap();
+        let tools = ToolRegistry::new();
+        let mock_agent_llm = Arc::new(MockLlmProvider::with_outputs(vec!["ok".into()]));
+        let agent = Arc::new(AgentOrchestrator::new(
+            DEFAULT_ASSISTANT_MODEL,
+            mock_agent_llm,
+            tools,
+            mem,
+            PolicyEngine::default(),
+        ));
+
+        let mock_coder_llm = Arc::new(MockLlmProvider::with_outputs(vec![
+            "FILE: src/calc.py\n```\n<<<<<<< SEARCH\ndef add(a: int, b: int) -> int:\n    return 0\n=======\ndef add(a: int, b: int) -> int:\n    return a + b\n>>>>>>> REPLACE\n```\n".into(),
+        ]));
+        let mut state = AppState::for_testing(agent, dir.path().to_path_buf());
+        state.coder = CoderEngine::new().with_llm_override(mock_coder_llm);
+
+        let router = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // 1. Switch experience -> coder
+        let sw: serde_json::Value = client
+            .post(format!("{base}/v1/experience/switch"))
+            .json(&json!({"experience": "coder", "skip_mlx_swap": true}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sw["active_experience"], "coder");
+        assert_eq!(sw["target_model"], DEFAULT_CODER_MODEL);
+
+        // 2. Open repo -> builds Tree-sitter PageRank RepoMap
+        let opened: serde_json::Value = client
+            .post(format!("{base}/v1/coder/open"))
+            .json(&json!({"repo_path": repo_dir.display().to_string()}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(opened["repo"]["is_git_repo"], true);
+        assert!(opened["repo"]["indexed_files"].as_u64().unwrap() >= 2);
+
+        // 3. Run verified coding edit via embedded chamfer-swarm!
+        let run: serde_json::Value = client
+            .post(format!("{base}/v1/coder/run"))
+            .json(&json!({
+                "prompt": "Fix add in src/calc.py to return a + b",
+                "explicit_files": ["src/calc.py"],
+                "auto_apply": true,
+                "verify": true,
+                "verify_command": "python3 -m unittest discover -s tests"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(run["verified_ok"], true, "run response: {run}");
+        assert!(
+            run["unified_diff"]
+                .as_str()
+                .unwrap()
+                .contains("return a + b")
+        );
+        assert!(
+            std::fs::read_to_string(repo_dir.join("src/calc.py"))
+                .unwrap()
+                .contains("return a + b")
+        );
     }
 }

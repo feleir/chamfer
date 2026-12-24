@@ -132,7 +132,12 @@ impl ToolRegistry {
 
     pub fn all_tools(&self) -> Vec<ToolSpec> {
         let mut tools = Vec::new();
-        for exec in self.executors.read().expect("registry lock poisoned").values() {
+        for exec in self
+            .executors
+            .read()
+            .expect("registry lock poisoned")
+            .values()
+        {
             tools.extend(exec.tools());
         }
         tools.sort_by(|a, b| a.name.cmp(&b.name));
@@ -166,7 +171,8 @@ impl ToolRegistry {
         let mut scored: Vec<(f64, ToolSpec)> = all
             .into_iter()
             .map(|t| {
-                let hay = format!("{} {} {}", t.name, t.connector_id, t.description).to_ascii_lowercase();
+                let hay =
+                    format!("{} {} {}", t.name, t.connector_id, t.description).to_ascii_lowercase();
                 let mut score = 0.0f64;
                 for term in &q_terms {
                     if t.name.to_ascii_lowercase().contains(term) {
@@ -197,17 +203,24 @@ impl ToolRegistry {
                 {
                     score += 2.5;
                 }
-                if (q_low.contains("contact") || q_low.contains("who is") || q_low.contains("email address"))
+                if (q_low.contains("contact")
+                    || q_low.contains("who is")
+                    || q_low.contains("email address"))
                     && t.name == "contacts_lookup"
                 {
                     score += 2.5;
                 }
-                if (q_low.contains("calendar") || q_low.contains("meeting") || q_low.contains("schedule") || q_low.contains("event"))
+                if (q_low.contains("calendar")
+                    || q_low.contains("meeting")
+                    || q_low.contains("schedule")
+                    || q_low.contains("event"))
                     && t.name.contains("calendar")
                 {
                     score += 3.0;
                 }
-                if (q_low.contains("reminder") || q_low.contains("todo") || q_low.contains("remind"))
+                if (q_low.contains("reminder")
+                    || q_low.contains("todo")
+                    || q_low.contains("remind"))
                     && t.name.contains("reminder")
                 {
                     score += 3.0;
@@ -272,7 +285,9 @@ mod tests {
         let reg = ToolRegistry::new();
         reg.register(Arc::new(GmailConnector::new(true)));
         reg.register(Arc::new(SlackConnector::new(true)));
-        reg.register(Arc::new(LocalWorkspaceConnector::new(dir.path().join("notes"))));
+        reg.register(Arc::new(LocalWorkspaceConnector::new(
+            dir.path().join("notes"),
+        )));
 
         // 11 tools total; routing with max_tools=6 narrows to Gmail tools + discover_tools!
         let selected = reg.select_tools_for_query("Search Elena email inbox and draft reply", 6);
@@ -300,7 +315,10 @@ mod tests {
         let users = reg.execute("slack_list_users", &json!({})).await.unwrap();
         assert!(users.content.contains("U01ELENA"));
         let dm = reg
-            .execute("slack_send_dm", &json!({"user": "@elena", "text": "Confirmed"}))
+            .execute(
+                "slack_send_dm",
+                &json!({"user": "@elena", "text": "Confirmed"}),
+            )
             .await
             .unwrap();
         assert!(dm.content.contains("dm_to"));
@@ -315,7 +333,10 @@ mod tests {
             .unwrap();
         assert!(cal.content.contains("Q4 Launch Readiness Sync"));
         let rem = reg
-            .execute("macos_reminder_create", &json!({"title": "Check CI", "list": "Work"}))
+            .execute(
+                "macos_reminder_create",
+                &json!({"title": "Check CI", "list": "Work"}),
+            )
             .await
             .unwrap();
         assert!(rem.content.contains("Check CI"));

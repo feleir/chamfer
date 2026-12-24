@@ -581,9 +581,18 @@ impl AgentMemoryStore {
                 "general"
             };
             match ep.outcome {
-                PreferenceOutcome::ApprovedEdited if ep.user_final.trim() != ep.agent_draft.trim() => {
-                    let rule_text = derive_preference_rule(domain, &ep.tool_name, &ep.agent_draft, &ep.user_final, ep.notes.as_deref());
-                    let fact_id = format!("dream-{domain}-{}", &ep.id[ep.id.len().saturating_sub(8)..]);
+                PreferenceOutcome::ApprovedEdited
+                    if ep.user_final.trim() != ep.agent_draft.trim() =>
+                {
+                    let rule_text = derive_preference_rule(
+                        domain,
+                        &ep.tool_name,
+                        &ep.agent_draft,
+                        &ep.user_final,
+                        ep.notes.as_deref(),
+                    );
+                    let fact_id =
+                        format!("dream-{domain}-{}", &ep.id[ep.id.len().saturating_sub(8)..]);
                     self.upsert_fact(
                         Some(&fact_id),
                         domain,
@@ -696,8 +705,11 @@ impl AgentMemoryStore {
 
     pub fn dream_stats(&self) -> Result<DreamStats> {
         let conn = self.conn.lock().expect("memory mutex poisoned");
-        let total_semantic_facts: i64 =
-            conn.query_row("SELECT COUNT(*) FROM semantic_facts WHERE active = 1", [], |r| r.get(0))?;
+        let total_semantic_facts: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM semantic_facts WHERE active = 1",
+            [],
+            |r| r.get(0),
+        )?;
         let total_episodic_entries: i64 =
             conn.query_row("SELECT COUNT(*) FROM episodic_events", [], |r| r.get(0))?;
         let total_preference_episodes: i64 =
@@ -943,7 +955,9 @@ fn derive_preference_rule(
         )
     } else {
         let preview: String = user_final.chars().take(110).collect();
-        format!("In `{domain}` (`{tool_name}`): follow user's preferred style (e.g. \"{preview}\").")
+        format!(
+            "In `{domain}` (`{tool_name}`): follow user's preferred style (e.g. \"{preview}\")."
+        )
     }
 }
 
@@ -1004,7 +1018,13 @@ mod tests {
 
         // 3. Semantic user facts with strict token cap
         store
-            .upsert_fact(None, "email", "Always sign client emails with 'Best, Alex'.", "user", 0.95)
+            .upsert_fact(
+                None,
+                "email",
+                "Always sign client emails with 'Best, Alex'.",
+                "user",
+                0.95,
+            )
             .unwrap();
         let (facts, used) = store.select_facts_within_budget(&["email"], 300).unwrap();
         assert_eq!(facts.len(), 1);

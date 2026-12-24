@@ -222,7 +222,10 @@ impl AgentOrchestrator {
         let episodes = self.memory.search_episodes(&prompt_str, None, 3)?;
 
         let sys_prompt = build_agent_system_prompt(&routed_tools, &facts, &episodes);
-        let mut messages = vec![ChatMessage::system(sys_prompt), ChatMessage::user(&prompt_str)];
+        let mut messages = vec![
+            ChatMessage::system(sys_prompt),
+            ChatMessage::user(&prompt_str),
+        ];
         let mut sec_state = TurnSecurityState::default();
 
         let active_model_spec = self.model_spec();
@@ -239,10 +242,9 @@ impl AgentOrchestrator {
                 thinking: ThinkingMode::Off,
                 response_format: None,
             };
-            let resp = active_llm
-                .generate(req)
-                .await
-                .with_context(|| format!("LLM generation failed on goal `{goal_id}` step {step_idx}"))?;
+            let resp = active_llm.generate(req).await.with_context(|| {
+                format!("LLM generation failed on goal `{goal_id}` step {step_idx}")
+            })?;
             let content = resp.content.trim().to_string();
             let calls = parse_qwen_tool_calls(&content);
 
@@ -297,74 +299,72 @@ impl AgentOrchestrator {
                     .expect("policy lock poisoned")
                     .evaluate(&tool_name, risk_tier, &sec_state);
                 match decision {
-                    PolicyDecision::Allow => {
-                        match self.tools.execute(&tool_name, &args).await {
-                            Ok(exec_res) => {
-                                let (obs_payload, warnings) = if exec_res.external_untrusted {
-                                    let (wrapped, w) =
-                                        wrap_untrusted_content(&exec_res.source_tag, &exec_res.content);
-                                    sec_state.mark_tainted(&exec_res.source_tag, w.clone());
-                                    (wrapped, w)
-                                } else {
-                                    (exec_res.content.clone(), Vec::new())
-                                };
+                    PolicyDecision::Allow => match self.tools.execute(&tool_name, &args).await {
+                        Ok(exec_res) => {
+                            let (obs_payload, warnings) = if exec_res.external_untrusted {
+                                let (wrapped, w) =
+                                    wrap_untrusted_content(&exec_res.source_tag, &exec_res.content);
+                                sec_state.mark_tainted(&exec_res.source_tag, w.clone());
+                                (wrapped, w)
+                            } else {
+                                (exec_res.content.clone(), Vec::new())
+                            };
 
-                                if let Some(lbl) = exec_res.citation_label {
-                                    goal.citations.push(CitationRecord {
-                                        source: exec_res.source_tag.clone(),
-                                        label: lbl,
-                                        snippet: exec_res.content.chars().take(140).collect(),
-                                    });
-                                }
-                                let ts = Utc::now().to_rfc3339();
-                                goal.steps.push(GoalStepRecord {
-                                    step_index: step_idx,
-                                    kind: "tool_call".into(),
-                                    tool_name: Some(tool_name.clone()),
-                                    summary: format!(
-                                        "{tool_name}({}) -> {}{}",
-                                        serde_json::to_string(&args).unwrap_or_default(),
-                                        exec_res.source_tag,
-                                        if warnings.is_empty() {
-                                            ""
-                                        } else {
-                                            " [injection warning]"
-                                        }
-                                    ),
-                                    timestamp_utc: ts,
+                            if let Some(lbl) = exec_res.citation_label {
+                                goal.citations.push(CitationRecord {
+                                    source: exec_res.source_tag.clone(),
+                                    label: lbl,
+                                    snippet: exec_res.content.chars().take(140).collect(),
                                 });
-                                let _ = self.memory.record_audit(
-                                    Some(&goal_id),
-                                    "tool_executed",
-                                    Some(&tool_name),
-                                    Some(risk_tier.as_str()),
-                                    sec_state.tainted,
-                                    &format!("source={} warnings={:?}", exec_res.source_tag, warnings),
-                                );
-                                self.emit(AgentEvent::ToolExecuted {
-                                    goal_id: goal_id.clone(),
-                                    tool_name: tool_name.clone(),
-                                    source_tag: exec_res.source_tag.clone(),
-                                    tainted: sec_state.tainted,
-                                });
-                                observations.push(format!(
-                                    "<tool_response>\n{obs_payload}\n</tool_response>"
-                                ));
                             }
-                            Err(err) => {
-                                observations.push(format!(
-                                    "<tool_response>\n{{\"error\": \"{}\"}}\n</tool_response>",
-                                    err
-                                ));
-                            }
+                            let ts = Utc::now().to_rfc3339();
+                            goal.steps.push(GoalStepRecord {
+                                step_index: step_idx,
+                                kind: "tool_call".into(),
+                                tool_name: Some(tool_name.clone()),
+                                summary: format!(
+                                    "{tool_name}({}) -> {}{}",
+                                    serde_json::to_string(&args).unwrap_or_default(),
+                                    exec_res.source_tag,
+                                    if warnings.is_empty() {
+                                        ""
+                                    } else {
+                                        " [injection warning]"
+                                    }
+                                ),
+                                timestamp_utc: ts,
+                            });
+                            let _ = self.memory.record_audit(
+                                Some(&goal_id),
+                                "tool_executed",
+                                Some(&tool_name),
+                                Some(risk_tier.as_str()),
+                                sec_state.tainted,
+                                &format!("source={} warnings={:?}", exec_res.source_tag, warnings),
+                            );
+                            self.emit(AgentEvent::ToolExecuted {
+                                goal_id: goal_id.clone(),
+                                tool_name: tool_name.clone(),
+                                source_tag: exec_res.source_tag.clone(),
+                                tainted: sec_state.tainted,
+                            });
+                            observations
+                                .push(format!("<tool_response>\n{obs_payload}\n</tool_response>"));
                         }
-                    }
+                        Err(err) => {
+                            observations.push(format!(
+                                "<tool_response>\n{{\"error\": \"{}\"}}\n</tool_response>",
+                                err
+                            ));
+                        }
+                    },
                     PolicyDecision::RequireApproval {
                         reason,
                         risk_tier,
                         tainted,
                     } => {
-                        let prompt_json = serde_json::to_string(&messages).unwrap_or_else(|_| "[]".into());
+                        let prompt_json =
+                            serde_json::to_string(&messages).unwrap_or_else(|_| "[]".into());
                         let appr = self.approvals.enqueue(
                             &goal_id,
                             &tool_name,
@@ -387,7 +387,10 @@ impl AgentOrchestrator {
                             step_index: step_idx,
                             kind: "approval_staged".into(),
                             tool_name: Some(tool_name.clone()),
-                            summary: format!("Staged `{tool_name}` for user approval ({})", appr.id),
+                            summary: format!(
+                                "Staged `{tool_name}` for user approval ({})",
+                                appr.id
+                            ),
                             timestamp_utc: Utc::now().to_rfc3339(),
                         });
                         self.emit(AgentEvent::ApprovalRequired {
@@ -492,7 +495,11 @@ impl AgentOrchestrator {
                 Some(&decided.tool_name),
                 Some(decided.risk_tier.as_str()),
                 decided.tainted,
-                &format!("approval_id={} edited={}", decided.id, decided.edited_args.is_some()),
+                &format!(
+                    "approval_id={} edited={}",
+                    decided.id,
+                    decided.edited_args.is_some()
+                ),
             );
             exec_output = Some(res.content.clone());
 
@@ -566,14 +573,9 @@ impl AgentOrchestrator {
         let receipt = self
             .memory
             .run_nrem_dream_pass(Some(&self.orpo_export_path))?;
-        let _ = self.memory.record_audit(
-            None,
-            "dream_pass",
-            None,
-            None,
-            false,
-            &receipt.summary,
-        );
+        let _ = self
+            .memory
+            .record_audit(None, "dream_pass", None, None, false, &receipt.summary);
         self.emit(AgentEvent::DreamCompleted {
             receipt: receipt.clone(),
         });
@@ -584,7 +586,11 @@ impl AgentOrchestrator {
 fn infer_active_domains(prompt: &str) -> Vec<String> {
     let low = prompt.to_ascii_lowercase();
     let mut domains = vec!["general".to_string()];
-    if low.contains("mail") || low.contains("email") || low.contains("inbox") || low.contains("draft") {
+    if low.contains("mail")
+        || low.contains("email")
+        || low.contains("inbox")
+        || low.contains("draft")
+    {
         domains.push("email".to_string());
     }
     if low.contains("slack") || low.contains("channel") || low.contains('#') {

@@ -122,6 +122,7 @@ pub struct AppState {
     pub coder: CoderEngine,
     pub active_experience: Arc<RwLock<String>>,
     pub runtime: Arc<RwLock<RuntimeStatus>>,
+    pub mlx_warmup_lock: Arc<tokio::sync::Mutex<()>>,
     pub connectors_dir: PathBuf,
     pub config_path: PathBuf,
     pub config: Arc<RwLock<AgentConfig>>,
@@ -139,6 +140,7 @@ impl AppState {
             coder: CoderEngine::new(),
             active_experience: Arc::new(RwLock::new("assistant".into())),
             runtime: Arc::new(RwLock::new(RuntimeStatus::probe_initial(&model))),
+            mlx_warmup_lock: Arc::new(tokio::sync::Mutex::new(())),
             connectors_dir: dir.join("connectors"),
             config_path: dir.join("agent.toml"),
             config: Arc::new(RwLock::new(AgentConfig::default())),
@@ -201,6 +203,14 @@ pub fn spawn_mlx_warmup(st: AppState, target_model: String) -> bool {
         return false;
     }
 
+    // Deduplicate concurrent warmup requests for the exact same model (prevents double-spawning on port 8000!)
+    {
+        let cur_rt = st.runtime.read().expect("runtime lock poisoned");
+        if cur_rt.state == "starting" && cur_rt.target_model == target_model {
+            return true;
+        }
+    }
+
     let (_, model_id) = PricingRegistry::split_model_spec(&target_model);
     let cached = is_model_cached_locally(&model_id);
     let initial_msg = if cached {
@@ -213,6 +223,7 @@ pub fn spawn_mlx_warmup(st: AppState, target_model: String) -> bool {
     st.update_runtime("starting", &target_model, initial_msg);
 
     tokio::spawn(async move {
+        let _guard = st.mlx_warmup_lock.lock().await;
         let Ok(pricing) = PricingRegistry::load_builtin() else {
             st.update_runtime(
                 "error",
@@ -243,11 +254,21 @@ pub fn spawn_mlx_warmup(st: AppState, target_model: String) -> bool {
                 );
             }
             Err(err) => {
-                st.update_runtime(
-                    "error",
-                    &target_model,
-                    format!("Failed to start local MLX model `{model_id}`: {err}"),
-                );
+                // Re-check if another process already finished bringing the target model up on :8000
+                let after = mgr.status().await;
+                if after.running && after.active_models.iter().any(|m| m == &model_id) {
+                    st.update_runtime(
+                        "ready",
+                        &target_model,
+                        format!("Local MLX model ready: {model_id}"),
+                    );
+                } else {
+                    st.update_runtime(
+                        "error",
+                        &target_model,
+                        format!("Failed to start local MLX model `{model_id}`: {err}"),
+                    );
+                }
             }
         }
     });
@@ -398,6 +419,7 @@ pub async fn build_runtime_state(
         coder: CoderEngine::new(),
         active_experience: Arc::new(RwLock::new(initial_exp)),
         runtime: Arc::new(RwLock::new(RuntimeStatus::probe_initial(&initial_model))),
+        mlx_warmup_lock: Arc::new(tokio::sync::Mutex::new(())),
         connectors_dir: conn_dir,
         config_path,
         config: Arc::new(RwLock::new(cfg)),

@@ -163,6 +163,9 @@ impl LlmProvider for OpenAiCompatProvider {
         let mut input_tokens = 0u32;
         let mut cached_input_tokens = 0u32;
         let mut output_tokens = 0u32;
+        let mut prefill_duration_ms = 0u64;
+        let mut eval_duration_ms = 0u64;
+        let mut first_token_at: Option<Instant> = None;
 
         while let Some(chunk) = stream.next().await {
             let bytes = chunk?;
@@ -188,12 +191,18 @@ impl LlmProvider for OpenAiCompatProvider {
                         .or_else(|| frame["choices"][0]["delta"]["reasoning"].as_str())
                         && !r_delta.is_empty()
                     {
+                        if first_token_at.is_none() {
+                            first_token_at = Some(Instant::now());
+                        }
                         thinking_acc.push_str(r_delta);
                         on_chunk(StreamChunk::ThinkingDelta(r_delta.to_string()));
                     }
                     if let Some(c_delta) = frame["choices"][0]["delta"]["content"].as_str()
                         && !c_delta.is_empty()
                     {
+                        if first_token_at.is_none() {
+                            first_token_at = Some(Instant::now());
+                        }
                         content_acc.push_str(c_delta);
                         on_chunk(StreamChunk::ContentDelta(c_delta.to_string()));
                     }
@@ -205,6 +214,12 @@ impl LlmProvider for OpenAiCompatProvider {
                             .as_u64()
                             .unwrap_or(0) as u32;
                         output_tokens = u["completion_tokens"].as_u64().unwrap_or(0) as u32;
+                        if let Some(pm) = u["prefill_duration_ms"].as_u64() {
+                            prefill_duration_ms = pm;
+                        }
+                        if let Some(em) = u["eval_duration_ms"].as_u64() {
+                            eval_duration_ms = em;
+                        }
                     }
                 }
             }
@@ -218,6 +233,17 @@ impl LlmProvider for OpenAiCompatProvider {
             self.pricing
                 .compute_costs(&spec, input_tokens, cached_input_tokens, output_tokens);
 
+        let total_elapsed_ms = started.elapsed().as_millis().max(1) as u64;
+        if eval_duration_ms == 0 {
+            if let Some(ft) = first_token_at {
+                eval_duration_ms = ft.elapsed().as_millis().max(1) as u64;
+                if prefill_duration_ms == 0 {
+                    prefill_duration_ms = ft.saturating_duration_since(started).as_millis() as u64;
+                }
+            } else {
+                eval_duration_ms = total_elapsed_ms;
+            }
+        }
         let response = GenerateResponse {
             content: final_content,
             thinking: final_thinking,
@@ -226,8 +252,8 @@ impl LlmProvider for OpenAiCompatProvider {
                 cached_input_tokens,
                 reasoning_tokens,
                 code_output_tokens,
-                prefill_duration_ms: 0,
-                eval_duration_ms: started.elapsed().as_millis() as u64,
+                prefill_duration_ms,
+                eval_duration_ms,
                 cost_usd,
                 cloud_equiv_usd,
                 accepted_diff_tokens: 0,

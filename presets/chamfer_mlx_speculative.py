@@ -1030,6 +1030,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
                         }
                         self.wfile.write(f"data: {json.dumps(frame)}\n\n".encode("utf-8"))
                     cached_cnt = int(gen_stats.get("cached_tokens", 0) or 0)
+                    prefill_ms = int(round(float(gen_stats.get("prefill_sec", 0.0) or 0.0) * 1000.0))
+                    eval_ms = int(round(float(gen_stats.get("decode_sec", 0.0) or 0.0) * 1000.0))
                     done_frame = {
                         "id": req_id,
                         "object": "chat.completion.chunk",
@@ -1040,6 +1042,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
                             "prompt_tokens_details": {"cached_tokens": cached_cnt},
                             "completion_tokens": out_cnt,
                             "total_tokens": len(p_ids) + out_cnt,
+                            "prefill_duration_ms": prefill_ms,
+                            "eval_duration_ms": eval_ms,
                         },
                     }
                     self.wfile.write(f"data: {json.dumps(done_frame)}\n\n".encode("utf-8"))
@@ -1049,6 +1053,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
                     toks, gen_stats = consume_generator(gen)
                     txt = tokenizer.decode(toks)
                     cached_cnt = int(gen_stats.get("cached_tokens", 0) or 0)
+                    prefill_ms = int(round(float(gen_stats.get("prefill_sec", 0.0) or 0.0) * 1000.0))
+                    eval_ms = int(round(float(gen_stats.get("decode_sec", 0.0) or 0.0) * 1000.0))
                     resp = {
                         "id": req_id,
                         "object": "chat.completion",
@@ -1061,6 +1067,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
                             "prompt_tokens_details": {"cached_tokens": cached_cnt},
                             "completion_tokens": len(toks),
                             "total_tokens": len(p_ids) + len(toks),
+                            "prefill_duration_ms": prefill_ms,
+                            "eval_duration_ms": eval_ms,
                         },
                     }
                     raw = json.dumps(resp).encode("utf-8")

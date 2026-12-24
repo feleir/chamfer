@@ -272,8 +272,13 @@ impl CoderEngine {
 
         let usage = &outcome.receipt.tokens;
         let out_tok = usage.total_output_tokens();
-        let tps = if duration_ms > 0 && out_tok > 0 {
-            ((out_tok as f64 / (duration_ms as f64 / 1000.0)) * 10.0).round() / 10.0
+        let decode_ms = if usage.eval_duration_ms > 0 {
+            usage.eval_duration_ms
+        } else {
+            duration_ms
+        };
+        let tps = if decode_ms > 0 && out_tok > 0 {
+            ((out_tok as f64 / (decode_ms as f64 / 1000.0)) * 10.0).round() / 10.0
         } else {
             0.0
         };

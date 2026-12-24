@@ -94,19 +94,19 @@ struct GoalsView: View {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(goal.displayTitle)
-                            .font(.headline)
+                            .font(ChamferTheme.headingFont(state.ui.fontDelta))
                             .lineLimit(1)
                         HStack(spacing: 6) {
                             Text("\(goal.effectiveMessages.count) messages")
-                                .font(.caption)
+                                .font(ChamferTheme.metaFont(state.ui.fontDelta))
                                 .foregroundStyle(.secondary)
                             if goal.status == .waitingApproval {
                                 Text("· Waiting for your approval")
-                                    .font(.caption.weight(.medium))
+                                    .font(ChamferTheme.metaFont(state.ui.fontDelta, weight: .medium))
                                     .foregroundStyle(.orange)
                             } else if goal.status == .running || state.isSubmittingGoal {
                                 Text("· Working locally")
-                                    .font(.caption)
+                                    .font(ChamferTheme.metaFont(state.ui.fontDelta))
                                     .foregroundStyle(.secondary)
                             }
                         }
@@ -151,9 +151,9 @@ struct GoalsView: View {
 
                             // Optimistic turn while waiting on local MLX
                             if state.isSubmittingGoal, let pendingText = state.ui.optimisticUserMessage {
-                                UserBubbleView(text: pendingText)
+                                UserBubbleView(text: pendingText, delta: state.ui.fontDelta)
                                     .id("optimistic-user")
-                                ThinkingIndicatorRow(text: state.ui.liveActivityText ?? "Thinking locally…")
+                                ThinkingIndicatorRow(text: state.ui.liveActivityText ?? "Thinking locally…", delta: state.ui.fontDelta)
                                     .id("optimistic-thinking")
                             }
 
@@ -181,8 +181,8 @@ struct GoalsView: View {
                 // Brand-new conversation just submitted
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
-                        UserBubbleView(text: pendingText)
-                        ThinkingIndicatorRow(text: state.ui.liveActivityText ?? "Thinking locally…")
+                        UserBubbleView(text: pendingText, delta: state.ui.fontDelta)
+                        ThinkingIndicatorRow(text: state.ui.liveActivityText ?? "Thinking locally…", delta: state.ui.fontDelta)
                     }
                     .frame(maxWidth: ChamferTheme.chatMeasure, alignment: .leading)
                     .padding(.horizontal, 24)
@@ -205,16 +205,16 @@ struct GoalsView: View {
                                     .foregroundStyle(.tint)
                             }
                             Text("How can I help today?")
-                                .font(.title2.weight(.semibold))
+                                .font(ChamferTheme.pageTitleFont(state.ui.fontDelta))
                             Text(
                                 state.config.demoMode
                                     ? "Sample Data Mode is on — try inbox or Slack prompts safely with built-in demo data."
                                     : "Private on-device assistant. Every external send or post pauses for your review."
                             )
-                            .font(.callout)
+                            .font(ChamferTheme.uiFont(state.ui.fontDelta))
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
-                            .frame(maxWidth: 480)
+                            .frame(maxWidth: 520)
                         }
 
                         LazyVGrid(
@@ -243,12 +243,12 @@ struct GoalsView: View {
                                             )
                                             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
 
-                                        VStack(alignment: .leading, spacing: 3) {
+                                        VStack(alignment: .leading, spacing: 4) {
                                             Text(item.title)
-                                                .font(.callout.weight(.medium))
+                                                .font(ChamferTheme.bodyFont(state.ui.fontDelta, weight: .medium))
                                                 .foregroundStyle(.primary)
                                             Text(item.subtitle)
-                                                .font(.caption)
+                                                .font(ChamferTheme.metaFont(state.ui.fontDelta))
                                                 .foregroundStyle(.secondary)
                                                 .lineLimit(2)
                                         }
@@ -282,15 +282,16 @@ private struct ChatMessageRow: View {
     let message: GoalMessageRecord
 
     var body: some View {
+        let d = state.ui.fontDelta
         if message.role == "user" {
-            UserBubbleView(text: message.content)
+            UserBubbleView(text: message.content, delta: d)
         } else if message.role == "system" {
             HStack(spacing: 8) {
                 Image(systemName: message.content.lowercased().contains("cancelled") ? "xmark.circle" : "checkmark.circle.fill")
                     .foregroundStyle(message.content.lowercased().contains("cancelled") ? Color.secondary : Color.green)
-                    .font(.caption)
+                    .font(ChamferTheme.uiFont(d))
                 Text(message.content)
-                    .font(.caption)
+                    .font(ChamferTheme.uiFont(d))
                     .foregroundStyle(.secondary)
                 Spacer()
             }
@@ -313,15 +314,15 @@ private struct ChatMessageRow: View {
                         } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: "wrench.and.screwdriver")
-                                    .font(.caption2)
+                                    .font(ChamferTheme.metaFont(d))
                                 Text("Used \(message.toolSummaries.count) \(message.toolSummaries.count == 1 ? "tool" : "tools")")
-                                    .font(.caption.weight(.medium))
+                                    .font(ChamferTheme.metaFont(d, weight: .medium))
                                 Image(systemName: isOpen ? "chevron.down" : "chevron.right")
-                                    .font(.caption2)
+                                    .font(ChamferTheme.metaFont(d))
                             }
                             .foregroundStyle(.secondary)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
                             .background(Color(nsColor: .controlBackgroundColor))
                             .clipShape(Capsule())
                             .overlay(Capsule().stroke(ChamferTheme.hairline, lineWidth: 1))
@@ -329,14 +330,14 @@ private struct ChatMessageRow: View {
                         .buttonStyle(.plain)
 
                         if isOpen {
-                            VStack(alignment: .leading, spacing: 4) {
+                            VStack(alignment: .leading, spacing: 5) {
                                 ForEach(Array(message.toolSummaries.enumerated()), id: \.offset) { _, item in
                                     HStack(spacing: 6) {
                                         Circle()
                                             .fill(Color.secondary.opacity(0.5))
                                             .frame(width: 4, height: 4)
                                         Text(item)
-                                            .font(.caption)
+                                            .font(ChamferTheme.metaFont(d))
                                             .foregroundStyle(.secondary)
                                     }
                                 }
@@ -348,8 +349,8 @@ private struct ChatMessageRow: View {
                 }
 
                 Text(LocalizedStringKey(message.content))
-                    .font(.body)
-                    .lineSpacing(4)
+                    .font(ChamferTheme.bodyFont(d))
+                    .lineSpacing(5)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -364,15 +365,15 @@ private struct ChatMessageRow: View {
                                 } label: {
                                     HStack(spacing: 5) {
                                         Image(systemName: "doc.text")
-                                            .font(.caption2)
+                                            .font(ChamferTheme.metaFont(d))
                                             .foregroundStyle(.tint)
                                         Text(cit.label)
-                                            .font(.caption)
+                                            .font(ChamferTheme.metaFont(d))
                                             .foregroundStyle(.primary)
                                             .lineLimit(1)
                                     }
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 4)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
                                     .background(Color(nsColor: .controlBackgroundColor))
                                     .clipShape(Capsule())
                                     .overlay(Capsule().stroke(ChamferTheme.hairline, lineWidth: 1))
@@ -389,20 +390,20 @@ private struct ChatMessageRow: View {
                                     ),
                                     arrowEdge: .bottom
                                 ) {
-                                    VStack(alignment: .leading, spacing: 6) {
+                                    VStack(alignment: .leading, spacing: 8) {
                                         Text(cit.label)
-                                            .font(.callout.weight(.semibold))
+                                            .font(ChamferTheme.headingFont(d))
                                         Text(cit.source)
-                                            .font(.caption2.monospaced())
+                                            .font(ChamferTheme.monoFont(d))
                                             .foregroundStyle(.secondary)
                                         Divider()
                                         Text(cit.snippet.isEmpty ? "Source verified locally." : cit.snippet)
-                                            .font(.caption)
+                                            .font(ChamferTheme.uiFont(d))
                                             .foregroundStyle(.primary)
                                             .textSelection(.enabled)
                                     }
                                     .padding(14)
-                                    .frame(width: 300, alignment: .leading)
+                                    .frame(width: 340, alignment: .leading)
                                 }
                             }
                         }
@@ -416,16 +417,17 @@ private struct ChatMessageRow: View {
 
 private struct UserBubbleView: View {
     let text: String
+    let delta: CGFloat
 
     var body: some View {
         HStack {
             Spacer(minLength: 80)
             Text(text)
-                .font(.body)
-                .lineSpacing(3)
+                .font(ChamferTheme.bodyFont(delta))
+                .lineSpacing(4)
                 .textSelection(.enabled)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 11)
                 .background(Color.accentColor.opacity(0.16))
                 .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .overlay(
@@ -438,13 +440,14 @@ private struct UserBubbleView: View {
 
 private struct ThinkingIndicatorRow: View {
     let text: String
+    let delta: CGFloat
 
     var body: some View {
         HStack(spacing: 8) {
             ProgressView()
                 .controlSize(.small)
             Text(text)
-                .font(.callout)
+                .font(ChamferTheme.uiFont(delta))
                 .foregroundStyle(.secondary)
         }
         .padding(.vertical, 4)
@@ -474,7 +477,7 @@ private struct ChatComposerBar: View {
             HStack(alignment: .bottom, spacing: 10) {
                 TextField(placeholder, text: $state.goalPromptText, axis: .vertical)
                     .textFieldStyle(.plain)
-                    .font(.body)
+                    .font(ChamferTheme.bodyFont(state.ui.fontDelta))
                     .lineLimit(1...6)
                     .disabled(state.isSubmittingGoal)
                     .onSubmit {
@@ -515,7 +518,7 @@ private struct ChatComposerBar: View {
             .frame(maxWidth: ChamferTheme.chatMeasure)
 
             Text("Runs locally on Apple Silicon · Return to send")
-                .font(.caption2)
+                .font(ChamferTheme.metaFont(state.ui.fontDelta))
                 .foregroundStyle(.tertiary)
         }
         .padding(.horizontal, 24)

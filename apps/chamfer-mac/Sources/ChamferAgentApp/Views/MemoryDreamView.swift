@@ -11,11 +11,11 @@ struct MemoryDreamView: View {
             VStack(alignment: .leading, spacing: 20) {
                 // Header & Dream Pass Trigger
                 HStack(alignment: .center) {
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text("Memory & Personalization")
-                            .font(.title2.weight(.semibold))
+                            .font(ChamferTheme.pageTitleFont(state.ui.fontDelta))
                         Text("Chamfer learns your writing style and approval edits locally on your Mac — zero cloud telemetry.")
-                            .font(.callout)
+                            .font(ChamferTheme.uiFont(state.ui.fontDelta))
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -77,7 +77,7 @@ struct MemoryDreamView: View {
                 // Active Preferences Vault
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Active Preferences")
-                        .font(.headline)
+                        .font(ChamferTheme.headingFont(state.ui.fontDelta))
 
                     HStack(spacing: 8) {
                         Picker("Category", selection: $state.newMemoryDomain) {
@@ -86,10 +86,11 @@ struct MemoryDreamView: View {
                             }
                         }
                         .labelsHidden()
-                        .frame(width: 118)
+                        .frame(width: 124)
 
                         TextField("Add a preference (e.g. 'Keep vendor emails brief and direct')", text: $state.newMemoryFactText)
                             .textFieldStyle(.roundedBorder)
+                            .font(ChamferTheme.uiFont(state.ui.fontDelta))
                             .onSubmit { addRule() }
 
                         Button("Add") { addRule() }
@@ -99,7 +100,7 @@ struct MemoryDreamView: View {
 
                     if state.facts.isEmpty {
                         Text("No preferences saved yet. Add one above, or edit a drafted email/message in Approvals and run a Dream Pass.")
-                            .font(.caption)
+                            .font(ChamferTheme.uiFont(state.ui.fontDelta))
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 4)
                     } else {
@@ -107,17 +108,17 @@ struct MemoryDreamView: View {
                             ForEach(Array(state.facts.enumerated()), id: \.element.id) { idx, fact in
                                 HStack(alignment: .top, spacing: 10) {
                                     Text(fact.domain.capitalized)
-                                        .font(.caption2.weight(.semibold))
-                                        .padding(.horizontal, 8)
+                                        .font(ChamferTheme.metaFont(state.ui.fontDelta, weight: .semibold))
+                                        .padding(.horizontal, 9)
                                         .padding(.vertical, 3)
                                         .background(Color.accentColor.opacity(0.14))
                                         .foregroundStyle(.tint)
                                         .clipShape(Capsule())
-                                    VStack(alignment: .leading, spacing: 2) {
+                                    VStack(alignment: .leading, spacing: 3) {
                                         Text(fact.factText)
-                                            .font(.callout)
+                                            .font(ChamferTheme.bodyFont(state.ui.fontDelta))
                                         Text("\(fact.source.replacingOccurrences(of: "_", with: " ").capitalized) · \(Int(fact.confidence * 100))% confidence")
-                                            .font(.caption2)
+                                            .font(ChamferTheme.metaFont(state.ui.fontDelta))
                                             .foregroundStyle(.secondary)
                                     }
                                     Spacer()
@@ -269,7 +270,7 @@ private struct MetricCard: View {
             Text(value)
                 .font(.title2.weight(.semibold).monospacedDigit())
             Text(title)
-                .font(.caption)
+                .font(.system(size: 13))
                 .foregroundStyle(.secondary)
         }
         .padding(14)

@@ -14,11 +14,11 @@ struct ApprovalsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .center) {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text("Approvals")
-                        .font(.title2.weight(.semibold))
+                        .font(ChamferTheme.pageTitleFont(state.ui.fontDelta))
                     Text("Review and edit any email, Slack post, or sensitive write before Chamfer sends it.")
-                        .font(.callout)
+                        .font(ChamferTheme.uiFont(state.ui.fontDelta))
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -122,9 +122,9 @@ struct HumanApprovalCard: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(meta.title)
-                        .font(.headline)
+                        .font(ChamferTheme.headingFont(state.ui.fontDelta))
                     Text(approval.reason)
-                        .font(.caption)
+                        .font(ChamferTheme.uiFont(state.ui.fontDelta))
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                 }
@@ -153,10 +153,10 @@ struct HumanApprovalCard: View {
                                 ? "Drafted after reading external messages — double-check recipients and text before sending."
                                 : "Suspicious instructions detected in an external message — verify every field carefully."
                         )
-                        .font(.caption.weight(.medium))
+                        .font(ChamferTheme.uiFont(state.ui.fontDelta, weight: .medium))
                         if !approval.taintSources.isEmpty {
                             Text("Sources: \(approval.taintSources.joined(separator: ", "))")
-                                .font(.caption2)
+                                .font(ChamferTheme.metaFont(state.ui.fontDelta))
                                 .foregroundStyle(.secondary)
                         }
                     }
@@ -228,7 +228,7 @@ struct HumanApprovalCard: View {
                         )
                     )
                     .textFieldStyle(.roundedBorder)
-                    .font(.caption)
+                    .font(ChamferTheme.uiFont(state.ui.fontDelta))
 
                     HStack(spacing: 10) {
                         Button {
@@ -342,25 +342,25 @@ struct HumanApprovalCard: View {
     private func labeledLineField(_ label: String, key: String, placeholder: String) -> some View {
         HStack(spacing: 10) {
             Text(label)
-                .font(.caption.weight(.medium))
+                .font(ChamferTheme.metaFont(state.ui.fontDelta, weight: .medium))
                 .foregroundStyle(.secondary)
-                .frame(width: 68, alignment: .trailing)
+                .frame(width: 74, alignment: .trailing)
             TextField(placeholder, text: fieldBinding(key))
                 .textFieldStyle(.roundedBorder)
-                .font(.callout)
+                .font(ChamferTheme.bodyFont(state.ui.fontDelta))
                 .disabled(!isPending)
         }
     }
 
     private func labeledBodyField(_ label: String, key: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 5) {
             Text(label)
-                .font(.caption.weight(.medium))
+                .font(ChamferTheme.metaFont(state.ui.fontDelta, weight: .medium))
                 .foregroundStyle(.secondary)
             TextEditor(text: fieldBinding(key))
-                .font(.body)
-                .lineSpacing(3)
-                .frame(minHeight: 84, maxHeight: 160)
+                .font(ChamferTheme.bodyFont(state.ui.fontDelta))
+                .lineSpacing(4)
+                .frame(minHeight: 92, maxHeight: 180)
                 .disabled(!isPending)
                 .padding(6)
                 .background(ChamferTheme.subtleBackground)

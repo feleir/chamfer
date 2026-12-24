@@ -133,8 +133,27 @@ denied_tools = []
 
 Chamfer Agent **never stores OAuth or bot tokens in plaintext config files**. By default, unconfigured Gmail and Slack cards explicitly show **`Not Connected`** (instead of silently serving fake demo emails). Toggle **"Try with Sample Data"** in **Connections** whenever you want to preview with built-in sample messages, or click **`Connect…`** to open the guided in-app setup wizard:
 
-- **Connect Gmail Wizard:** Includes step-by-step Google Cloud Console Desktop OAuth instructions, direct link button, copyable loopback callback URI, inline **Client ID** + Keychain-only **Client Secret** inputs (with automatic refresh token storage and live `/gmail/v1/users/me/profile` verification), plus a **Paste Access Token** tab and **Disconnect** button.
-- **Connect Slack Wizard:** Provides a 1-click copyable **Slack App Manifest (YAML)** with all required scopes, direct link to `api.slack.com/apps`, live `xoxb-` / `xoxp-` token detection, and instant `auth.test` workspace verification.
+#### Step-by-Step: Connecting Gmail (Google Desktop OAuth PKCE)
+1. **Enable the Gmail API (Required!):**
+   - Open [Google Cloud Console → APIs & Services → Library → Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com), select (or create) your project, and click **Enable**.
+   - *(If you skip this step, Google Sign-In will still succeed and save a token, but clicking **Test** will return **HTTP 403 `SERVICE_DISABLED`** until Gmail API is enabled for that project. Once enabled, wait ~30–60 seconds and click **Test** again — no re-login needed.)*
+2. **Configure OAuth Consent Screen:**
+   - Open **APIs & Services → OAuth consent screen**, choose **External** (or **Internal** for Google Workspace), save, and add your Gmail address under **Test users**.
+3. **Create Desktop OAuth Credentials:**
+   - Open [APIs & Services → Credentials](https://console.cloud.google.com/apis/credentials) → **+ Create Credentials → OAuth client ID → Application type: Desktop app**.
+   - Copy both the **Client ID** and **Client Secret**.
+4. **Authorize in Chamfer:**
+   - In `Chamfer.app`, open **Connections → Gmail → Connect…**, paste your **Client ID** (saved to `~/.config/chamfer/agent.toml`) and **Client Secret** (saved strictly in macOS Keychain `chamfer.gmail.oauth_client_secret`), and click **Save & Sign in with Google**.
+   - Approve all Gmail permission checkboxes in the browser. Chamfer stores both the access token (`chamfer.gmail.token`) and refresh token (`chamfer.gmail.refresh_token`) in macOS Keychain and verifies your profile via `/gmail/v1/users/me/profile`.
+   - *(Alternatively, use the **Paste Access Token** tab to paste an existing OAuth bearer token directly into Keychain.)*
+
+**Troubleshooting Gmail Errors:**
+- **HTTP 403 (`Gmail API has not been used in project ... or it is disabled`):** Enable the Gmail API on your Google Cloud project (Chamfer's error box now includes the direct Google activation URL), wait ~30–60 seconds, and click **Test Connection** again.
+- **HTTP 403 (`insufficient authentication scopes`):** Click **Sign in with Google** again and ensure all Gmail checkboxes are checked on the Google consent screen.
+- **OAuth exchange `client_secret is missing`:** Paste the **Client Secret** from your Desktop OAuth client into the **Connect Gmail** sheet and retry.
+
+#### Step-by-Step: Connecting Slack (App Manifest Wizard)
+- Open **Connections → Slack → Connect…**, click **Copy App Manifest (YAML)**, open [api.slack.com/apps](https://api.slack.com/apps), choose **Create New App → From a manifest**, paste the YAML, install to your workspace, and paste your **User Token (`xoxp-`)** (for workspace-wide search + channels + posting) or **Bot Token (`xoxb-`)** (for invited channels, DMs & approved posts). Chamfer verifies it immediately via `auth.test`.
 
 You can also configure credentials from the CLI:
 

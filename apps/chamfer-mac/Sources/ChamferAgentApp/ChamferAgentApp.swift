@@ -86,6 +86,22 @@ struct ChamferAgentApp: App {
                 }
                 .keyboardShortcut(",", modifiers: .command)
             }
+            CommandMenu("View") {
+                Button("Larger Text") {
+                    appState.ui.increaseTextSize()
+                }
+                .keyboardShortcut("+", modifiers: .command)
+
+                Button("Smaller Text") {
+                    appState.ui.decreaseTextSize()
+                }
+                .keyboardShortcut("-", modifiers: .command)
+
+                Button("Reset Text Size") {
+                    appState.ui.resetTextSize()
+                }
+                .keyboardShortcut("0", modifiers: .command)
+            }
         }
 
         Settings {
@@ -226,7 +242,7 @@ struct ModelStatusPillButton: View {
                         .frame(width: 7, height: 7)
                 }
                 Text(meta.label)
-                    .font(.caption.weight(.medium))
+                    .font(ChamferTheme.metaFont(state.ui.fontDelta, weight: .medium))
                     .foregroundStyle(.primary)
             }
             .padding(.horizontal, 10)
@@ -261,10 +277,10 @@ struct AssistantSplitView: View {
                             Image(systemName: "plus.circle.fill")
                                 .foregroundStyle(.tint)
                             Text("New Chat")
-                                .font(.callout.weight(.medium))
+                                .font(ChamferTheme.uiFont(state.ui.fontDelta, weight: .medium))
                             Spacer()
                             Text("⌘N")
-                                .font(.caption2)
+                                .font(ChamferTheme.metaFont(state.ui.fontDelta))
                                 .foregroundStyle(.tertiary)
                         }
                         .padding(.vertical, 3)
@@ -292,12 +308,12 @@ struct AssistantSplitView: View {
                                             .scaleEffect(0.65)
                                     }
                                     Text(goal.displayTitle)
-                                        .font(.callout)
+                                        .font(ChamferTheme.uiFont(state.ui.fontDelta))
                                         .lineLimit(1)
                                         .foregroundStyle(isSelected ? .primary : .secondary)
                                     Spacer(minLength: 4)
                                     Text(ChamferTheme.relativeTime(goal.updatedAt))
-                                        .font(.caption2)
+                                        .font(ChamferTheme.metaFont(state.ui.fontDelta))
                                         .foregroundStyle(.tertiary)
                                 }
                                 .padding(.vertical, 3)
@@ -386,13 +402,13 @@ struct AssistantSplitView: View {
         } label: {
             HStack(spacing: 8) {
                 Label(title, systemImage: icon)
-                    .font(.callout)
+                    .font(ChamferTheme.uiFont(state.ui.fontDelta))
                     .foregroundStyle(isSelected ? .primary : .secondary)
                 Spacer()
                 if badgeCount > 0 {
                     Text("\(badgeCount)")
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 6)
+                        .font(ChamferTheme.metaFont(state.ui.fontDelta, weight: .semibold))
+                        .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .background(badgeColor.opacity(0.18))
                         .foregroundStyle(badgeColor)

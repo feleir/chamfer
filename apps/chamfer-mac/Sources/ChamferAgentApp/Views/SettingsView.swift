@@ -50,11 +50,17 @@ struct SettingsView: View {
 
     private var generalAndModelsPane: some View {
         Form {
-            Section("Startup") {
+            Section("Startup & Appearance") {
                 Picker("Open on launch", selection: $state.config.defaultExperience) {
                     Text("Ask every time").tag("picker")
                     Text("Personal Assistant").tag("assistant")
                     Text("Coding Workspace").tag("coder")
+                }
+
+                Picker("Text size (⌘+ / ⌘-)", selection: $state.ui.textSizeOffset) {
+                    Text("Standard").tag(0.0)
+                    Text("Large").tag(2.0)
+                    Text("Extra Large").tag(4.0)
                 }
             }
 

@@ -44,11 +44,11 @@ struct ConnectorsView: View {
             VStack(alignment: .leading, spacing: 20) {
                 // Header + Honest Sample Data Opt-In
                 HStack(alignment: .center) {
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text("Connections")
-                            .font(.title2.weight(.semibold))
+                            .font(ChamferTheme.pageTitleFont(state.ui.fontDelta))
                         Text("Connect your accounts locally via macOS Keychain. Nothing leaves your Mac without approval.")
-                            .font(.callout)
+                            .font(ChamferTheme.uiFont(state.ui.fontDelta))
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -72,7 +72,7 @@ struct ConnectorsView: View {
                         Image(systemName: "sparkles.rectangle.stack")
                             .foregroundStyle(.orange)
                         Text("Sample Data Mode is active — Gmail, Slack, Calendar & Reminders use built-in demo messages so you can test Chamfer safely before linking real accounts.")
-                            .font(.caption)
+                            .font(ChamferTheme.uiFont(state.ui.fontDelta))
                             .foregroundStyle(.secondary)
                         Spacer()
                         Button("Turn Off") {
@@ -96,11 +96,11 @@ struct ConnectorsView: View {
                 // Extensions: Declarative TOML & Seatbelt MCP Servers
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
-                        VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: 3) {
                             Text("Extensions (TOML & MCP)")
-                                .font(.headline)
+                                .font(ChamferTheme.headingFont(state.ui.fontDelta))
                             Text("Add any REST API via 15-line TOML or connect local Seatbelt-confined MCP stdio servers.")
-                                .font(.caption)
+                                .font(ChamferTheme.uiFont(state.ui.fontDelta))
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
@@ -123,21 +123,21 @@ struct ConnectorsView: View {
 
                     if state.config.mcpServers.isEmpty {
                         Text("No external MCP servers configured yet.")
-                            .font(.caption)
+                            .font(ChamferTheme.uiFont(state.ui.fontDelta))
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(Array(state.config.mcpServers.enumerated()), id: \.element.id) { idx, srv in
                             HStack {
-                                VStack(alignment: .leading, spacing: 2) {
+                                VStack(alignment: .leading, spacing: 3) {
                                     Text(srv.displayName)
-                                        .font(.callout.weight(.medium))
+                                        .font(ChamferTheme.uiFont(state.ui.fontDelta, weight: .medium))
                                     Text("\(srv.command) \(srv.args.joined(separator: " "))")
-                                        .font(.caption.monospaced())
+                                        .font(ChamferTheme.monoFont(state.ui.fontDelta))
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
                                 Text(srv.allowNetwork ? "Network Allowed" : "Offline Sandboxed")
-                                    .font(.caption2)
+                                    .font(ChamferTheme.metaFont(state.ui.fontDelta))
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 3)
                                     .background(Color.secondary.opacity(0.14))
@@ -256,55 +256,53 @@ private struct ConnectorCardView: View {
                     .background(icon.tint.opacity(0.13))
                     .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(connector.displayName)
-                        .font(.headline)
-                        .lineLimit(1)
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(badge.color)
-                            .frame(width: 6, height: 6)
-                        Text(badge.label)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(badge.color)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(connector.displayName)
+                            .font(ChamferTheme.headingFont(state.ui.fontDelta))
+                            .lineLimit(1)
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(badge.color)
+                                .frame(width: 7, height: 7)
+                            Text(badge.label)
+                                .font(ChamferTheme.metaFont(state.ui.fontDelta, weight: .medium))
+                                .foregroundStyle(badge.color)
+                        }
+                    }
+                    Spacer()
+                }
+
+                Text(icon.subtitle)
+                    .font(ChamferTheme.uiFont(state.ui.fontDelta))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Spacer(minLength: 4)
+
+                HStack {
+                    Text("\(connector.toolCount) tools")
+                        .font(ChamferTheme.metaFont(state.ui.fontDelta))
+                        .foregroundStyle(.tertiary)
+                    Spacer()
+
+                    if connector.id == "gmail" || connector.id == "slack" {
+                        if connector.connectionState == "connected" {
+                            Button("Manage") {
+                                state.openConnectSheet(connector.id)
+                            }
+                            .buttonStyle(.bordered)
+                        } else {
+                            Button(connector.connectionState == "demo_forced" ? "Connect Real Account…" : "Connect…") {
+                                state.openConnectSheet(connector.id)
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                    } else if connector.connectionState == "local" {
+                        Text("macOS Native")
+                            .font(ChamferTheme.metaFont(state.ui.fontDelta))
+                            .foregroundStyle(.secondary)
                     }
                 }
-                Spacer()
-            }
-
-            Text(icon.subtitle)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            Spacer(minLength: 4)
-
-            HStack {
-                Text("\(connector.toolCount) tools")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-                Spacer()
-
-                if connector.id == "gmail" || connector.id == "slack" {
-                    if connector.connectionState == "connected" {
-                        Button("Manage") {
-                            state.openConnectSheet(connector.id)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    } else {
-                        Button(connector.connectionState == "demo_forced" ? "Connect Real Account…" : "Connect…") {
-                            state.openConnectSheet(connector.id)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                    }
-                } else if connector.connectionState == "local" {
-                    Text("macOS Native")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
         }
         .padding(16)
         .frame(minHeight: 156, alignment: .topLeading)
@@ -334,11 +332,11 @@ private struct ConnectGmailSheet: View {
                     .frame(width: 40, height: 40)
                     .background(Color.red.opacity(0.12))
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text("Connect Gmail")
-                        .font(.title3.weight(.semibold))
+                        .font(ChamferTheme.titleFont(state.ui.fontDelta))
                     Text("Stored only in macOS Keychain. Chamfer never sends emails without your approval.")
-                        .font(.caption)
+                        .font(ChamferTheme.uiFont(state.ui.fontDelta))
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -349,19 +347,21 @@ private struct ConnectGmailSheet: View {
             if isConnected {
                 HStack(spacing: 10) {
                     Image(systemName: "checkmark.circle.fill")
+                        .font(.title3)
                         .foregroundStyle(.green)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Gmail is Connected")
-                            .font(.callout.weight(.semibold))
-                        Text("Token stored securely in macOS Keychain (`chamfer.gmail.token`).")
-                            .font(.caption)
+                            .font(ChamferTheme.headingFont(state.ui.fontDelta))
+                        Text("Token saved in macOS Keychain (`chamfer.gmail.token`).")
+                            .font(ChamferTheme.metaFont(state.ui.fontDelta))
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button("Test") {
+                    Button("Test Connection") {
                         Task { await state.testConnector(id: "gmail") }
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
                     .disabled(state.ui.isTestingConnector)
 
                     Button("Disconnect", role: .destructive) {
@@ -409,21 +409,21 @@ private struct ConnectGmailSheet: View {
                                 .controlSize(.small)
                             }
 
-                            VStack(alignment: .leading, spacing: 5) {
-                                Text("1. Create or pick a project, then enable **Gmail API** (*APIs & Services → Library*).")
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("1. Click **Enable Gmail API** above and press **Enable** on your Google Cloud project.")
                                 Text("2. Under **OAuth consent screen**, pick *External* and add your email under **Test users**.")
                                 Text("3. Open **Credentials → + Create Credentials → OAuth client ID → Desktop app**.")
                                 Text("4. Copy the generated **Client ID** and **Client Secret** below.")
                             }
-                            .font(.caption)
+                            .font(ChamferTheme.uiFont(state.ui.fontDelta))
                             .foregroundStyle(.secondary)
 
                             HStack(spacing: 6) {
                                 Text("Loopback callback:")
-                                    .font(.caption2)
+                                    .font(ChamferTheme.metaFont(state.ui.fontDelta))
                                     .foregroundStyle(.secondary)
                                 Text(callbackURI)
-                                    .font(.caption2.monospaced())
+                                    .font(ChamferTheme.monoFont(state.ui.fontDelta))
                                     .textSelection(.enabled)
                                 Spacer()
                                 Button("Copy") {
@@ -432,36 +432,36 @@ private struct ConnectGmailSheet: View {
                                     state.showToast("Copied callback URI.")
                                 }
                                 .buttonStyle(.borderless)
-                                .font(.caption2)
+                                .font(ChamferTheme.metaFont(state.ui.fontDelta))
                             }
                             .padding(8)
                             .background(ChamferTheme.subtleBackground)
                             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                         }
-                        .padding(12)
+                        .padding(14)
                         .chamferCard(cornerRadius: 10)
 
                         // Step 2
                         VStack(alignment: .leading, spacing: 10) {
                             Text("Step 2 — Enter your Desktop OAuth credentials")
-                                .font(.callout.weight(.semibold))
+                                .font(ChamferTheme.headingFont(state.ui.fontDelta))
 
                             VStack(alignment: .leading, spacing: 4) {
                                 Text("Client ID")
-                                    .font(.caption.weight(.medium))
+                                    .font(ChamferTheme.metaFont(state.ui.fontDelta, weight: .medium))
                                     .foregroundStyle(.secondary)
                                 TextField("1234567890-xxxx.apps.googleusercontent.com", text: $state.gmailClientIdInput)
                                     .textFieldStyle(.roundedBorder)
-                                    .font(.caption.monospaced())
+                                    .font(ChamferTheme.monoFont(state.ui.fontDelta))
                             }
 
                             VStack(alignment: .leading, spacing: 4) {
                                 Text("Client Secret (required by Google Desktop OAuth — stored in Keychain only)")
-                                    .font(.caption.weight(.medium))
+                                    .font(ChamferTheme.metaFont(state.ui.fontDelta, weight: .medium))
                                     .foregroundStyle(.secondary)
                                 SecureField("GOCSPX-…", text: $state.ui.gmailClientSecretInput)
                                     .textFieldStyle(.roundedBorder)
-                                    .font(.caption.monospaced())
+                                    .font(ChamferTheme.monoFont(state.ui.fontDelta))
                             }
 
                             if state.ui.gmailWaitingOAuth {
@@ -542,8 +542,8 @@ private struct ConnectGmailSheet: View {
 
             sheetStatusFeedback
         }
-        .padding(20)
-        .frame(width: 580, height: 540)
+        .padding(22)
+        .frame(width: 640, height: 600)
     }
 
     @ViewBuilder
@@ -552,19 +552,19 @@ private struct ConnectGmailSheet: View {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
                 Text(LocalizedStringKey(err))
-                    .font(.caption)
+                    .font(ChamferTheme.uiFont(state.ui.fontDelta))
                     .textSelection(.enabled)
             }
-            .padding(10)
+            .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color.red.opacity(0.10))
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         } else if let ok = state.ui.connectorSheetSuccess {
             HStack(spacing: 8) {
                 Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                Text(ok).font(.caption.weight(.medium))
+                Text(ok).font(ChamferTheme.uiFont(state.ui.fontDelta, weight: .medium))
             }
-            .padding(10)
+            .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color.green.opacity(0.10))
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -599,11 +599,11 @@ private struct ConnectSlackSheet: View {
                     .frame(width: 40, height: 40)
                     .background(Color.purple.opacity(0.12))
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text("Connect Slack")
-                        .font(.title3.weight(.semibold))
+                        .font(ChamferTheme.titleFont(state.ui.fontDelta))
                     Text("Saved strictly in macOS Keychain. Every Slack message or DM pauses for approval.")
-                        .font(.caption)
+                        .font(ChamferTheme.uiFont(state.ui.fontDelta))
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -614,19 +614,21 @@ private struct ConnectSlackSheet: View {
             if isConnected {
                 HStack(spacing: 10) {
                     Image(systemName: "checkmark.circle.fill")
+                        .font(.title3)
                         .foregroundStyle(.green)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Slack is Connected")
-                            .font(.callout.weight(.semibold))
-                        Text("Token stored securely in macOS Keychain (`chamfer.slack.token`).")
-                            .font(.caption)
+                            .font(ChamferTheme.headingFont(state.ui.fontDelta))
+                        Text("Token saved in macOS Keychain (`chamfer.slack.token`).")
+                            .font(ChamferTheme.metaFont(state.ui.fontDelta))
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button("Test") {
+                    Button("Test Connection") {
                         Task { await state.testConnector(id: "slack") }
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
                     .disabled(state.ui.isTestingConnector)
 
                     Button("Disconnect", role: .destructive) {
@@ -669,12 +671,12 @@ private struct ConnectSlackSheet: View {
                             .buttonStyle(.bordered)
                         }
 
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: 6) {
                             Text("1. Click **Create New App → From a manifest** and pick your workspace.")
                             Text("2. Switch to **YAML**, paste the copied manifest, and click **Create**.")
                             Text("3. Open **OAuth & Permissions → Install to Workspace** and copy your token.")
                         }
-                        .font(.caption)
+                        .font(ChamferTheme.uiFont(state.ui.fontDelta))
                         .foregroundStyle(.secondary)
 
                         DisclosureGroup("Preview Manifest & Scopes", isExpanded: $state.ui.showSlackManifestPreview) {
@@ -694,18 +696,18 @@ private struct ConnectSlackSheet: View {
 
                     VStack(alignment: .leading, spacing: 10) {
                         Text("Step 2 — Paste your Slack OAuth Token")
-                            .font(.callout.weight(.semibold))
+                            .font(ChamferTheme.headingFont(state.ui.fontDelta))
                         Text("Tip: Use a **User Token (`xoxp-`)** for workspace-wide search, or a **Bot Token (`xoxb-`)** for invited channels & posting.")
-                            .font(.caption)
+                            .font(ChamferTheme.uiFont(state.ui.fontDelta))
                             .foregroundStyle(.secondary)
 
                         SecureField("xoxb-… or xoxp-…", text: $state.slackTokenInput)
                             .textFieldStyle(.roundedBorder)
-                            .font(.caption.monospaced())
+                            .font(ChamferTheme.monoFont(state.ui.fontDelta))
 
                         if let (hintText, hintColor) = tokenHint {
                             Text(hintText)
-                                .font(.caption2.weight(.medium))
+                                .font(ChamferTheme.metaFont(state.ui.fontDelta, weight: .medium))
                                 .foregroundStyle(hintColor)
                         }
 
@@ -739,27 +741,29 @@ private struct ConnectSlackSheet: View {
             }
 
             if let err = state.ui.connectorSheetError {
-                HStack(spacing: 8) {
+                HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
-                    Text(err).font(.caption)
+                    Text(LocalizedStringKey(err))
+                        .font(ChamferTheme.uiFont(state.ui.fontDelta))
+                        .textSelection(.enabled)
                 }
-                .padding(10)
+                .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.red.opacity(0.10))
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             } else if let ok = state.ui.connectorSheetSuccess {
                 HStack(spacing: 8) {
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                    Text(ok).font(.caption.weight(.medium))
+                    Text(ok).font(ChamferTheme.uiFont(state.ui.fontDelta, weight: .medium))
                 }
-                .padding(10)
+                .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.green.opacity(0.10))
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
         }
-        .padding(20)
-        .frame(width: 580, height: 550)
+        .padding(22)
+        .frame(width: 640, height: 610)
     }
 }
 

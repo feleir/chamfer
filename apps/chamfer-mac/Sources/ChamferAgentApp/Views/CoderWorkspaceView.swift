@@ -16,13 +16,13 @@ struct CoderWorkspaceView: View {
                                 Image(systemName: "folder.fill")
                                     .foregroundStyle(.blue)
                                 Text(repo.repoName)
-                                    .font(.callout.weight(.semibold))
+                                    .font(ChamferTheme.headingFont(state.ui.fontDelta))
                                     .lineLimit(1)
                             }
                             HStack(spacing: 6) {
                                 Label(repo.branch, systemImage: "arrow.triangle.branch")
-                                    .font(.caption2.monospaced())
-                                    .padding(.horizontal, 6)
+                                    .font(ChamferTheme.monoFont(state.ui.fontDelta))
+                                    .padding(.horizontal, 7)
                                     .padding(.vertical, 2)
                                     .background(Color.blue.opacity(0.14))
                                     .foregroundStyle(.blue)
@@ -30,12 +30,12 @@ struct CoderWorkspaceView: View {
 
                                 if !repo.dirtyFiles.isEmpty {
                                     Text("\(repo.dirtyFiles.count) modified")
-                                        .font(.caption2)
+                                        .font(ChamferTheme.metaFont(state.ui.fontDelta))
                                         .foregroundStyle(.orange)
                                 }
                             }
                             Text("\(repo.indexedFiles) files · \(repo.totalSymbols) symbols")
-                                .font(.caption2)
+                                .font(ChamferTheme.metaFont(state.ui.fontDelta))
                                 .foregroundStyle(.secondary)
                         }
                         .padding(.vertical, 4)
@@ -253,7 +253,7 @@ private struct CoderComposerBar: View {
                     axis: .vertical
                 )
                 .textFieldStyle(.plain)
-                .font(.body)
+                .font(ChamferTheme.bodyFont(state.ui.fontDelta))
                 .lineLimit(1...5)
                 .disabled(state.isRunningCoder || state.activeRepo == nil)
                 .onSubmit {
@@ -393,20 +393,20 @@ private struct CoderRunCard: View {
             HStack(alignment: .top, spacing: 10) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(run.prompt)
-                        .font(.headline)
+                        .font(ChamferTheme.headingFont(state.ui.fontDelta))
                     HStack(spacing: 8) {
                         Text(run.executionMode.uppercased())
-                            .font(.caption2.weight(.semibold).monospaced())
-                            .padding(.horizontal, 6)
+                            .font(ChamferTheme.metaFont(state.ui.fontDelta, weight: .semibold))
+                            .padding(.horizontal, 7)
                             .padding(.vertical, 2)
                             .background(Color.secondary.opacity(0.14))
                             .clipShape(Capsule())
                         Text("\(run.totalTokens) tok")
-                            .font(.caption2.monospaced())
+                            .font(ChamferTheme.monoFont(state.ui.fontDelta))
                             .foregroundStyle(.secondary)
                         if let tier = run.combineTier {
                             Text("merge: \(tier)")
-                                .font(.caption2.monospaced())
+                                .font(ChamferTheme.monoFont(state.ui.fontDelta))
                                 .foregroundStyle(.secondary)
                         }
                     }
@@ -439,8 +439,8 @@ private struct CoderRunCard: View {
 
             if let text = run.responseText, !text.isEmpty {
                 Text(LocalizedStringKey(text))
-                    .font(.body)
-                    .lineSpacing(3)
+                    .font(ChamferTheme.bodyFont(state.ui.fontDelta))
+                    .lineSpacing(4)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -485,7 +485,7 @@ private struct CoderRunCard: View {
                             VStack(alignment: .leading, spacing: 1) {
                                 ForEach(Array(run.unifiedDiff.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
                                     Text(line.isEmpty ? " " : line)
-                                        .font(.system(.caption2, design: .monospaced))
+                                        .font(ChamferTheme.monoFont(state.ui.fontDelta))
                                         .foregroundStyle(diffLineColor(line))
                                         .padding(.horizontal, 6)
                                         .frame(maxWidth: .infinity, alignment: .leading)

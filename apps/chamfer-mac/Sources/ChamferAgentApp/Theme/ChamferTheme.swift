@@ -21,6 +21,29 @@ public enum ChamferTheme {
     public static var subtleBackground: Color { Color(nsColor: .textBackgroundColor) }
     public static var hairline: Color { Color(nsColor: .separatorColor).opacity(0.55) }
 
+    // Comfortable macOS Typography Scale (replaces tiny 10pt macOS .caption/.caption2 defaults)
+    public static func pageTitleFont(_ delta: CGFloat = 0) -> Font {
+        .system(size: 24 + delta, weight: .semibold)
+    }
+    public static func titleFont(_ delta: CGFloat = 0) -> Font {
+        .system(size: 18 + delta, weight: .semibold)
+    }
+    public static func headingFont(_ delta: CGFloat = 0) -> Font {
+        .system(size: 15.5 + delta, weight: .semibold)
+    }
+    public static func bodyFont(_ delta: CGFloat = 0, weight: Font.Weight = .regular) -> Font {
+        .system(size: 14.5 + delta, weight: weight)
+    }
+    public static func uiFont(_ delta: CGFloat = 0, weight: Font.Weight = .regular) -> Font {
+        .system(size: 13.5 + delta, weight: weight)
+    }
+    public static func metaFont(_ delta: CGFloat = 0, weight: Font.Weight = .regular) -> Font {
+        .system(size: 12 + delta, weight: weight)
+    }
+    public static func monoFont(_ delta: CGFloat = 0, weight: Font.Weight = .regular) -> Font {
+        .system(size: 12.5 + delta, weight: weight, design: .monospaced)
+    }
+
     /// Converts raw `provider/model-slug` strings into concise human-friendly names for pills and headers.
     public static func friendlyModelName(_ raw: String) -> String {
         let lower = raw.lowercased()

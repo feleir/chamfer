@@ -21,9 +21,9 @@ struct ExperiencePickerView: View {
                         .foregroundStyle(.tint)
                 }
                 Text("Welcome to Chamfer")
-                    .font(.largeTitle.weight(.semibold))
+                    .font(.system(size: 30 + state.ui.fontDelta, weight: .semibold))
                 Text("Private on-device AI for Apple Silicon. Switch workspaces anytime in the toolbar.")
-                    .font(.callout)
+                    .font(ChamferTheme.bodyFont(state.ui.fontDelta))
                     .foregroundStyle(.secondary)
             }
 
@@ -38,12 +38,12 @@ struct ExperiencePickerView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                     Text("Personal Assistant")
-                        .font(.title3.weight(.semibold))
+                        .font(ChamferTheme.titleFont(state.ui.fontDelta))
 
                     Text("Chat privately on your Mac. Search Gmail and Slack, check Calendar and Reminders, and review every reply before it sends.")
-                        .font(.callout)
+                        .font(ChamferTheme.uiFont(state.ui.fontDelta))
                         .foregroundStyle(.secondary)
-                        .lineSpacing(3)
+                        .lineSpacing(4)
                         .fixedSize(horizontal: false, vertical: true)
 
                     Spacer()
@@ -84,12 +84,12 @@ struct ExperiencePickerView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                     Text("Coding Workspace")
-                        .font(.title3.weight(.semibold))
+                        .font(ChamferTheme.titleFont(state.ui.fontDelta))
 
                     Text("Work on local repositories with instant code indexing, sandboxed test runs, and clear Git diffs — 100% on-device.")
-                        .font(.callout)
+                        .font(ChamferTheme.uiFont(state.ui.fontDelta))
                         .foregroundStyle(.secondary)
-                        .lineSpacing(3)
+                        .lineSpacing(4)
                         .fixedSize(horizontal: false, vertical: true)
 
                     if !state.recentRepos.isEmpty {
@@ -176,9 +176,9 @@ struct RuntimeStatusBanner: View {
                         .font(.title3)
                     VStack(alignment: .leading, spacing: 3) {
                         Text("Install local AI runtime to run on Apple Silicon")
-                            .font(.callout.weight(.semibold))
+                            .font(ChamferTheme.bodyFont(state.ui.fontDelta, weight: .semibold))
                         Text("Chamfer uses vllm-mlx to run models privately on your Mac. Run one command in Terminal, then click Check Again — or switch to Ollama / Gemini.")
-                            .font(.caption)
+                            .font(ChamferTheme.uiFont(state.ui.fontDelta))
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -235,9 +235,9 @@ struct RuntimeStatusBanner: View {
                         .controlSize(.small)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Downloading \(ChamferTheme.friendlyModelName(rt.targetModel)) (~7.46 GB, one-time)")
-                            .font(.callout.weight(.semibold))
+                            .font(ChamferTheme.bodyFont(state.ui.fontDelta, weight: .semibold))
                         Text("Saving locally to your Mac. Future launches load in ~8 seconds. You can connect Gmail or Slack while this finishes.")
-                            .font(.caption)
+                            .font(ChamferTheme.uiFont(state.ui.fontDelta))
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -261,9 +261,9 @@ struct RuntimeStatusBanner: View {
                         .foregroundStyle(.red)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Local model couldn't start")
-                            .font(.callout.weight(.semibold))
+                            .font(ChamferTheme.bodyFont(state.ui.fontDelta, weight: .semibold))
                         Text(rt.message)
-                            .font(.caption)
+                            .font(ChamferTheme.uiFont(state.ui.fontDelta))
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
                     }
@@ -319,31 +319,31 @@ struct LocalEnginePopover: View {
 
             Divider()
 
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 7) {
                 HStack {
                     Text("Active Model")
-                        .font(.caption)
+                        .font(ChamferTheme.metaFont(state.ui.fontDelta))
                         .foregroundStyle(.secondary)
                     Spacer()
                     Text(ChamferTheme.friendlyModelName(state.activeModelSlug))
-                        .font(.caption.weight(.semibold))
+                        .font(ChamferTheme.uiFont(state.ui.fontDelta, weight: .semibold))
                 }
                 Text(state.activeModelSlug)
-                    .font(.caption2.monospaced())
+                    .font(ChamferTheme.monoFont(state.ui.fontDelta))
                     .foregroundStyle(.tertiary)
                     .textSelection(.enabled)
 
                 if let rt = state.runtimeStatus {
                     HStack {
                         Text("Status")
-                            .font(.caption)
+                            .font(ChamferTheme.metaFont(state.ui.fontDelta))
                             .foregroundStyle(.secondary)
                         Spacer()
                         Text(rt.state.replacingOccurrences(of: "_", with: " ").capitalized)
-                            .font(.caption.weight(.medium))
+                            .font(ChamferTheme.metaFont(state.ui.fontDelta, weight: .medium))
                     }
                     Text(rt.message)
-                        .font(.caption2)
+                        .font(ChamferTheme.metaFont(state.ui.fontDelta))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -351,11 +351,11 @@ struct LocalEnginePopover: View {
                 if let h = state.health {
                     HStack {
                         Text("Tools Ready")
-                            .font(.caption)
+                            .font(ChamferTheme.metaFont(state.ui.fontDelta))
                             .foregroundStyle(.secondary)
                         Spacer()
                         Text("\(h.connectors) connectors · \(h.tools) tools")
-                            .font(.caption)
+                            .font(ChamferTheme.metaFont(state.ui.fontDelta))
                     }
                 }
             }

@@ -82,6 +82,27 @@ public final class AgentUIState {
     public var rememberExperienceChoice: Bool = true
     public var hoveredExperienceCard: AppExperience?
 
+    // Global typography size offset (`0` = Standard 14.5pt, `2` = Large, `4` = Extra Large)
+    public var textSizeOffset: Double = UserDefaults.standard.double(forKey: "chamfer.textSizeOffset") {
+        didSet {
+            UserDefaults.standard.set(textSizeOffset, forKey: "chamfer.textSizeOffset")
+        }
+    }
+
+    public var fontDelta: CGFloat { CGFloat(textSizeOffset) }
+
+    public func increaseTextSize() {
+        textSizeOffset = min(6, textSizeOffset + 1)
+    }
+
+    public func decreaseTextSize() {
+        textSizeOffset = max(-2, textSizeOffset - 1)
+    }
+
+    public func resetTextSize() {
+        textSizeOffset = 0
+    }
+
     public init() {}
 }
 

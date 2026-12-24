@@ -70,20 +70,33 @@ chamfer-agentd serve --demo --auto-start-mlx
 chamfer-agentd --demo ask "Check the CloudHost invoice in Gmail and Slack #finance-ops — tell me the amount and whether it still needs payment."
 ```
 
-### Option B: Build & Double-Click the Unified Single-Executable macOS App (`Chamfer.app`, `macOS 14+`)
+### Option B: Install & Run the Unified Single-Executable macOS App (`Chamfer.app`, `macOS 14+`)
 
-Requires only Apple's Command Line Tools (`swift 5.10+` / `6.x`) and Rust `1.87+` — no full Xcode IDE required. `libchamfer_agentd.a` (containing **both** Personal Assistant and `chamfer-swarm` Coding engines) is statically linked straight into `Chamfer`, so **only ONE Mach-O executable** lives inside `Chamfer.app/Contents/MacOS/`:
+**Prerequisites:**
+- **Rust `1.87+`** and **Apple Command Line Tools** (`swift 5.10+` / `6.x` — no full Xcode IDE required).
+- **Local Apple Silicon MLX Runtime (recommended for `$0.00` local `30B` models):**
+  ```bash
+  uv tool install vllm-mlx
+  ```
+  *(If `vllm-mlx` is not installed when you open `Chamfer.app`, the app detects this immediately, shows a warning banner with a 1-click copyable install command, and lets you switch to Ollama or a cloud model like Gemini in **Settings**.)*
+
+**Build & Install into `/Applications` (1 command):**
 
 ```bash
-# Compiles libchamfer_agentd.a + SwiftUI into one self-contained Chamfer.app
-./scripts/build-chamfer-mac.sh
+# Compiles libchamfer_agentd.a + SwiftUI into one self-contained signed /Applications/Chamfer.app
+./scripts/build-chamfer-mac.sh --install
 
-# Double-click in Finder or open directly — choose Personal Assistant or Coding Workspace!
-open apps/chamfer-mac/.build/Chamfer.app
-
-# Or launch directly into Coding Workspace on any repo from your terminal:
-chamfer app .
+# Launch via Spotlight ("Chamfer"), Finder (/Applications/Chamfer.app), or terminal:
+open /Applications/Chamfer.app
+chamfer app .                  # Opens straight into Coding Workspace on the current folder
+chamfer app --mode assistant   # Opens straight into Personal Assistant
 ```
+
+**What Happens on Startup (How It Runs & Expected Timing):**
+1. **Instant App & Rust Engine Boot (`< 0.5s`):** `Chamfer.app/Contents/MacOS/Chamfer` is a single self-contained Mach-O executable with the Rust Tokio/Axum/SQLite/Tool/Coder engine statically linked in-process — no separate daemon terminal is needed.
+2. **Local Model Readiness (`~6–10s` cached · one-time `~7.46 GiB` download on fresh Macs):** When you select **Personal Assistant** (`chamfer-assistant-30b-k64-v1`) or **Coding Workspace** (`chamfer-qwen3-coder-30b-k64-v1`), Chamfer warms the local Apple Silicon MLX server (`127.0.0.1:8000`) in the background and shows a calm status pill in the toolbar (`Loading Assistant 30B…` → green `Assistant 30B`). On a fresh Mac, a one-time download notice appears while Hugging Face Hub fetches the `7.46 GiB` weights; if `vllm-mlx` is missing, an actionable banner gives a 1-click copy command (`uv tool install vllm-mlx`) plus **Check Again** (no relaunch required) or **Use Ollama / Gemini**.
+3. **Zero-Race First Prompt & Multi-Turn Conversations:** Submitting a message while Metal is still warming automatically waits until the model is ready (no `Connection refused` error). Conversations persist in SQLite as ChatGPT-style multi-turn threads in the sidebar (`+ New Chat`, follow-up replies preserving context, inline human-readable Approval Cards right inside the thread).
+4. **Automatic Single-Slot `16 GB` Model Swap:** Switching between **Assistant** and **Coder** in the toolbar cleanly unloads the previous `7.46 GiB` model before loading the new one (`~6–10s`), preventing unified-memory OOMs on `16 GB` Macs. Logs for the local MLX server are written to `/tmp/chamfer-vllm-mlx-8000.log`.
 
 ---
 
@@ -116,22 +129,27 @@ denied_tools = []
 # gmail_oauth_client_id = "YOUR_DESKTOP_CLIENT_ID.apps.googleusercontent.com"
 ```
 
-### Connecting Real Gmail & Slack (macOS Keychain or Google OAuth PKCE)
+### Connecting Real Gmail & Slack (Guided macOS Keychain Setup & Honest Connection States)
 
-Chamfer Agent **never stores OAuth or bot tokens in plaintext config files**. Either click **"Sign in with Google (OAuth PKCE)"** in the **Connectors** tab (using a Google Desktop OAuth Client ID configured in **Settings**), paste tokens into **Connectors**, or save via CLI:
+Chamfer Agent **never stores OAuth or bot tokens in plaintext config files**. By default, unconfigured Gmail and Slack cards explicitly show **`Not Connected`** (instead of silently serving fake demo emails). Toggle **"Try with Sample Data"** in **Connections** whenever you want to preview with built-in sample messages, or click **`Connect…`** to open the guided in-app setup wizard:
+
+- **Connect Gmail Wizard:** Includes step-by-step Google Cloud Console Desktop OAuth instructions, direct link button, copyable loopback callback URI, inline **Client ID** + Keychain-only **Client Secret** inputs (with automatic refresh token storage and live `/gmail/v1/users/me/profile` verification), plus a **Paste Access Token** tab and **Disconnect** button.
+- **Connect Slack Wizard:** Provides a 1-click copyable **Slack App Manifest (YAML)** with all required scopes, direct link to `api.slack.com/apps`, live `xoxb-` / `xoxp-` token detection, and instant `auth.test` workspace verification.
+
+You can also configure credentials from the CLI:
 
 ```bash
-# Save a Gmail OAuth2 access token (scopes: gmail.readonly, gmail.compose, gmail.send)
+# Save a Gmail OAuth2 access token (scopes: gmail.readonly, gmail.compose, gmail.send, gmail.modify)
 chamfer-agentd connectors set-secret chamfer.gmail.token "ya29.YOUR_GMAIL_ACCESS_TOKEN"
 
-# Save a Slack Bot or User token (scopes: channels:history, search:read, chat:write, users:read)
+# Save a Slack Bot (xoxb-) or User (xoxp-) token
 chamfer-agentd connectors set-secret chamfer.slack.token "xoxb-YOUR_SLACK_TOKEN"
 
 # Verify connector configuration & active tools
 chamfer-agentd doctor
 ```
 
-Environment variable fallbacks (`CHAMFER_GMAIL_TOKEN`, `CHAMFER_SLACK_TOKEN`) are also supported for headless/CI environments. When neither Keychain nor environment credentials are present (or `--demo` is passed), connectors transparently fall back to the local demo sandbox.
+Environment variable fallbacks (`CHAMFER_GMAIL_TOKEN`, `CHAMFER_SLACK_TOKEN`) are also supported for headless/CI environments. When neither Keychain nor environment credentials are present and Demo Mode is off, Gmail/Slack tools honestly report `not_connected` until you connect an account or explicitly enable Sample Data Mode (`--demo` or the Connections switch).
 
 ---
 
@@ -204,7 +222,8 @@ All user memory lives locally in `~/.chamfer/agent/memory.sqlite` (SQLite WAL + 
 
 | Endpoint | Method | Purpose |
 | :--- | :---: | :--- |
-| `/v1/health` | `GET` | Daemon status, active experience (`assistant`/`coder`), models, MLX slot status, connector/tool counts, pending approvals, and Dream stats |
+| `/v1/health` | `GET` | Daemon status, active experience (`assistant`/`coder`), models, `runtime` readiness (`idle`/`starting`/`ready`/`missing_runtime`/`error`), connector/tool counts, pending approvals, and Dream stats |
+| `/v1/runtime/recheck` | `POST` | Re-detect `vllm-mlx` installation without relaunching the app and start local warmup if found |
 | `/v1/config` | `GET` / `PUT` | Read or hot-update persistent `~/.config/chamfer/agent.toml` (startup experience, assistant/coder models, demo/offline, policy, OAuth client ID) |
 | `/v1/experience/switch` | `POST` | Switch between `"assistant"` and `"coder"` experiences with automatic `16 GB`-safe single-slot MLX model swapping |
 | `/v1/coder/state` | `GET` | Inspect active coding repository, recent repos, coding run history, and MLX status |
@@ -214,14 +233,17 @@ All user memory lives locally in `~/.chamfer/agent/memory.sqlite` (SQLite WAL + 
 | `/v1/coder/clear` | `POST` | Reset multi-turn coding conversation history for the active repository |
 | `/v1/coder/dream` | `POST` | Run an offline Code Dreaming (`chamfer-dream`) consolidation pass on the open repository |
 | `/v1/mcp/add` | `POST` | Connect and persist a Seatbelt-confined MCP stdio server |
-| `/v1/oauth/gmail/start` | `POST` | Start local loopback Google OAuth2 PKCE sign-in (returns `auth_url`; callback at `/v1/oauth/gmail/callback`) |
-| `/v1/events` | `GET` | Live Server-Sent Events stream (`goal_updated`, `tool_executed`, `approval_required`, `approval_decided`, `dream_completed`) |
-| `/v1/goals` | `GET` / `POST` | List goal history or execute a new personal goal (`{"prompt": "..."}`) |
-| `/v1/goals/{id}` | `GET` | Fetch full goal record including steps and source citations |
+| `/v1/oauth/gmail/start` | `POST` | Start local loopback Google OAuth2 PKCE sign-in (accepts optional `client_id` + Keychain-only `client_secret`; callback at `/v1/oauth/gmail/callback`) |
+| `/v1/events` | `GET` | Live Server-Sent Events stream (`runtime_updated`, `connector_updated`, `goal_updated`, `tool_executed`, `approval_required`, `approval_decided`, `dream_completed`) |
+| `/v1/goals` | `GET` / `POST` | List conversation threads or start a new personal conversation (`{"prompt": "..."}`) |
+| `/v1/goals/{id}` | `GET` / `DELETE` | Fetch full multi-turn conversation record (`messages`, steps, citations) or delete a conversation |
+| `/v1/goals/{id}/reply` | `POST` | Append a follow-up message (`{"message": "..."}`) continuing an existing conversation with full multi-turn history |
 | `/v1/approvals` | `GET` | List Approval Queue items (`?pending_only=true`) |
 | `/v1/approvals/{id}/decide` | `POST` | Submit `approve`, `edit` (with `edited_args`), or `reject` decision + optional Dreaming note |
-| `/v1/connectors` | `GET` | List installed connectors (live/demo status) and registered tool schemas |
+| `/v1/connectors` | `GET` | List installed connectors (honest `connection_state`: `connected` / `not_connected` / `demo_forced` / `local`) and registered tool schemas |
 | `/v1/connectors/secret` | `POST` | Save a connector credential into OS Keychain |
+| `/v1/connectors/secret/{service}` | `DELETE` | Remove a saved credential from OS Keychain (Disconnect) |
+| `/v1/connectors/{id}/test` | `POST` | Live-verify a saved Gmail (`/profile`) or Slack (`auth.test`) token |
 | `/v1/connectors/declarative` | `POST` | Validate, save, and hot-register a declarative `connector.toml` |
 | `/v1/memory` | `GET` / `POST` | Query semantic facts & episodic entries, or add/update a semantic rule |
 | `/v1/memory/{id}` | `DELETE` | Permanently delete a semantic memory rule |

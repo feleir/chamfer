@@ -90,27 +90,9 @@ pub unsafe extern "C" fn chamfer_agentd_start_embedded(
                 };
 
                 // If the user pinned a default experience (not "picker"), pre-warm that single MLX slot
-                // in the background using speculative Suffix GEMM so the UI opens instantaneously (<100 ms).
-                if auto_start_mlx && default_exp != "picker" && model_for_mlx.starts_with("vllm/") {
-                    tokio::spawn(async move {
-                        let (_, model_id) =
-                            chamfer_llm::PricingRegistry::split_model_spec(&model_for_mlx);
-                        if let Ok(pricing) = chamfer_llm::PricingRegistry::load_builtin() {
-                            let mgr = chamfer_llm::VllmMlxManager::default();
-                            let st = mgr.status().await;
-                            if !(st.running && st.active_models.iter().any(|m| m == &model_id)) {
-                                let _ = mgr
-                                    .ensure_speculative_serving_with_progress(
-                                        &model_id,
-                                        None,
-                                        true,
-                                        &pricing,
-                                        |_msg| {},
-                                    )
-                                    .await;
-                            }
-                        }
-                    });
+                // in the background with live RuntimeStatus progress streaming so the UI opens instantaneously (<100 ms).
+                if auto_start_mlx && default_exp != "picker" {
+                    crate::server::spawn_mlx_warmup(state.clone(), model_for_mlx);
                 }
 
                 let desired_addr: SocketAddr = bind_str

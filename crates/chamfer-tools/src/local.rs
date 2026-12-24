@@ -122,6 +122,11 @@ impl ToolExecutor for LocalWorkspaceConnector {
             kind: "builtin_local".into(),
             configured: true,
             demo_mode: is_demo,
+            connection_state: if is_demo {
+                "demo_forced".into()
+            } else {
+                "local".into()
+            },
             tool_count: 6,
             keychain_service: None,
             allowed_hosts: vec![],

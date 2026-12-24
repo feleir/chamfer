@@ -5,161 +5,773 @@ import ChamferAgentCore
 struct ConnectorsView: View {
     @Bindable var state: AgentAppState
 
+    private let slackManifestYAML = """
+    display_information:
+      name: Chamfer Local Assistant
+      description: Private local Apple Silicon assistant with approval-gated posting
+    oauth_config:
+      scopes:
+        bot:
+          - channels:read
+          - channels:history
+          - groups:read
+          - groups:history
+          - im:read
+          - im:history
+          - im:write
+          - users:read
+          - users:read.email
+          - chat:write
+        user:
+          - search:read
+          - channels:read
+          - channels:history
+          - groups:read
+          - groups:history
+          - im:read
+          - im:history
+          - im:write
+          - users:read
+          - users:read.email
+          - chat:write
+    settings:
+      org_deploy_enabled: false
+      socket_mode_enabled: false
+    """
+
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Connectors & macOS Keychain")
-                            .font(.title2.bold())
-                        Text("First-party Gmail & Slack + pluggable 15-line declarative TOML & MCP stdio connectors. All credentials live strictly in macOS Keychain.")
-                            .font(.caption)
+            VStack(alignment: .leading, spacing: 20) {
+                // Header + Honest Sample Data Opt-In
+                HStack(alignment: .center) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Connections")
+                            .font(.title2.weight(.semibold))
+                        Text("Connect your accounts locally via macOS Keychain. Nothing leaves your Mac without approval.")
+                            .font(.callout)
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button {
-                        state.showAddTomlSheet = true
-                    } label: {
-                        Label("Add TOML Connector", systemImage: "plus")
-                    }
-                    .buttonStyle(.borderedProminent)
+
+                    Toggle(
+                        "Try with Sample Data",
+                        isOn: Binding(
+                            get: { state.config.demoMode },
+                            set: { next in
+                                Task { await state.toggleSampleDataMode(next) }
+                            }
+                        )
+                    )
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .help("Use built-in sample Gmail & Slack data to test Chamfer before connecting real accounts")
                 }
 
-                // Active Connectors Grid
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 270), spacing: 12)], spacing: 12) {
-                    ForEach(state.connectors) { conn in
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Text(conn.displayName)
-                                    .font(.headline)
-                                Spacer()
-                                Text(conn.demoMode ? "Demo Sandbox" : (conn.configured ? "Live Keychain" : "Unconfigured"))
-                                    .font(.caption2.bold())
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2)
-                                    .background((conn.configured ? Color.green : Color.orange).opacity(0.18))
-                                    .foregroundStyle(conn.configured ? .green : .orange)
-                                    .clipShape(Capsule())
-                            }
-                            Text("id: \(conn.id) · kind: \(conn.kind) · \(conn.toolCount) tools")
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                            if let svc = conn.keychainService {
-                                Text("Keychain: \(svc)")
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(.secondary)
-                            }
-                            if !conn.allowedHosts.isEmpty {
-                                Text("Allowed hosts: \(conn.allowedHosts.joined(separator: ", "))")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color(nsColor: .controlBackgroundColor))
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                    }
-                }
-
-                // Native macOS Keychain Setup for Gmail + Slack
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Text("Configure macOS Keychain Credentials")
-                            .font(.headline)
+                if state.config.demoMode {
+                    HStack(spacing: 10) {
+                        Image(systemName: "sparkles.rectangle.stack")
+                            .foregroundStyle(.orange)
+                        Text("Sample Data Mode is active — Gmail, Slack, Calendar & Reminders use built-in demo messages so you can test Chamfer safely before linking real accounts.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         Spacer()
-                        Button {
-                            Task {
-                                if let url = await state.beginGmailOAuth() {
-                                    NSWorkspace.shared.open(url)
-                                }
-                            }
-                        } label: {
-                            Label("Sign in with Google (OAuth PKCE)", systemImage: "person.badge.key.fill")
+                        Button("Turn Off") {
+                            Task { await state.toggleSampleDataMode(false) }
                         }
                         .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
+                    .padding(12)
+                    .background(Color.orange.opacity(0.10))
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
 
-                    HStack(spacing: 8) {
-                        SecureField("Gmail OAuth Access Token (saved to chamfer.gmail.token)", text: $state.gmailTokenInput)
-                            .textFieldStyle(.roundedBorder)
-                        Button("Save Gmail Token") {
-                            let tok = state.gmailTokenInput
-                            state.gmailTokenInput = ""
-                            Task { await state.saveSecret(service: "chamfer.gmail.token", token: tok) }
-                        }
-                        .disabled(state.gmailTokenInput.trimmingCharacters(in: .whitespaces).isEmpty)
-                    }
-
-                    HStack(spacing: 8) {
-                        SecureField("Slack Bot/User Token xoxb-... (saved to chamfer.slack.token)", text: $state.slackTokenInput)
-                            .textFieldStyle(.roundedBorder)
-                        Button("Save Slack Token") {
-                            let tok = state.slackTokenInput
-                            state.slackTokenInput = ""
-                            Task { await state.saveSecret(service: "chamfer.slack.token", token: tok) }
-                        }
-                        .disabled(state.slackTokenInput.trimmingCharacters(in: .whitespaces).isEmpty)
+                // Core Connections Gallery
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 290), spacing: 14)], spacing: 14) {
+                    ForEach(state.connectors) { conn in
+                        ConnectorCardView(state: state, connector: conn)
                     }
                 }
-                .padding(14)
-                .background(Color(nsColor: .controlBackgroundColor))
-                .clipShape(RoundedRectangle(cornerRadius: 10))
 
-                // Registered Tools Table
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Registered Tools (\(state.tools.count))")
-                        .font(.headline)
-                    ForEach(state.tools) { tool in
-                        HStack(alignment: .firstTextBaseline) {
-                            Text(tool.name)
-                                .font(.caption.monospaced().bold())
-                                .frame(width: 190, alignment: .leading)
-                            Text(tool.riskTier.displayLabel)
-                                .font(.caption2)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.secondary.opacity(0.15))
-                                .clipShape(Capsule())
-                                .frame(width: 105, alignment: .leading)
-                            Text(tool.description)
+                // Extensions: Declarative TOML & Seatbelt MCP Servers
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Extensions (TOML & MCP)")
+                                .font(.headline)
+                            Text("Add any REST API via 15-line TOML or connect local Seatbelt-confined MCP stdio servers.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                            Spacer()
                         }
-                        .padding(.vertical, 2)
-                        Divider()
+                        Spacer()
+                        Button {
+                            state.showAddTomlSheet = true
+                        } label: {
+                            Label("Add TOML", systemImage: "doc.badge.plus")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button {
+                            state.ui.showAddMcpSheet = true
+                        } label: {
+                            Label("Add MCP Server", systemImage: "plus")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    if state.config.mcpServers.isEmpty {
+                        Text("No external MCP servers configured yet.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(Array(state.config.mcpServers.enumerated()), id: \.element.id) { idx, srv in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(srv.displayName)
+                                        .font(.callout.weight(.medium))
+                                    Text("\(srv.command) \(srv.args.joined(separator: " "))")
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Text(srv.allowNetwork ? "Network Allowed" : "Offline Sandboxed")
+                                    .font(.caption2)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color.secondary.opacity(0.14))
+                                    .clipShape(Capsule())
+                            }
+                            if idx < state.config.mcpServers.count - 1 {
+                                Divider()
+                            }
+                        }
                     }
                 }
-                .padding(14)
-                .background(Color(nsColor: .controlBackgroundColor))
-                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .padding(16)
+                .chamferCard()
+
+                // Developer Tools Reference (collapsed by default)
+                DisclosureGroup(
+                    "Developer: Registered Tools (\(state.tools.count))",
+                    isExpanded: $state.ui.showDeveloperToolsList
+                ) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(state.tools.enumerated()), id: \.element.id) { idx, tool in
+                            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                Text(tool.name)
+                                    .font(.caption.monospaced().weight(.medium))
+                                    .frame(width: 190, alignment: .leading)
+                                Text(tool.riskTier.displayLabel)
+                                    .font(.caption2)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.secondary.opacity(0.14))
+                                    .clipShape(Capsule())
+                                    .frame(width: 108, alignment: .leading)
+                                Text(tool.description)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                            }
+                            .padding(.vertical, 2)
+                            if idx < state.tools.count - 1 {
+                                Divider()
+                            }
+                        }
+                    }
+                    .padding(.top, 8)
+                }
+                .font(.callout.weight(.medium))
+                .padding(16)
+                .chamferCard()
             }
-            .padding()
+            .padding(24)
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { state.ui.activeConnectSheet == "gmail" },
+                set: { if !$0 { state.ui.activeConnectSheet = nil } }
+            )
+        ) {
+            ConnectGmailSheet(state: state)
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { state.ui.activeConnectSheet == "slack" },
+                set: { if !$0 { state.ui.activeConnectSheet = nil } }
+            )
+        ) {
+            ConnectSlackSheet(state: state, manifestYAML: slackManifestYAML)
         }
         .sheet(isPresented: $state.showAddTomlSheet) {
             AddDeclarativeConnectorSheet(state: state)
         }
+        .sheet(isPresented: $state.ui.showAddMcpSheet) {
+            AddMcpServerSheet(state: state)
+        }
     }
 }
+
+private struct ConnectorCardView: View {
+    @Bindable var state: AgentAppState
+    let connector: ConnectorStatus
+
+    private var iconMeta: (symbol: String, tint: Color, subtitle: String) {
+        switch connector.id {
+        case "gmail":
+            return ("envelope.fill", .red, "Search threads, draft replies, and send emails after approval.")
+        case "slack":
+            return ("number.square.fill", .purple, "Read channels, look up team members, and draft replies.")
+        case "local_workspace":
+            return ("calendar.badge.clock", .blue, "On-device macOS Calendar, Reminders, Contacts, and Notes.")
+        default:
+            return ("puzzlepiece.extension.fill", .teal, "Custom \(connector.kind.replacingOccurrences(of: "_", with: " ")) connector.")
+        }
+    }
+
+    private var badgeMeta: (label: String, color: Color) {
+        switch connector.connectionState {
+        case "connected":
+            return ("Connected", .green)
+        case "local":
+            return ("Ready (On-Device)", .green)
+        case "demo_forced":
+            return ("Demo Mode", .orange)
+        default:
+            return ("Not Connected", .secondary)
+        }
+    }
+
+    var body: some View {
+        let icon = iconMeta
+        let badge = badgeMeta
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: icon.symbol)
+                    .font(.title3.weight(.medium))
+                    .foregroundStyle(icon.tint)
+                    .frame(width: 36, height: 36)
+                    .background(icon.tint.opacity(0.13))
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(connector.displayName)
+                        .font(.headline)
+                        .lineLimit(1)
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(badge.color)
+                            .frame(width: 6, height: 6)
+                        Text(badge.label)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(badge.color)
+                    }
+                }
+                Spacer()
+            }
+
+            Text(icon.subtitle)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Spacer(minLength: 4)
+
+            HStack {
+                Text("\(connector.toolCount) tools")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                Spacer()
+
+                if connector.id == "gmail" || connector.id == "slack" {
+                    if connector.connectionState == "connected" {
+                        Button("Manage") {
+                            state.openConnectSheet(connector.id)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    } else {
+                        Button(connector.connectionState == "demo_forced" ? "Connect Real Account…" : "Connect…") {
+                            state.openConnectSheet(connector.id)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                } else if connector.connectionState == "local" {
+                    Text("macOS Native")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(16)
+        .frame(minHeight: 156, alignment: .topLeading)
+        .chamferCard()
+    }
+}
+
+// MARK: - Guided Connect Gmail Sheet (Zero-Crash OAuth PKCE + Manual Token)
+
+private struct ConnectGmailSheet: View {
+    @Bindable var state: AgentAppState
+
+    private var isConnected: Bool {
+        state.connectors.first(where: { $0.id == "gmail" })?.connectionState == "connected"
+    }
+
+    private var callbackURI: String {
+        "\(state.daemonURLString.trimmingCharacters(in: CharacterSet(charactersIn: "/")))/v1/oauth/gmail/callback"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                Image(systemName: "envelope.badge.shield.half.filled")
+                    .font(.title2)
+                    .foregroundStyle(.red)
+                    .frame(width: 40, height: 40)
+                    .background(Color.red.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Connect Gmail")
+                        .font(.title3.weight(.semibold))
+                    Text("Stored only in macOS Keychain. Chamfer never sends emails without your approval.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Close") { state.ui.activeConnectSheet = nil }
+                    .keyboardShortcut(.cancelAction)
+            }
+
+            if isConnected {
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Gmail is Connected")
+                            .font(.callout.weight(.semibold))
+                        Text("Token stored securely in macOS Keychain (`chamfer.gmail.token`).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Test") {
+                        Task { await state.testConnector(id: "gmail") }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(state.ui.isTestingConnector)
+
+                    Button("Disconnect", role: .destructive) {
+                        Task { await state.disconnectConnector(id: "gmail", service: "chamfer.gmail.token") }
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(12)
+                .background(Color.green.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            Picker("Method", selection: $state.ui.gmailSetupTab) {
+                Text("Sign in with Google (Recommended)").tag(0)
+                Text("Paste Access Token").tag(1)
+            }
+            .pickerStyle(.segmented)
+
+            if state.ui.gmailSetupTab == 0 {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        // Step 1
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text("Step 1 — Create a free Google Desktop OAuth Client (one-time)")
+                                    .font(.callout.weight(.semibold))
+                                Spacer()
+                                Button {
+                                    if let url = URL(string: "https://console.cloud.google.com/apis/credentials") {
+                                        NSWorkspace.shared.open(url)
+                                    }
+                                } label: {
+                                    Label("Open Google Cloud Console", systemImage: "arrow.up.right.square")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text("1. Create or pick a project, then enable **Gmail API** (*APIs & Services → Library*).")
+                                Text("2. Under **OAuth consent screen**, pick *External* and add your email under **Test users**.")
+                                Text("3. Open **Credentials → + Create Credentials → OAuth client ID → Desktop app**.")
+                                Text("4. Copy the generated **Client ID** and **Client Secret** below.")
+                            }
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                            HStack(spacing: 6) {
+                                Text("Loopback callback:")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Text(callbackURI)
+                                    .font(.caption2.monospaced())
+                                    .textSelection(.enabled)
+                                Spacer()
+                                Button("Copy") {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(callbackURI, forType: .string)
+                                    state.showToast("Copied callback URI.")
+                                }
+                                .buttonStyle(.borderless)
+                                .font(.caption2)
+                            }
+                            .padding(8)
+                            .background(ChamferTheme.subtleBackground)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        .padding(12)
+                        .chamferCard(cornerRadius: 10)
+
+                        // Step 2
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("Step 2 — Enter your Desktop OAuth credentials")
+                                .font(.callout.weight(.semibold))
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Client ID")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                TextField("1234567890-xxxx.apps.googleusercontent.com", text: $state.gmailClientIdInput)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.caption.monospaced())
+                            }
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Client Secret (required by Google Desktop OAuth — stored in Keychain only)")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                SecureField("GOCSPX-…", text: $state.ui.gmailClientSecretInput)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.caption.monospaced())
+                            }
+
+                            if state.ui.gmailWaitingOAuth {
+                                HStack(spacing: 10) {
+                                    ProgressView().controlSize(.small)
+                                    Text("Waiting for Google Sign-In in your browser…")
+                                        .font(.callout)
+                                    Spacer()
+                                    if let url = state.ui.gmailLastAuthUrl {
+                                        Button("Re-open Browser") {
+                                            NSWorkspace.shared.open(url)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                    }
+                                }
+                                .padding(10)
+                                .background(Color.blue.opacity(0.08))
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            } else {
+                                Button {
+                                    Task {
+                                        if let url = await state.beginGmailOAuth() {
+                                            NSWorkspace.shared.open(url)
+                                        }
+                                    }
+                                } label: {
+                                    Label("Save & Sign in with Google", systemImage: "person.badge.key.fill")
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.large)
+                                .disabled(state.gmailClientIdInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            }
+                        }
+                        .padding(12)
+                        .chamferCard(cornerRadius: 10)
+                    }
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Already have a Gmail OAuth bearer token (for example from Google OAuth 2.0 Playground with `gmail.readonly`, `gmail.compose`, `gmail.send`, `gmail.modify`)? Paste it below to save directly into macOS Keychain.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    SecureField("ya29.a0…", text: $state.gmailTokenInput)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption.monospaced())
+
+                    Button {
+                        let tok = state.gmailTokenInput
+                        state.gmailTokenInput = ""
+                        Task {
+                            await state.saveAndVerifyConnectorToken(
+                                connectorId: "gmail",
+                                service: "chamfer.gmail.token",
+                                token: tok
+                            )
+                        }
+                    } label: {
+                        if state.ui.isTestingConnector {
+                            ProgressView().controlSize(.small).frame(maxWidth: .infinity)
+                        } else {
+                            Text("Save & Verify Gmail Token").frame(maxWidth: .infinity)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .disabled(
+                        state.ui.isTestingConnector
+                            || state.gmailTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    )
+                    Spacer()
+                }
+                .padding(12)
+                .chamferCard(cornerRadius: 10)
+            }
+
+            sheetStatusFeedback
+        }
+        .padding(20)
+        .frame(width: 580, height: 540)
+    }
+
+    @ViewBuilder
+    private var sheetStatusFeedback: some View {
+        if let err = state.ui.connectorSheetError {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                Text(err).font(.caption)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.red.opacity(0.10))
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        } else if let ok = state.ui.connectorSheetSuccess {
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                Text(ok).font(.caption.weight(.medium))
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.green.opacity(0.10))
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+    }
+}
+
+// MARK: - Guided Connect Slack Sheet (Copyable YAML Manifest + auth.test verification)
+
+private struct ConnectSlackSheet: View {
+    @Bindable var state: AgentAppState
+    let manifestYAML: String
+
+    private var isConnected: Bool {
+        state.connectors.first(where: { $0.id == "slack" })?.connectionState == "connected"
+    }
+
+    private var tokenHint: (String, Color)? {
+        let t = state.slackTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { return nil }
+        if t.hasPrefix("xoxp-") { return ("User Token detected (includes workspace search)", .green) }
+        if t.hasPrefix("xoxb-") { return ("Bot Token detected (channels, DMs & approved posts)", .blue) }
+        return ("Slack tokens normally start with xoxb- or xoxp-", .orange)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                Image(systemName: "number.square.fill")
+                    .font(.title2)
+                    .foregroundStyle(.purple)
+                    .frame(width: 40, height: 40)
+                    .background(Color.purple.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Connect Slack")
+                        .font(.title3.weight(.semibold))
+                    Text("Saved strictly in macOS Keychain. Every Slack message or DM pauses for approval.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Close") { state.ui.activeConnectSheet = nil }
+                    .keyboardShortcut(.cancelAction)
+            }
+
+            if isConnected {
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Slack is Connected")
+                            .font(.callout.weight(.semibold))
+                        Text("Token stored securely in macOS Keychain (`chamfer.slack.token`).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Test") {
+                        Task { await state.testConnector(id: "slack") }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(state.ui.isTestingConnector)
+
+                    Button("Disconnect", role: .destructive) {
+                        Task { await state.disconnectConnector(id: "slack", service: "chamfer.slack.token") }
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(12)
+                .background(Color.green.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Step 1 — Create a Slack App using Chamfer's Manifest")
+                            .font(.callout.weight(.semibold))
+
+                        HStack(spacing: 10) {
+                            Button {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(manifestYAML, forType: .string)
+                                state.ui.copiedSlackManifest = true
+                            } label: {
+                                Label(
+                                    state.ui.copiedSlackManifest ? "Copied YAML Manifest!" : "Copy App Manifest (YAML)",
+                                    systemImage: state.ui.copiedSlackManifest ? "checkmark" : "doc.on.doc"
+                                )
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(state.ui.copiedSlackManifest ? .green : .purple)
+
+                            Button {
+                                if let url = URL(string: "https://api.slack.com/apps") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            } label: {
+                                Label("Open api.slack.com/apps", systemImage: "arrow.up.right.square")
+                            }
+                            .buttonStyle(.bordered)
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("1. Click **Create New App → From a manifest** and pick your workspace.")
+                            Text("2. Switch to **YAML**, paste the copied manifest, and click **Create**.")
+                            Text("3. Open **OAuth & Permissions → Install to Workspace** and copy your token.")
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                        DisclosureGroup("Preview Manifest & Scopes", isExpanded: $state.ui.showSlackManifestPreview) {
+                            Text(manifestYAML)
+                                .font(.system(.caption2, design: .monospaced))
+                                .textSelection(.enabled)
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(ChamferTheme.subtleBackground)
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                    .padding(12)
+                    .chamferCard(cornerRadius: 10)
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Step 2 — Paste your Slack OAuth Token")
+                            .font(.callout.weight(.semibold))
+                        Text("Tip: Use a **User Token (`xoxp-`)** for workspace-wide search, or a **Bot Token (`xoxb-`)** for invited channels & posting.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        SecureField("xoxb-… or xoxp-…", text: $state.slackTokenInput)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption.monospaced())
+
+                        if let (hintText, hintColor) = tokenHint {
+                            Text(hintText)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(hintColor)
+                        }
+
+                        Button {
+                            let tok = state.slackTokenInput
+                            state.slackTokenInput = ""
+                            Task {
+                                await state.saveAndVerifyConnectorToken(
+                                    connectorId: "slack",
+                                    service: "chamfer.slack.token",
+                                    token: tok
+                                )
+                            }
+                        } label: {
+                            if state.ui.isTestingConnector {
+                                ProgressView().controlSize(.small).frame(maxWidth: .infinity)
+                            } else {
+                                Text("Save & Verify Connection").frame(maxWidth: .infinity)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                        .disabled(
+                            state.ui.isTestingConnector
+                                || state.slackTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        )
+                    }
+                    .padding(12)
+                    .chamferCard(cornerRadius: 10)
+                }
+            }
+
+            if let err = state.ui.connectorSheetError {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                    Text(err).font(.caption)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.red.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            } else if let ok = state.ui.connectorSheetSuccess {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                    Text(ok).font(.caption.weight(.medium))
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.green.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+        }
+        .padding(20)
+        .frame(width: 580, height: 550)
+    }
+}
+
+// MARK: - TOML & MCP Sheets
 
 private struct AddDeclarativeConnectorSheet: View {
     @Bindable var state: AgentAppState
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Install Declarative TOML Connector")
-                .font(.title3.bold())
+            Text("Add Declarative TOML Connector")
+                .font(.title3.weight(.semibold))
             TextField("Filename (e.g. github_issues.toml)", text: $state.newTomlFilename)
                 .textFieldStyle(.roundedBorder)
             TextEditor(text: $state.newTomlContent)
                 .font(.system(.caption, design: .monospaced))
                 .frame(minHeight: 260)
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(ChamferTheme.hairline, lineWidth: 1))
             HStack {
                 Button("Cancel") { state.showAddTomlSheet = false }
+                    .keyboardShortcut(.cancelAction)
                 Spacer()
-                Button("Install & Load Now") {
+                Button("Install & Load") {
                     let fname = state.newTomlFilename
                     let content = state.newTomlContent
                     Task {
@@ -170,7 +782,46 @@ private struct AddDeclarativeConnectorSheet: View {
                 .buttonStyle(.borderedProminent)
             }
         }
-        .padding(18)
-        .frame(width: 560, height: 420)
+        .padding(20)
+        .frame(width: 560, height: 430)
+    }
+}
+
+private struct AddMcpServerSheet: View {
+    @Bindable var state: AgentAppState
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Connect Sandboxed MCP Server")
+                .font(.title3.weight(.semibold))
+            Text("MCP stdio servers run inside macOS Seatbelt away from ~/.ssh, ~/.aws, and Keychains.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Form {
+                TextField("Server ID (e.g. notion)", text: $state.mcpIdInput)
+                TextField("Display Name", text: $state.mcpDisplayNameInput)
+                TextField("Executable (e.g. npx)", text: $state.mcpCommandInput)
+                TextField("Arguments (space-separated)", text: $state.mcpArgsInput)
+                Toggle("Allow outbound network in Seatbelt sandbox", isOn: $state.mcpAllowNetwork)
+            }
+            .formStyle(.grouped)
+
+            HStack {
+                Button("Cancel") { state.ui.showAddMcpSheet = false }
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Connect & Save") {
+                    Task { await state.addMcpServer() }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(
+                    state.mcpIdInput.trimmingCharacters(in: .whitespaces).isEmpty
+                        || state.mcpCommandInput.trimmingCharacters(in: .whitespaces).isEmpty
+                )
+            }
+        }
+        .padding(20)
+        .frame(width: 480, height: 340)
     }
 }

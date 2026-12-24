@@ -202,6 +202,7 @@ impl ToolExecutor for McpStdioConnector {
             kind: "mcp_stdio".into(),
             configured: true,
             demo_mode: false,
+            connection_state: "connected".into(),
             tool_count: self.discovered.len(),
             keychain_service: None,
             allowed_hosts: vec![],

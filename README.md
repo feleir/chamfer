@@ -209,9 +209,12 @@ chamfer ledger stats && chamfer ledger turns
 ### 4. Unified macOS Desktop App (`Chamfer.app` — Personal Assistant + Coding Workspace)
 
 ```bash
-# Build & double-click the unified single-executable macOS app (ONE binary, macOS 14+)
-./scripts/build-chamfer-mac.sh
-open apps/chamfer-mac/.build/Chamfer.app
+# Prerequisites on Apple Silicon (for $0.00 local 30B MLX models; or use Ollama/Gemini in Settings)
+uv tool install vllm-mlx
+
+# Build, ad-hoc sign, and install one self-contained /Applications/Chamfer.app (macOS 14+)
+./scripts/build-chamfer-mac.sh --install
+open /Applications/Chamfer.app
 
 # Or launch straight into Coding Workspace on any folder from your terminal:
 chamfer app .
@@ -225,7 +228,7 @@ chamfer-agentd connectors set-secret chamfer.gmail.token "ya29.YOUR_TOKEN"
 chamfer-agentd memory list && chamfer-agentd dream run
 ```
 
-See [docs/CHAMFER_AGENT.md](docs/CHAMFER_AGENT.md) for all `20` built-in Gmail/Slack/macOS Calendar & Reminders tools, persistent `~/.config/chamfer/agent.toml`, 1-click Google OAuth PKCE setup, 15-line declarative `connector.toml` templates (`presets/connectors/`), Seatbelt-confined MCP stdio servers, and the Approval Queue / taint-tracking security model.
+*Startup note:* `Chamfer.app` opens in `< 0.5s` with the Rust engine embedded in-process; selecting Personal Assistant or Coding Workspace warms the local `7.46 GiB` `30B` MLX model (`~6–10s` once cached, or a one-time HF download on first launch) with a live progress banner — and alerts immediately if `vllm-mlx` is missing. See [docs/CHAMFER_AGENT.md](docs/CHAMFER_AGENT.md) for the full installation, runtime lifecycle, `20` built-in Gmail/Slack/macOS tools, `agent.toml`, Google OAuth PKCE, declarative TOML/MCP connectors, and security model.
 
 ---
 

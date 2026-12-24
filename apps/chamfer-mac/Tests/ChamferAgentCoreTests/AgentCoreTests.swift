@@ -147,4 +147,65 @@ struct AgentCoreTests {
         #expect(run.filesChanged == ["src/calc.py"])
         #expect(run.totalTokens == 465)
     }
+
+    @Test("Decodes multi-turn GoalRecord messages, RuntimeStatus, and honest ConnectorStatus")
+    func decodesMultiTurnGoalRuntimeAndConnectorState() throws {
+        let rt = RuntimeStatus(
+            state: "missing_runtime",
+            targetModel: "vllm/chamfer-assistant-30b-k64-v1",
+            message: "vllm-mlx missing",
+            vllmMlxInstalled: false,
+            modelCachedLocally: false,
+            installCommand: "uv tool install vllm-mlx"
+        )
+        #expect(rt.state == "missing_runtime")
+        #expect(rt.installCommand == "uv tool install vllm-mlx")
+
+        let goalJson = """
+        {
+          "id": "goal-thread-1",
+          "prompt": "Summarize Elena's email",
+          "status": "completed",
+          "final_response": "Done",
+          "messages": [
+            {"id": "m1", "role": "user", "content": "Summarize Elena's email", "timestamp_utc": "2026-12-24T10:00:00Z"},
+            {"id": "m2", "role": "assistant", "content": "Freeze moved to Jan 6.", "tool_summaries": ["gmail_search"], "citations": [{"source":"gmail:1","label":"Elena","snippet":"Jan 6"}], "timestamp_utc": "2026-12-24T10:00:02Z"},
+            {"id": "m3", "role": "user", "content": "Now draft a short reply", "timestamp_utc": "2026-12-24T10:01:00Z"}
+          ],
+          "steps": [],
+          "citations": [],
+          "created_at": "2026-12-24T10:00:00Z",
+          "updated_at": "2026-12-24T10:01:00Z"
+        }
+        """
+        let goal = try JSONDecoder().decode(GoalRecord.self, from: Data(goalJson.utf8))
+        #expect(goal.messages.count == 3)
+        #expect(goal.messages[1].toolSummaries == ["gmail_search"])
+        #expect(goal.effectiveMessages.count == 3)
+
+        let connJson = """
+        {
+          "id": "gmail",
+          "display_name": "Gmail",
+          "kind": "builtin_gmail",
+          "configured": false,
+          "demo_mode": false,
+          "connection_state": "not_connected",
+          "tool_count": 7,
+          "keychain_service": "chamfer.gmail.token",
+          "allowed_hosts": ["gmail.googleapis.com"]
+        }
+        """
+        let conn = try JSONDecoder().decode(ConnectorStatus.self, from: Data(connJson.utf8))
+        #expect(conn.connectionState == "not_connected")
+        #expect(conn.demoMode == false)
+
+        let err = AgentClientError.httpError(400, #"{"error":"Paste your Google Desktop OAuth Client ID."}"#)
+        #expect(err.errorDescription == "Paste your Google Desktop OAuth Client ID.")
+
+        let ev = AgentEventEnvelope.parseSSELine(#"data: {"type":"connector_updated","connector_id":"gmail","connected":true,"summary":"Connected"}"#)
+        #expect(ev?.type == "connector_updated")
+        #expect(ev?.connectorId == "gmail")
+        #expect(ev?.connected == true)
+    }
 }

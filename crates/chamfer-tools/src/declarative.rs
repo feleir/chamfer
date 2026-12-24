@@ -155,12 +155,18 @@ impl ToolExecutor for DeclarativeConnector {
     fn status(&self) -> ConnectorStatus {
         let has_token = self.resolve_token().is_some();
         let needs_auth = self.meta.auth_env.is_some() || self.meta.keychain_service.is_some();
+        let configured = !needs_auth || has_token;
         ConnectorStatus {
             id: self.meta.id.clone(),
             display_name: self.meta.display_name.clone(),
             kind: "declarative_toml".into(),
-            configured: !needs_auth || has_token,
+            configured,
             demo_mode: false,
+            connection_state: if configured {
+                "connected".into()
+            } else {
+                "not_connected".into()
+            },
             tool_count: self.tools.len(),
             keychain_service: self.meta.keychain_service.clone(),
             allowed_hosts: self.meta.allowed_hosts.clone(),

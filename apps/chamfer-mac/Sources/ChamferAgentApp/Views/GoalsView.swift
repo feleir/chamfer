@@ -4,187 +4,531 @@ import ChamferAgentCore
 struct GoalsView: View {
     @Bindable var state: AgentAppState
 
-    private let quickSuggestions = [
-        "Check CloudHost invoice in Gmail and Slack #finance-ops — tell me the amount and status.",
-        "Summarize unread threads from Elena Vance and list open action items.",
-        "Draft a concise reply to Elena confirming the Jan 6 release freeze works."
-    ]
+    private struct StarterPrompt: Identifiable {
+        let id: String
+        let icon: String
+        let title: String
+        let subtitle: String
+        let prompt: String
+        let opensConnections: Bool
+    }
+
+    private var starterPrompts: [StarterPrompt] {
+        if state.hasLiveExternalConnector || state.config.demoMode {
+            return [
+                StarterPrompt(
+                    id: "invoice",
+                    icon: "doc.text.magnifyingglass",
+                    title: "Check CloudHost invoice",
+                    subtitle: "Cross-check Gmail & Slack #finance-ops",
+                    prompt: "Check CloudHost invoice in Gmail and Slack #finance-ops — tell me the amount and status.",
+                    opensConnections: false
+                ),
+                StarterPrompt(
+                    id: "triage",
+                    icon: "tray.full",
+                    title: "Summarize Elena's threads",
+                    subtitle: "Extract open action items & deadlines",
+                    prompt: "Summarize unread threads from Elena Vance and list open action items.",
+                    opensConnections: false
+                ),
+                StarterPrompt(
+                    id: "reply",
+                    icon: "envelope.badge",
+                    title: "Draft reply to Elena",
+                    subtitle: "Prepares a staged email for your review",
+                    prompt: "Draft a concise reply to Elena confirming the Jan 6 release freeze works.",
+                    opensConnections: false
+                ),
+                StarterPrompt(
+                    id: "calendar",
+                    icon: "calendar",
+                    title: "Review my schedule",
+                    subtitle: "Check upcoming macOS Calendar & Reminders",
+                    prompt: "What is on my macOS Calendar and Reminders for the next few days?",
+                    opensConnections: false
+                )
+            ]
+        } else {
+            return [
+                StarterPrompt(
+                    id: "calendar",
+                    icon: "calendar",
+                    title: "Check my Calendar",
+                    subtitle: "Look up upcoming macOS Calendar events",
+                    prompt: "What is on my macOS Calendar for the next few days?",
+                    opensConnections: false
+                ),
+                StarterPrompt(
+                    id: "reminders",
+                    icon: "checklist",
+                    title: "Review open Reminders",
+                    subtitle: "Summarize tasks from macOS Reminders",
+                    prompt: "List my open macOS Reminders and highlight what is due soon.",
+                    opensConnections: false
+                ),
+                StarterPrompt(
+                    id: "note",
+                    icon: "note.text.badge.plus",
+                    title: "Save a quick note",
+                    subtitle: "Create a structured Markdown note locally",
+                    prompt: "Create a local note titled 'Weekly Priorities' with three bullet placeholders.",
+                    opensConnections: false
+                ),
+                StarterPrompt(
+                    id: "connect",
+                    icon: "cable.connector",
+                    title: "Connect Gmail or Slack",
+                    subtitle: "Link your accounts or try Sample Data Mode",
+                    prompt: "",
+                    opensConnections: true
+                )
+            ]
+        }
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            // Quick Command Bar
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Goal Command Bar")
-                    .font(.title2.bold())
-                HStack(spacing: 8) {
-                    TextField("Tell Chamfer Agent what to research, triage, or prepare...", text: $state.goalPromptText)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.body)
-                        .disabled(state.isSubmittingGoal)
-                        .onSubmit { runCurrentPrompt() }
-
-                    Button {
-                        runCurrentPrompt()
-                    } label: {
-                        if state.isSubmittingGoal {
-                            ProgressView()
-                                .controlSize(.small)
-                                .frame(width: 60)
-                        } else {
-                            Label("Run Goal", systemImage: "paperplane.fill")
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(state.isSubmittingGoal || state.goalPromptText.trimmingCharacters(in: .whitespaces).isEmpty)
-                }
-
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(quickSuggestions, id: \.self) { suggestion in
-                            Button(suggestion) {
-                                state.goalPromptText = suggestion
+        VStack(spacing: 0) {
+            if let goal = state.activeGoal {
+                // Active Thread Header
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(goal.displayTitle)
+                            .font(.headline)
+                            .lineLimit(1)
+                        HStack(spacing: 6) {
+                            Text("\(goal.effectiveMessages.count) messages")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            if goal.status == .waitingApproval {
+                                Text("· Waiting for your approval")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.orange)
+                            } else if goal.status == .running || state.isSubmittingGoal {
+                                Text("· Working locally")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
-                            .font(.caption)
-                            .buttonStyle(.bordered)
+                        }
+                    }
+                    Spacer()
+                    Menu {
+                        Button("New Chat") {
+                            state.startNewChat()
+                        }
+                        Divider()
+                        Button("Delete Conversation", role: .destructive) {
+                            Task { await state.deleteGoal(goal.id) }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.body)
+                            .foregroundStyle(.secondary)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .frame(width: 28)
+                }
+                .padding(.horizontal, 24)
+                .padding(.vertical, 12)
+
+                Divider()
+
+                // Chronological Conversation Stream
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 20) {
+                            ForEach(goal.effectiveMessages) { msg in
+                                ChatMessageRow(state: state, message: msg)
+                                    .id(msg.id)
+                            }
+
+                            // Inline Pending Approval Cards (no forced tab-yanking!)
+                            let pending = state.pendingApprovals(for: goal.id)
+                            ForEach(pending) { appr in
+                                HumanApprovalCard(state: state, approval: appr, showChatLink: false)
+                                    .id("appr-\(appr.id)")
+                            }
+
+                            // Optimistic turn while waiting on local MLX
+                            if state.isSubmittingGoal, let pendingText = state.ui.optimisticUserMessage {
+                                UserBubbleView(text: pendingText)
+                                    .id("optimistic-user")
+                                ThinkingIndicatorRow(text: state.ui.liveActivityText ?? "Thinking locally…")
+                                    .id("optimistic-thinking")
+                            }
+
+                            Color.clear
+                                .frame(height: 12)
+                                .id("chat-bottom")
+                        }
+                        .frame(maxWidth: ChamferTheme.chatMeasure, alignment: .leading)
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 20)
+                        .frame(maxWidth: .infinity)
+                    }
+                    .onChange(of: goal.effectiveMessages.count) { _, _ in
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            proxy.scrollTo("chat-bottom", anchor: .bottom)
+                        }
+                    }
+                    .onChange(of: state.isSubmittingGoal) { _, _ in
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            proxy.scrollTo("chat-bottom", anchor: .bottom)
                         }
                     }
                 }
-            }
-            .padding()
-            .background(Color(nsColor: .controlBackgroundColor))
-            .clipShape(RoundedRectangle(cornerRadius: 10))
-
-            // Goal Timeline
-            if state.goals.isEmpty {
-                ContentUnavailableView(
-                    "No Goals Yet",
-                    systemImage: "sparkles",
-                    description: Text("Submit a personal goal above. Read-only Gmail & Slack lookups run autonomously; all sends and posts pause in the Approval Queue.")
-                )
-            } else {
+            } else if state.isSubmittingGoal, let pendingText = state.ui.optimisticUserMessage {
+                // Brand-new conversation just submitted
                 ScrollView {
-                    LazyVStack(spacing: 12) {
-                        ForEach(state.goals) { goal in
-                            GoalCard(
-                                goal: goal,
-                                isExpanded: Binding(
-                                    get: { state.expandedGoalIds.contains(goal.id) },
-                                    set: { open in
-                                        if open {
-                                            state.expandedGoalIds.insert(goal.id)
-                                        } else {
-                                            state.expandedGoalIds.remove(goal.id)
-                                        }
-                                    }
-                                ),
-                                onOpenApprovals: { state.selectedTab = .approvals }
-                            )
-                        }
+                    VStack(alignment: .leading, spacing: 20) {
+                        UserBubbleView(text: pendingText)
+                        ThinkingIndicatorRow(text: state.ui.liveActivityText ?? "Thinking locally…")
                     }
+                    .frame(maxWidth: ChamferTheme.chatMeasure, alignment: .leading)
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 28)
+                    .frame(maxWidth: .infinity)
+                }
+            } else {
+                // Calm Empty New-Chat Canvas
+                ScrollView {
+                    VStack(spacing: 26) {
+                        Spacer(minLength: 40)
+
+                        VStack(spacing: 10) {
+                            ZStack {
+                                Circle()
+                                    .fill(Color.accentColor.opacity(0.12))
+                                    .frame(width: 52, height: 52)
+                                Image(systemName: "sparkles")
+                                    .font(.title2.weight(.medium))
+                                    .foregroundStyle(.tint)
+                            }
+                            Text("How can I help today?")
+                                .font(.title2.weight(.semibold))
+                            Text(
+                                state.config.demoMode
+                                    ? "Sample Data Mode is on — try inbox or Slack prompts safely with built-in demo data."
+                                    : "Private on-device assistant. Every external send or post pauses for your review."
+                            )
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 480)
+                        }
+
+                        LazyVGrid(
+                            columns: [
+                                GridItem(.flexible(), spacing: 12),
+                                GridItem(.flexible(), spacing: 12)
+                            ],
+                            spacing: 12
+                        ) {
+                            ForEach(starterPrompts) { item in
+                                Button {
+                                    if item.opensConnections {
+                                        state.selectedTab = .connectors
+                                    } else {
+                                        Task { await state.sendChatMessage(item.prompt) }
+                                    }
+                                } label: {
+                                    HStack(alignment: .top, spacing: 12) {
+                                        Image(systemName: item.icon)
+                                            .font(.callout.weight(.medium))
+                                            .foregroundStyle(item.opensConnections ? Color.orange : Color.accentColor)
+                                            .frame(width: 24, height: 24)
+                                            .background(
+                                                (item.opensConnections ? Color.orange : Color.accentColor)
+                                                    .opacity(0.12)
+                                            )
+                                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(item.title)
+                                                .font(.callout.weight(.medium))
+                                                .foregroundStyle(.primary)
+                                            Text(item.subtitle)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(2)
+                                        }
+                                        Spacer(minLength: 0)
+                                    }
+                                    .padding(14)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .chamferCard(cornerRadius: 12)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .frame(maxWidth: 640)
+
+                        Spacer(minLength: 24)
+                    }
+                    .padding(.horizontal, 24)
+                    .frame(maxWidth: .infinity)
                 }
             }
         }
-        .padding()
-    }
-
-    private func runCurrentPrompt() {
-        let p = state.goalPromptText
-        state.goalPromptText = ""
-        Task { await state.submitGoal(p) }
+        .safeAreaInset(edge: .bottom) {
+            ChatComposerBar(state: state)
+        }
     }
 }
 
-private struct GoalCard: View {
-    let goal: GoalRecord
-    @Binding var isExpanded: Bool
-    let onOpenApprovals: () -> Void
-
-    private var statusColor: Color {
-        switch goal.status {
-        case .completed: return .green
-        case .waitingApproval: return .orange
-        case .running: return .blue
-        case .failed: return .red
-        case .cancelled: return .secondary
-        }
-    }
+private struct ChatMessageRow: View {
+    @Bindable var state: AgentAppState
+    let message: GoalMessageRecord
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(goal.prompt)
-                        .font(.headline)
-                    Text(goal.createdAt)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.secondary)
-                }
+        if message.role == "user" {
+            UserBubbleView(text: message.content)
+        } else if message.role == "system" {
+            HStack(spacing: 8) {
+                Image(systemName: message.content.lowercased().contains("cancelled") ? "xmark.circle" : "checkmark.circle.fill")
+                    .foregroundStyle(message.content.lowercased().contains("cancelled") ? Color.secondary : Color.green)
+                    .font(.caption)
+                Text(message.content)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Spacer()
-                Text(goal.status.displayLabel)
-                    .font(.caption.bold())
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(statusColor.opacity(0.18))
-                    .foregroundStyle(statusColor)
-                    .clipShape(Capsule())
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color(nsColor: .controlBackgroundColor).opacity(0.65))
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        } else {
+            // Assistant turn — frameless readable prose
+            VStack(alignment: .leading, spacing: 10) {
+                if !message.toolSummaries.isEmpty {
+                    let isOpen = state.ui.expandedToolMessageIds.contains(message.id)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Button {
+                            if isOpen {
+                                state.ui.expandedToolMessageIds.remove(message.id)
+                            } else {
+                                state.ui.expandedToolMessageIds.insert(message.id)
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "wrench.and.screwdriver")
+                                    .font(.caption2)
+                                Text("Used \(message.toolSummaries.count) \(message.toolSummaries.count == 1 ? "tool" : "tools")")
+                                    .font(.caption.weight(.medium))
+                                Image(systemName: isOpen ? "chevron.down" : "chevron.right")
+                                    .font(.caption2)
+                            }
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Color(nsColor: .controlBackgroundColor))
+                            .clipShape(Capsule())
+                            .overlay(Capsule().stroke(ChamferTheme.hairline, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
 
-            if let resp = goal.finalResponse, !resp.isEmpty {
-                Text(resp)
-                    .font(.body)
-                    .textSelection(.enabled)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(nsColor: .textBackgroundColor))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-            }
-
-            if goal.status == .waitingApproval {
-                Button("Review Staged Action in Approval Queue") {
-                    onOpenApprovals()
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.orange)
-            }
-
-            if !goal.citations.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Citations (\(goal.citations.count))")
-                        .font(.caption.bold())
-                        .foregroundStyle(.secondary)
-                    ForEach(goal.citations) { cit in
-                        HStack(alignment: .top, spacing: 6) {
-                            Image(systemName: "link")
-                                .font(.caption2)
-                                .foregroundStyle(.blue)
-                            Text("[\(cit.source)] \(cit.label)")
-                                .font(.caption.monospaced())
+                        if isOpen {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(Array(message.toolSummaries.enumerated()), id: \.offset) { _, item in
+                                    HStack(spacing: 6) {
+                                        Circle()
+                                            .fill(Color.secondary.opacity(0.5))
+                                            .frame(width: 4, height: 4)
+                                        Text(item)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                            .padding(.leading, 10)
+                            .padding(.vertical, 4)
                         }
                     }
                 }
-            }
 
-            if !goal.steps.isEmpty {
-                DisclosureGroup("Execution Timeline (\(goal.steps.count) steps)", isExpanded: $isExpanded) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(goal.steps) { step in
-                            HStack(alignment: .top, spacing: 8) {
-                                Text("#\(step.stepIndex)")
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(.secondary)
-                                Text(step.summary)
-                                    .font(.caption)
-                                    .foregroundStyle(.primary)
+                Text(LocalizedStringKey(message.content))
+                    .font(.body)
+                    .lineSpacing(4)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                if !message.citations.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(message.citations) { cit in
+                                let popId = "\(message.id)-\(cit.id)"
+                                Button {
+                                    state.ui.activeCitationPopoverId =
+                                        state.ui.activeCitationPopoverId == popId ? nil : popId
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "doc.text")
+                                            .font(.caption2)
+                                            .foregroundStyle(.tint)
+                                        Text(cit.label)
+                                            .font(.caption)
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(Color(nsColor: .controlBackgroundColor))
+                                    .clipShape(Capsule())
+                                    .overlay(Capsule().stroke(ChamferTheme.hairline, lineWidth: 1))
+                                }
+                                .buttonStyle(.plain)
+                                .popover(
+                                    isPresented: Binding(
+                                        get: { state.ui.activeCitationPopoverId == popId },
+                                        set: { open in
+                                            if !open && state.ui.activeCitationPopoverId == popId {
+                                                state.ui.activeCitationPopoverId = nil
+                                            }
+                                        }
+                                    ),
+                                    arrowEdge: .bottom
+                                ) {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Text(cit.label)
+                                            .font(.callout.weight(.semibold))
+                                        Text(cit.source)
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                        Divider()
+                                        Text(cit.snippet.isEmpty ? "Source verified locally." : cit.snippet)
+                                            .font(.caption)
+                                            .foregroundStyle(.primary)
+                                            .textSelection(.enabled)
+                                    }
+                                    .padding(14)
+                                    .frame(width: 300, alignment: .leading)
+                                }
                             }
                         }
                     }
-                    .padding(.top, 4)
                 }
-                .font(.caption)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(14)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+private struct UserBubbleView: View {
+    let text: String
+
+    var body: some View {
+        HStack {
+            Spacer(minLength: 80)
+            Text(text)
+                .font(.body)
+                .lineSpacing(3)
+                .textSelection(.enabled)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(Color.accentColor.opacity(0.16))
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(Color.accentColor.opacity(0.22), lineWidth: 1)
+                )
+        }
+    }
+}
+
+private struct ThinkingIndicatorRow: View {
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.small)
+            Text(text)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+private struct ChatComposerBar: View {
+    @Bindable var state: AgentAppState
+
+    private var placeholder: String {
+        if let g = state.activeGoal {
+            if g.status == .waitingApproval {
+                return "Reply to revise the draft, or approve the action above…"
+            }
+            return "Reply in this conversation…"
+        }
+        return "Message Chamfer…"
+    }
+
+    private var canSend: Bool {
+        !state.isSubmittingGoal
+            && !state.goalPromptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        VStack(spacing: 6) {
+            HStack(alignment: .bottom, spacing: 10) {
+                TextField(placeholder, text: $state.goalPromptText, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .font(.body)
+                    .lineLimit(1...6)
+                    .disabled(state.isSubmittingGoal)
+                    .onSubmit {
+                        submitCurrent()
+                    }
+                    .padding(.vertical, 6)
+                    .padding(.leading, 6)
+
+                Button {
+                    submitCurrent()
+                } label: {
+                    Group {
+                        if state.isSubmittingGoal {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.up")
+                                .font(.callout.weight(.semibold))
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    .frame(width: 30, height: 30)
+                    .background(canSend ? Color.accentColor : Color.secondary.opacity(0.3))
+                    .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+                .help("Send message (Return)")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color(nsColor: .textBackgroundColor))
+            .clipShape(RoundedRectangle(cornerRadius: ChamferTheme.radiusComposer, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: ChamferTheme.radiusComposer, style: .continuous)
+                    .stroke(ChamferTheme.hairline, lineWidth: 1)
+            )
+            .frame(maxWidth: ChamferTheme.chatMeasure)
+
+            Text("Runs locally on Apple Silicon · Return to send")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+        }
+        .padding(.horizontal, 24)
+        .padding(.top, 10)
+        .padding(.bottom, 14)
+        .frame(maxWidth: .infinity)
+        .background(.bar)
+    }
+
+    private func submitCurrent() {
+        guard canSend else { return }
+        let txt = state.goalPromptText
+        state.goalPromptText = ""
+        Task { await state.sendChatMessage(txt) }
     }
 }

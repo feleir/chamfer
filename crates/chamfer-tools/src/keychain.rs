@@ -74,3 +74,28 @@ pub fn write_secret(keychain_service: &str, secret_value: &str) -> Result<()> {
         bail!("OS Keychain write is supported on macOS; set connector env vars on Linux.")
     }
 }
+
+/// Removes a connector secret from macOS Keychain (`security delete-generic-password`).
+pub fn delete_secret(keychain_service: &str) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("/usr/bin/security")
+            .args([
+                "delete-generic-password",
+                "-s",
+                keychain_service,
+                "-a",
+                "chamfer",
+            ])
+            .output()
+            .with_context(|| {
+                format!("failed to invoke macOS security CLI to delete `{keychain_service}`")
+            })?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = keychain_service;
+        Ok(())
+    }
+}

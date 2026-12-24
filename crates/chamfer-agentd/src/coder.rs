@@ -95,6 +95,13 @@ impl CoderEngine {
         self
     }
 
+    pub fn has_llm_override(&self) -> bool {
+        self.llm_override
+            .read()
+            .expect("llm_override poisoned")
+            .is_some()
+    }
+
     pub fn active_repo(&self) -> Option<RepoOverview> {
         self.active_repo
             .read()

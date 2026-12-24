@@ -103,6 +103,43 @@ public struct DreamStats: Codable, Equatable, Sendable {
     }
 }
 
+public struct RuntimeStatus: Codable, Equatable, Sendable {
+    public let state: String
+    public let targetModel: String
+    public let message: String
+    public let vllmMlxInstalled: Bool
+    public let modelCachedLocally: Bool
+    public let installCommand: String?
+
+    public init(
+        state: String,
+        targetModel: String,
+        message: String,
+        vllmMlxInstalled: Bool,
+        modelCachedLocally: Bool,
+        installCommand: String? = nil
+    ) {
+        self.state = state
+        self.targetModel = targetModel
+        self.message = message
+        self.vllmMlxInstalled = vllmMlxInstalled
+        self.modelCachedLocally = modelCachedLocally
+        self.installCommand = installCommand
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case state, message
+        case targetModel = "target_model"
+        case vllmMlxInstalled = "vllm_mlx_installed"
+        case modelCachedLocally = "model_cached_locally"
+        case installCommand = "install_command"
+    }
+}
+
+public struct RuntimeRecheckResponse: Codable, Sendable {
+    public let runtime: RuntimeStatus
+}
+
 public struct HealthResponse: Codable, Equatable, Sendable {
     public let status: String
     public let service: String
@@ -111,6 +148,7 @@ public struct HealthResponse: Codable, Equatable, Sendable {
     public let coderModel: String?
     public let mlxRunning: Bool?
     public let mlxActiveModels: [String]?
+    public let runtime: RuntimeStatus?
     public let demoMode: Bool?
     public let offline: Bool?
     public let pendingApprovals: Int
@@ -119,7 +157,7 @@ public struct HealthResponse: Codable, Equatable, Sendable {
     public let dream: DreamStats?
 
     enum CodingKeys: String, CodingKey {
-        case status, service, model, offline, connectors, tools, dream
+        case status, service, model, runtime, offline, connectors, tools, dream
         case activeExperience = "active_experience"
         case coderModel = "coder_model"
         case mlxRunning = "mlx_running"
@@ -171,6 +209,53 @@ public struct CitationRecord: Codable, Equatable, Identifiable, Sendable {
     public let source: String
     public let label: String
     public let snippet: String
+
+    public init(source: String, label: String, snippet: String) {
+        self.source = source
+        self.label = label
+        self.snippet = snippet
+    }
+}
+
+public struct GoalMessageRecord: Codable, Equatable, Identifiable, Sendable {
+    public let id: String
+    public let role: String
+    public let content: String
+    public let toolSummaries: [String]
+    public let citations: [CitationRecord]
+    public let timestampUtc: String
+
+    public init(
+        id: String,
+        role: String,
+        content: String,
+        toolSummaries: [String] = [],
+        citations: [CitationRecord] = [],
+        timestampUtc: String
+    ) {
+        self.id = id
+        self.role = role
+        self.content = content
+        self.toolSummaries = toolSummaries
+        self.citations = citations
+        self.timestampUtc = timestampUtc
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, role, content, citations
+        case toolSummaries = "tool_summaries"
+        case timestampUtc = "timestamp_utc"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.role = try c.decode(String.self, forKey: .role)
+        self.content = try c.decode(String.self, forKey: .content)
+        self.toolSummaries = try c.decodeIfPresent([String].self, forKey: .toolSummaries) ?? []
+        self.citations = try c.decodeIfPresent([CitationRecord].self, forKey: .citations) ?? []
+        self.timestampUtc = try c.decodeIfPresent(String.self, forKey: .timestampUtc) ?? ""
+    }
 }
 
 public struct GoalRecord: Codable, Equatable, Identifiable, Sendable {
@@ -178,16 +263,61 @@ public struct GoalRecord: Codable, Equatable, Identifiable, Sendable {
     public let prompt: String
     public let status: GoalStatus
     public let finalResponse: String?
+    public let messages: [GoalMessageRecord]
     public let steps: [GoalStepRecord]
     public let citations: [CitationRecord]
     public let createdAt: String
     public let updatedAt: String
 
+    public var displayTitle: String {
+        let firstLine = prompt
+            .split(separator: "\n", maxSplits: 1)
+            .first
+            .map(String.init) ?? prompt
+        let trimmed = firstLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count <= 44 { return trimmed.isEmpty ? "Untitled Chat" : trimmed }
+        return String(trimmed.prefix(43)) + "…"
+    }
+
+    public var effectiveMessages: [GoalMessageRecord] {
+        if !messages.isEmpty {
+            return messages
+        }
+        var out: [GoalMessageRecord] = [
+            GoalMessageRecord(id: "\(id)-u0", role: "user", content: prompt, timestampUtc: createdAt)
+        ]
+        if let resp = finalResponse, !resp.isEmpty {
+            out.append(
+                GoalMessageRecord(
+                    id: "\(id)-a0",
+                    role: "assistant",
+                    content: resp,
+                    citations: citations,
+                    timestampUtc: updatedAt
+                )
+            )
+        }
+        return out
+    }
+
     enum CodingKeys: String, CodingKey {
-        case id, prompt, status, steps, citations
+        case id, prompt, status, messages, steps, citations
         case finalResponse = "final_response"
         case createdAt = "created_at"
         case updatedAt = "updated_at"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.prompt = try c.decode(String.self, forKey: .prompt)
+        self.status = try c.decode(GoalStatus.self, forKey: .status)
+        self.finalResponse = try c.decodeIfPresent(String.self, forKey: .finalResponse)
+        self.messages = try c.decodeIfPresent([GoalMessageRecord].self, forKey: .messages) ?? []
+        self.steps = try c.decodeIfPresent([GoalStepRecord].self, forKey: .steps) ?? []
+        self.citations = try c.decodeIfPresent([CitationRecord].self, forKey: .citations) ?? []
+        self.createdAt = try c.decode(String.self, forKey: .createdAt)
+        self.updatedAt = try c.decode(String.self, forKey: .updatedAt)
     }
 }
 
@@ -300,6 +430,7 @@ public struct ConnectorStatus: Codable, Equatable, Identifiable, Sendable {
     public let kind: String
     public let configured: Bool
     public let demoMode: Bool
+    public let connectionState: String
     public let toolCount: Int
     public let keychainService: String?
     public let allowedHosts: [String]
@@ -308,9 +439,45 @@ public struct ConnectorStatus: Codable, Equatable, Identifiable, Sendable {
         case id, kind, configured
         case displayName = "display_name"
         case demoMode = "demo_mode"
+        case connectionState = "connection_state"
         case toolCount = "tool_count"
         case keychainService = "keychain_service"
         case allowedHosts = "allowed_hosts"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.displayName = try c.decode(String.self, forKey: .displayName)
+        self.kind = try c.decode(String.self, forKey: .kind)
+        self.configured = try c.decode(Bool.self, forKey: .configured)
+        self.demoMode = try c.decode(Bool.self, forKey: .demoMode)
+        if let explicit = try c.decodeIfPresent(String.self, forKey: .connectionState) {
+            self.connectionState = explicit
+        } else if self.kind == "builtin_local" {
+            self.connectionState = "local"
+        } else if self.demoMode {
+            self.connectionState = "demo_forced"
+        } else if self.configured {
+            self.connectionState = "connected"
+        } else {
+            self.connectionState = "not_connected"
+        }
+        self.toolCount = try c.decode(Int.self, forKey: .toolCount)
+        self.keychainService = try c.decodeIfPresent(String.self, forKey: .keychainService)
+        self.allowedHosts = try c.decodeIfPresent([String].self, forKey: .allowedHosts) ?? []
+    }
+}
+
+public struct ConnectorTestResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let connectorId: String
+    public let account: String?
+    public let message: String
+
+    enum CodingKeys: String, CodingKey {
+        case ok, account, message
+        case connectorId = "connector_id"
     }
 }
 
@@ -427,14 +594,21 @@ public struct AgentEventEnvelope: Codable, Equatable, Sendable {
     public let type: String
     public let goalId: String?
     public let summary: String?
+    public let message: String?
+    public let state: String?
+    public let targetModel: String?
     public let toolName: String?
+    public let connectorId: String?
+    public let connected: Bool?
     public let approval: ApprovalRequest?
     public let receipt: DreamPassReceipt?
 
     enum CodingKeys: String, CodingKey {
-        case type, summary, approval, receipt
+        case type, summary, message, state, connected, approval, receipt
         case goalId = "goal_id"
+        case targetModel = "target_model"
         case toolName = "tool_name"
+        case connectorId = "connector_id"
     }
 
     public static func parseSSELine(_ line: String) -> AgentEventEnvelope? {
@@ -568,9 +742,10 @@ public struct ExperienceSwitchResponse: Codable, Sendable {
     public let activeExperience: String
     public let targetModel: String
     public let mlxSwapTriggered: Bool
+    public let runtime: RuntimeStatus?
 
     enum CodingKeys: String, CodingKey {
-        case status
+        case status, runtime
         case activeExperience = "active_experience"
         case targetModel = "target_model"
         case mlxSwapTriggered = "mlx_swap_triggered"

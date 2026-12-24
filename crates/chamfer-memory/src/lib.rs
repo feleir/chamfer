@@ -57,11 +57,26 @@ pub struct CitationRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoalMessageRecord {
+    pub id: String,
+    /// `"user"` | `"assistant"` | `"system"`
+    pub role: String,
+    pub content: String,
+    #[serde(default)]
+    pub tool_summaries: Vec<String>,
+    #[serde(default)]
+    pub citations: Vec<CitationRecord>,
+    pub timestamp_utc: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GoalRecord {
     pub id: String,
     pub prompt: String,
     pub status: GoalStatus,
     pub final_response: Option<String>,
+    #[serde(default)]
+    pub messages: Vec<GoalMessageRecord>,
     pub steps: Vec<GoalStepRecord>,
     pub citations: Vec<CitationRecord>,
     pub created_at: String,
@@ -208,13 +223,14 @@ impl AgentMemoryStore {
     pub fn upsert_goal(&self, goal: &GoalRecord) -> Result<()> {
         let conn = self.conn.lock().expect("memory mutex poisoned");
         conn.execute(
-            "INSERT INTO goals (id, prompt, status, final_response, steps_json, citations_json, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO goals (id, prompt, status, final_response, steps_json, citations_json, messages_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(id) DO UPDATE SET
                status = excluded.status,
                final_response = excluded.final_response,
                steps_json = excluded.steps_json,
                citations_json = excluded.citations_json,
+               messages_json = excluded.messages_json,
                updated_at = excluded.updated_at",
             params![
                 goal.id,
@@ -223,6 +239,7 @@ impl AgentMemoryStore {
                 goal.final_response,
                 serde_json::to_string(&goal.steps)?,
                 serde_json::to_string(&goal.citations)?,
+                serde_json::to_string(&goal.messages)?,
                 goal.created_at,
                 goal.updated_at,
             ],
@@ -230,10 +247,16 @@ impl AgentMemoryStore {
         Ok(())
     }
 
+    pub fn delete_goal(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("memory mutex poisoned");
+        let n = conn.execute("DELETE FROM goals WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+
     pub fn get_goal(&self, id: &str) -> Result<Option<GoalRecord>> {
         let conn = self.conn.lock().expect("memory mutex poisoned");
         conn.query_row(
-            "SELECT id, prompt, status, final_response, steps_json, citations_json, created_at, updated_at
+            "SELECT id, prompt, status, final_response, steps_json, citations_json, created_at, updated_at, messages_json
              FROM goals WHERE id = ?1",
             params![id],
             row_to_goal,
@@ -245,7 +268,7 @@ impl AgentMemoryStore {
     pub fn list_goals(&self, limit: usize) -> Result<Vec<GoalRecord>> {
         let conn = self.conn.lock().expect("memory mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT id, prompt, status, final_response, steps_json, citations_json, created_at, updated_at
+            "SELECT id, prompt, status, final_response, steps_json, citations_json, created_at, updated_at, messages_json
              FROM goals ORDER BY updated_at DESC LIMIT ?1",
         )?;
         let rows = stmt
@@ -817,6 +840,7 @@ fn init_schema(conn: &Connection) -> Result<()> {
             final_response TEXT,
             steps_json TEXT NOT NULL,
             citations_json TEXT NOT NULL,
+            messages_json TEXT NOT NULL DEFAULT '[]',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
@@ -877,21 +901,56 @@ fn init_schema(conn: &Connection) -> Result<()> {
             created_at TEXT NOT NULL
         );",
     )?;
+    // Backward-compatible migration for existing SQLite databases created before multi-turn messages
+    let _ = conn.execute(
+        "ALTER TABLE goals ADD COLUMN messages_json TEXT NOT NULL DEFAULT '[]'",
+        [],
+    );
     Ok(())
 }
 
 fn row_to_goal(r: &rusqlite::Row<'_>) -> rusqlite::Result<GoalRecord> {
     let steps_s: String = r.get(4)?;
     let cites_s: String = r.get(5)?;
+    let id: String = r.get(0)?;
+    let prompt: String = r.get(1)?;
+    let final_response: Option<String> = r.get(3)?;
+    let created_at: String = r.get(6)?;
+    let updated_at: String = r.get(7)?;
+    let messages_s: String = r.get(8).unwrap_or_else(|_| "[]".into());
+    let citations: Vec<CitationRecord> = serde_json::from_str(&cites_s).unwrap_or_default();
+    let mut messages: Vec<GoalMessageRecord> =
+        serde_json::from_str(&messages_s).unwrap_or_default();
+    if messages.is_empty() {
+        messages.push(GoalMessageRecord {
+            id: format!("{id}-m0"),
+            role: "user".into(),
+            content: prompt.clone(),
+            tool_summaries: Vec::new(),
+            citations: Vec::new(),
+            timestamp_utc: created_at.clone(),
+        });
+        if let Some(ref resp) = final_response {
+            messages.push(GoalMessageRecord {
+                id: format!("{id}-m1"),
+                role: "assistant".into(),
+                content: resp.clone(),
+                tool_summaries: Vec::new(),
+                citations: citations.clone(),
+                timestamp_utc: updated_at.clone(),
+            });
+        }
+    }
     Ok(GoalRecord {
-        id: r.get(0)?,
-        prompt: r.get(1)?,
+        id,
+        prompt,
         status: GoalStatus::parse(&r.get::<_, String>(2)?),
-        final_response: r.get(3)?,
+        final_response,
+        messages,
         steps: serde_json::from_str(&steps_s).unwrap_or_default(),
-        citations: serde_json::from_str(&cites_s).unwrap_or_default(),
-        created_at: r.get(6)?,
-        updated_at: r.get(7)?,
+        citations,
+        created_at,
+        updated_at,
     })
 }
 
@@ -979,6 +1038,7 @@ mod tests {
                 prompt: "Check Elena's Q4 freeze email".into(),
                 status: GoalStatus::Completed,
                 final_response: Some("Freeze moved to Jan 6.".into()),
+                messages: vec![],
                 steps: vec![],
                 citations: vec![CitationRecord {
                     source: "gmail:msg_101".into(),

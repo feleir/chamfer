@@ -2,7 +2,8 @@ use anyhow::{Context, Result};
 use chamfer_core::{ChatMessage, GenerateRequest, LlmProvider, ThinkingMode};
 use chamfer_memory::{
     AgentMemoryStore, CitationRecord, DEFAULT_MAX_MEMORY_TOKENS_PER_DOMAIN, DreamPassReceipt,
-    EpisodicEntry, GoalRecord, GoalStatus, GoalStepRecord, PreferenceOutcome, SemanticFact,
+    EpisodicEntry, GoalMessageRecord, GoalRecord, GoalStatus, GoalStepRecord, PreferenceOutcome,
+    SemanticFact,
 };
 use chamfer_policy::{
     ApprovalDecision, ApprovalQueue, ApprovalRequest, ApprovalStatus, PolicyDecision, PolicyEngine,
@@ -45,6 +46,16 @@ pub enum AgentEvent {
     },
     DreamCompleted {
         receipt: DreamPassReceipt,
+    },
+    RuntimeUpdated {
+        state: String,
+        target_model: String,
+        message: String,
+    },
+    ConnectorUpdated {
+        connector_id: String,
+        connected: bool,
+        summary: String,
     },
 }
 
@@ -189,44 +200,108 @@ impl AgentOrchestrator {
         let _ = self.events_tx.send(ev);
     }
 
-    /// Runs a multi-step personal assistant goal with 2-stage tool routing, `<untrusted_content>`
+    /// Starts a new conversational goal thread with 2-stage tool routing, `<untrusted_content>`
     /// taint tracking, and mandatory human-in-the-loop Approval Queue staging for writes.
     pub async fn run_goal(&self, prompt: impl Into<String>) -> Result<GoalRecord> {
+        self.run_goal_turn(None, prompt).await
+    }
+
+    /// Continues an existing goal conversation thread (ChatGPT-style multi-turn memory) by
+    /// replaying prior user/assistant turns into the model context before executing tools.
+    pub async fn reply_to_goal(
+        &self,
+        goal_id: &str,
+        message: impl Into<String>,
+    ) -> Result<GoalRecord> {
+        self.run_goal_turn(Some(goal_id), message).await
+    }
+
+    async fn run_goal_turn(
+        &self,
+        existing_goal_id: Option<&str>,
+        prompt: impl Into<String>,
+    ) -> Result<GoalRecord> {
         let prompt_str = prompt.into();
-        let goal_id = format!("goal-{}", Uuid::new_v4().simple());
         let now = Utc::now().to_rfc3339();
-        let mut goal = GoalRecord {
-            id: goal_id.clone(),
-            prompt: prompt_str.clone(),
-            status: GoalStatus::Running,
-            final_response: None,
-            steps: Vec::new(),
-            citations: Vec::new(),
-            created_at: now.clone(),
-            updated_at: now,
+        let (mut goal, prior_history) = if let Some(gid) = existing_goal_id {
+            let mut g = self
+                .memory
+                .get_goal(gid)?
+                .with_context(|| format!("conversation `{gid}` not found"))?;
+            let hist = g.messages.clone();
+            g.status = GoalStatus::Running;
+            g.updated_at = now.clone();
+            g.messages.push(GoalMessageRecord {
+                id: format!("msg-{}", Uuid::new_v4().simple()),
+                role: "user".into(),
+                content: prompt_str.clone(),
+                tool_summaries: Vec::new(),
+                citations: Vec::new(),
+                timestamp_utc: now.clone(),
+            });
+            (g, hist)
+        } else {
+            let goal_id = format!("goal-{}", Uuid::new_v4().simple());
+            let g = GoalRecord {
+                id: goal_id,
+                prompt: prompt_str.clone(),
+                status: GoalStatus::Running,
+                final_response: None,
+                messages: vec![GoalMessageRecord {
+                    id: format!("msg-{}", Uuid::new_v4().simple()),
+                    role: "user".into(),
+                    content: prompt_str.clone(),
+                    tool_summaries: Vec::new(),
+                    citations: Vec::new(),
+                    timestamp_utc: now.clone(),
+                }],
+                steps: Vec::new(),
+                citations: Vec::new(),
+                created_at: now.clone(),
+                updated_at: now,
+            };
+            (g, Vec::new())
         };
+        let goal_id = goal.id.clone();
         self.memory.upsert_goal(&goal)?;
         self.emit(AgentEvent::GoalUpdated {
             goal_id: goal_id.clone(),
             status: GoalStatus::Running,
-            summary: format!("Started goal: {}", &prompt_str[..prompt_str.len().min(80)]),
+            summary: format!(
+                "Running: {}",
+                prompt_str.chars().take(80).collect::<String>()
+            ),
         });
 
         // 1. 2-Stage Tool Discovery + Relevant Memory Retrieval
-        let routed_tools = self.tools.select_tools_for_query(&prompt_str, 8);
-        let domains = infer_active_domains(&prompt_str);
+        let combined_query = if prior_history.is_empty() {
+            prompt_str.clone()
+        } else {
+            format!("{} {}", goal.prompt, prompt_str)
+        };
+        let routed_tools = self.tools.select_tools_for_query(&combined_query, 8);
+        let domains = infer_active_domains(&combined_query);
         let domain_refs: Vec<&str> = domains.iter().map(String::as_str).collect();
         let (facts, _tok) = self
             .memory
             .select_facts_within_budget(&domain_refs, DEFAULT_MAX_MEMORY_TOKENS_PER_DOMAIN)?;
-        let episodes = self.memory.search_episodes(&prompt_str, None, 3)?;
+        let episodes = self.memory.search_episodes(&combined_query, None, 3)?;
 
         let sys_prompt = build_agent_system_prompt(&routed_tools, &facts, &episodes);
-        let mut messages = vec![
-            ChatMessage::system(sys_prompt),
-            ChatMessage::user(&prompt_str),
-        ];
+        let mut messages = vec![ChatMessage::system(sys_prompt)];
+        // Replay up to the last 12 conversation turns so follow-up replies keep full context!
+        let replay_start = prior_history.len().saturating_sub(12);
+        for m in &prior_history[replay_start..] {
+            match m.role.as_str() {
+                "user" => messages.push(ChatMessage::user(&m.content)),
+                "assistant" => messages.push(ChatMessage::assistant(&m.content)),
+                _ => messages.push(ChatMessage::user(format!("[System update] {}", m.content))),
+            }
+        }
+        messages.push(ChatMessage::user(&prompt_str));
         let mut sec_state = TurnSecurityState::default();
+        let mut turn_tool_summaries: Vec<String> = Vec::new();
+        let mut turn_citations: Vec<CitationRecord> = Vec::new();
 
         let active_model_spec = self.model_spec();
         let (_, model_name) = chamfer_llm::PricingRegistry::split_model_spec(&active_model_spec);
@@ -242,9 +317,32 @@ impl AgentOrchestrator {
                 thinking: ThinkingMode::Off,
                 response_format: None,
             };
-            let resp = active_llm.generate(req).await.with_context(|| {
-                format!("LLM generation failed on goal `{goal_id}` step {step_idx}")
-            })?;
+            let resp = match active_llm.generate(req).await {
+                Ok(r) => r,
+                Err(err) => {
+                    goal.status = GoalStatus::Failed;
+                    let err_text = format!("LLM error: {err}");
+                    goal.final_response = Some(err_text.clone());
+                    goal.updated_at = Utc::now().to_rfc3339();
+                    goal.messages.push(GoalMessageRecord {
+                        id: format!("msg-{}", Uuid::new_v4().simple()),
+                        role: "system".into(),
+                        content: err_text,
+                        tool_summaries: turn_tool_summaries.clone(),
+                        citations: turn_citations.clone(),
+                        timestamp_utc: goal.updated_at.clone(),
+                    });
+                    let _ = self.memory.upsert_goal(&goal);
+                    self.emit(AgentEvent::GoalUpdated {
+                        goal_id: goal_id.clone(),
+                        status: GoalStatus::Failed,
+                        summary: format!("Failed: {err}"),
+                    });
+                    return Err(err).with_context(|| {
+                        format!("LLM generation failed on goal `{goal_id}` step {step_idx}")
+                    });
+                }
+            };
             let content = resp.content.trim().to_string();
             let calls = parse_qwen_tool_calls(&content);
 
@@ -252,6 +350,14 @@ impl AgentOrchestrator {
                 goal.status = GoalStatus::Completed;
                 goal.final_response = Some(content.clone());
                 goal.updated_at = Utc::now().to_rfc3339();
+                goal.messages.push(GoalMessageRecord {
+                    id: format!("msg-{}", Uuid::new_v4().simple()),
+                    role: "assistant".into(),
+                    content: content.clone(),
+                    tool_summaries: turn_tool_summaries,
+                    citations: turn_citations,
+                    timestamp_utc: goal.updated_at.clone(),
+                });
                 goal.steps.push(GoalStepRecord {
                     step_index: step_idx,
                     kind: "answer".into(),
@@ -311,27 +417,32 @@ impl AgentOrchestrator {
                             };
 
                             if let Some(lbl) = exec_res.citation_label {
-                                goal.citations.push(CitationRecord {
+                                let cit = CitationRecord {
                                     source: exec_res.source_tag.clone(),
                                     label: lbl,
                                     snippet: exec_res.content.chars().take(140).collect(),
-                                });
+                                };
+                                goal.citations.push(cit.clone());
+                                turn_citations.push(cit);
                             }
                             let ts = Utc::now().to_rfc3339();
+                            let step_sum = format!(
+                                "{tool_name}({}) -> {}{}",
+                                serde_json::to_string(&args).unwrap_or_default(),
+                                exec_res.source_tag,
+                                if warnings.is_empty() {
+                                    ""
+                                } else {
+                                    " [injection warning]"
+                                }
+                            );
+                            turn_tool_summaries
+                                .push(format!("{tool_name} · {}", exec_res.source_tag));
                             goal.steps.push(GoalStepRecord {
                                 step_index: step_idx,
                                 kind: "tool_call".into(),
                                 tool_name: Some(tool_name.clone()),
-                                summary: format!(
-                                    "{tool_name}({}) -> {}{}",
-                                    serde_json::to_string(&args).unwrap_or_default(),
-                                    exec_res.source_tag,
-                                    if warnings.is_empty() {
-                                        ""
-                                    } else {
-                                        " [injection warning]"
-                                    }
-                                ),
+                                summary: step_sum,
                                 timestamp_utc: ts,
                             });
                             let _ = self.memory.record_audit(
@@ -418,14 +529,23 @@ impl AgentOrchestrator {
             if !staged_approvals.is_empty() {
                 let ids: Vec<String> = staged_approvals
                     .iter()
-                    .map(|a| format!("`{}` ({})", a.tool_name, a.id))
+                    .map(|a| format!("`{}`", a.tool_name))
                     .collect();
-                goal.status = GoalStatus::WaitingApproval;
-                goal.final_response = Some(format!(
-                    "Action staged for your confirmation in the Approval Queue: {}. Review, edit, or approve to execute.",
+                let staged_msg = format!(
+                    "I prepared {} and paused for your confirmation before sending. Review, edit, or approve below.",
                     ids.join(", ")
-                ));
+                );
+                goal.status = GoalStatus::WaitingApproval;
+                goal.final_response = Some(staged_msg.clone());
                 goal.updated_at = Utc::now().to_rfc3339();
+                goal.messages.push(GoalMessageRecord {
+                    id: format!("msg-{}", Uuid::new_v4().simple()),
+                    role: "assistant".into(),
+                    content: staged_msg,
+                    tool_summaries: turn_tool_summaries,
+                    citations: turn_citations,
+                    timestamp_utc: goal.updated_at.clone(),
+                });
                 self.memory.upsert_goal(&goal)?;
                 self.emit(AgentEvent::GoalUpdated {
                     goal_id: goal_id.clone(),
@@ -504,12 +624,21 @@ impl AgentOrchestrator {
             exec_output = Some(res.content.clone());
 
             if let Some(mut goal) = self.memory.get_goal(&decided.goal_id)? {
+                let done_msg = format!("Approved & executed `{}`.", decided.tool_name);
                 goal.status = GoalStatus::Completed;
                 goal.final_response = Some(format!(
                     "Executed approved `{}`: {}",
                     decided.tool_name,
                     res.content.chars().take(280).collect::<String>()
                 ));
+                goal.messages.push(GoalMessageRecord {
+                    id: format!("msg-{}", Uuid::new_v4().simple()),
+                    role: "system".into(),
+                    content: done_msg,
+                    tool_summaries: vec![decided.tool_name.clone()],
+                    citations: Vec::new(),
+                    timestamp_utc: Utc::now().to_rfc3339(),
+                });
                 if let Some(lbl) = res.citation_label {
                     goal.citations.push(CitationRecord {
                         source: res.source_tag,
@@ -546,11 +675,20 @@ impl AgentOrchestrator {
                 ),
             );
             if let Some(mut goal) = self.memory.get_goal(&decided.goal_id)? {
+                let rej_msg = format!("Cancelled `{}` — not sent.", decided.tool_name);
                 goal.status = GoalStatus::Cancelled;
                 goal.final_response = Some(format!(
                     "User rejected proposed `{}` action.",
                     decided.tool_name
                 ));
+                goal.messages.push(GoalMessageRecord {
+                    id: format!("msg-{}", Uuid::new_v4().simple()),
+                    role: "system".into(),
+                    content: rej_msg,
+                    tool_summaries: Vec::new(),
+                    citations: Vec::new(),
+                    timestamp_utc: Utc::now().to_rfc3339(),
+                });
                 goal.updated_at = Utc::now().to_rfc3339();
                 self.memory.upsert_goal(&goal)?;
                 self.emit(AgentEvent::GoalUpdated {

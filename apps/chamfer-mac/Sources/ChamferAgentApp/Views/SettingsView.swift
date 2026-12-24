@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import ChamferAgentCore
 
@@ -5,176 +6,168 @@ struct SettingsView: View {
     @Bindable var state: AgentAppState
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Settings & Policy")
-                            .font(.title2.bold())
-                        Text("Stored locally in \(state.configPath). Secrets never touch this file — credentials live strictly in macOS Keychain.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button {
-                        Task { await state.saveConfig() }
-                    } label: {
-                        if state.isSavingConfig {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Label("Save & Apply", systemImage: "checkmark.circle.fill")
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(state.isSavingConfig)
+        VStack(spacing: 0) {
+            HStack {
+                Picker("Section", selection: $state.ui.settingsTab) {
+                    Text("General & Models").tag(0)
+                    Text("Safety & Activity").tag(1)
+                    Text("Advanced").tag(2)
                 }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 420)
 
-                // Model & Runtime
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Experience & Local Models")
-                        .font(.headline)
+                Spacer()
 
-                    HStack {
-                        Text("On Launch")
-                            .frame(width: 150, alignment: .leading)
-                        Picker("", selection: $state.config.defaultExperience) {
-                            Text("Ask me (Experience Picker)").tag("picker")
-                            Text("Personal Assistant").tag("assistant")
-                            Text("Coding Workspace").tag("coder")
-                        }
-                        .labelsHidden()
+                Button {
+                    Task { await state.saveConfig() }
+                } label: {
+                    if state.isSavingConfig {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Label("Save Changes", systemImage: "checkmark.circle.fill")
                     }
-
-                    HStack {
-                        Text("Assistant Model")
-                            .frame(width: 150, alignment: .leading)
-                        TextField("vllm/chamfer-assistant-30b-k64-v1", text: $state.config.model)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.caption.monospaced())
-                    }
-
-                    HStack {
-                        Text("Coder Model")
-                            .frame(width: 150, alignment: .leading)
-                        TextField("vllm/chamfer-qwen3-coder-30b-k64-v1", text: $state.config.coderModel)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.caption.monospaced())
-                    }
-
-                    HStack {
-                        Text("Quick Preset")
-                            .frame(width: 150, alignment: .leading)
-                        Picker("", selection: $state.config.model) {
-                            ForEach(state.recommendedModels, id: \.self) { m in
-                                Text(m).tag(m)
-                            }
-                            if !state.recommendedModels.contains(state.config.model) {
-                                Text(state.config.model).tag(state.config.model)
-                            }
-                        }
-                        .labelsHidden()
-                    }
-
-                    Toggle("Auto-start & auto-swap single 16 GB Apple Silicon MLX slot", isOn: $state.config.autoStartMlx)
-                    Toggle("Force Demo Sandbox Mode (ignore live Gmail/Slack/Calendar)", isOn: $state.config.demoMode)
-                    Toggle("Offline Air-Gap Lock (block all cloud LLM endpoints)", isOn: $state.config.offline)
                 }
-                .padding(14)
-                .background(Color(nsColor: .controlBackgroundColor))
-                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .buttonStyle(.borderedProminent)
+                .disabled(state.isSavingConfig)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
 
-                // Structural Safety & Policy
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Security Policy (Non-LLM Structural Guardrails)")
-                        .font(.headline)
+            Divider()
 
+            Group {
+                if state.ui.settingsTab == 0 {
+                    generalAndModelsPane
+                } else if state.ui.settingsTab == 1 {
+                    safetyAndActivityPane
+                } else {
+                    advancedPane
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private var generalAndModelsPane: some View {
+        Form {
+            Section("Startup") {
+                Picker("Open on launch", selection: $state.config.defaultExperience) {
+                    Text("Ask every time").tag("picker")
+                    Text("Personal Assistant").tag("assistant")
+                    Text("Coding Workspace").tag("coder")
+                }
+            }
+
+            Section("Personal Assistant Model") {
+                Picker("Preset", selection: $state.config.model) {
+                    ForEach(state.recommendedModels, id: \.self) { m in
+                        Text("\(ChamferTheme.friendlyModelName(m)) (\(m))").tag(m)
+                    }
+                    if !state.recommendedModels.contains(state.config.model) {
+                        Text(state.config.model).tag(state.config.model)
+                    }
+                }
+                TextField("Custom model ID", text: $state.config.model)
+                    .font(.caption.monospaced())
+            }
+
+            Section("Coding Workspace Model") {
+                Picker("Preset", selection: $state.config.coderModel) {
+                    ForEach(state.recommendedModels, id: \.self) { m in
+                        Text("\(ChamferTheme.friendlyModelName(m)) (\(m))").tag(m)
+                    }
+                    if !state.recommendedModels.contains(state.config.coderModel) {
+                        Text(state.config.coderModel).tag(state.config.coderModel)
+                    }
+                }
+                TextField("Custom coder model ID", text: $state.config.coderModel)
+                    .font(.caption.monospaced())
+            }
+
+            Section("Apple Silicon Runtime") {
+                Toggle("Auto-start & swap local MLX model when switching modes", isOn: $state.config.autoStartMlx)
+                Toggle("Offline Air-Gap Lock (block all cloud LLM endpoints)", isOn: $state.config.offline)
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var safetyAndActivityPane: some View {
+        VStack(spacing: 0) {
+            Form {
+                Section("Approval Guardrails") {
                     Toggle(
-                        "Require manual Approval Queue confirmation even for clean Local Writes (drafts, notes, reminders)",
+                        "Require approval for local writes (drafts, notes, reminders)",
                         isOn: $state.config.requireApprovalForLocalWrite
                     )
+                    TextField(
+                        "Blocked tools (comma-separated, e.g. gmail_archive)",
+                        text: $state.deniedToolsInput
+                    )
+                    .font(.caption.monospaced())
+                }
+            }
+            .formStyle(.grouped)
+            .frame(maxHeight: 190)
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Disabled Tools (comma-separated blocklist, e.g. gmail_send, slack_post_message)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        TextField("None disabled", text: $state.deniedToolsInput)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.caption.monospaced())
-                    }
+            Divider()
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Google OAuth Desktop Client ID (optional — enables 1-click Sign in with Google PKCE in Connectors)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        TextField("1234567890-xxxx.apps.googleusercontent.com", text: $state.gmailClientIdInput)
-                            .textFieldStyle(.roundedBorder)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Security & Activity Log")
+                    .font(.headline)
+                    .padding(.horizontal, 18)
+                    .padding(.top, 10)
+                AuditLogView(state: state)
+            }
+        }
+    }
+
+    private var advancedPane: some View {
+        Form {
+            Section("Testing & Data") {
+                Toggle("Sample Data Mode (use built-in demo Gmail, Slack & Calendar data)", isOn: $state.config.demoMode)
+            }
+
+            Section("Local Engine Files") {
+                LabeledContent("Configuration") {
+                    HStack(spacing: 8) {
+                        Text(state.configPath)
                             .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Button("Reveal") {
+                            let expanded = NSString(string: state.configPath).expandingTildeInPath
+                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: expanded)])
+                        }
+                        .controlSize(.small)
                     }
                 }
-                .padding(14)
-                .background(Color(nsColor: .controlBackgroundColor))
-                .clipShape(RoundedRectangle(cornerRadius: 10))
 
-                // Seatbelt-Confined MCP stdio Servers
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Seatbelt-Confined MCP stdio Servers (\(state.config.mcpServers.count))")
-                        .font(.headline)
-                    Text("Configured MCP servers run inside macOS Seatbelt away from ~/.ssh, ~/.aws, and Keychains.")
+                LabeledContent("Loopback Engine") {
+                    Text(state.daemonURLString)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+
+                LabeledContent("MLX Server Log") {
+                    Button("Open Log") {
+                        let url = URL(fileURLWithPath: "/tmp/chamfer-vllm-mlx-8000.log")
+                        if FileManager.default.fileExists(atPath: url.path) {
+                            NSWorkspace.shared.open(url)
+                        } else {
+                            state.showToast("No MLX log file found yet.")
+                        }
+                    }
+                    .controlSize(.small)
+                }
+
+                LabeledContent("Secrets") {
+                    Text("Stored strictly in macOS Keychain (never written to agent.toml)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-
-                    ForEach(state.config.mcpServers) { srv in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("\(srv.displayName) (\(srv.id))")
-                                    .font(.callout.bold())
-                                Text("\(srv.command) \(srv.args.joined(separator: " "))")
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Text(srv.allowNetwork ? "Network On" : "Network Denied")
-                                .font(.caption2)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.secondary.opacity(0.15))
-                                .clipShape(Capsule())
-                        }
-                        Divider()
-                    }
-
-                    HStack(spacing: 8) {
-                        TextField("ID (e.g. notion)", text: $state.mcpIdInput)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 110)
-                        TextField("Display Name", text: $state.mcpDisplayNameInput)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 140)
-                        TextField("Command (e.g. npx)", text: $state.mcpCommandInput)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 120)
-                        TextField("Args (space-separated)", text: $state.mcpArgsInput)
-                            .textFieldStyle(.roundedBorder)
-                    }
-
-                    HStack {
-                        Toggle("Allow outbound network in Seatbelt sandbox", isOn: $state.mcpAllowNetwork)
-                        Spacer()
-                        Button("Connect & Save MCP Server") {
-                            Task { await state.addMcpServer() }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(
-                            state.mcpIdInput.trimmingCharacters(in: .whitespaces).isEmpty ||
-                            state.mcpCommandInput.trimmingCharacters(in: .whitespaces).isEmpty
-                        )
-                    }
                 }
-                .padding(14)
-                .background(Color(nsColor: .controlBackgroundColor))
-                .clipShape(RoundedRectangle(cornerRadius: 10))
             }
-            .padding()
         }
+        .formStyle(.grouped)
     }
 }

@@ -16,7 +16,7 @@ use std::sync::{Arc, RwLock};
 
 pub use declarative::{DeclarativeConnector, DeclarativeConnectorFile};
 pub use gmail::{DemoEmail, GMAIL_ENV_VAR, GMAIL_KEYCHAIN_SERVICE, GmailConnector};
-pub use keychain::{read_secret, write_secret};
+pub use keychain::{delete_secret, read_secret, write_secret};
 pub use local::LocalWorkspaceConnector;
 pub use mcp::{McpServerConfig, McpStdioConnector};
 pub use slack::{SLACK_ENV_VAR, SLACK_KEYCHAIN_SERVICE, SlackConnector};
@@ -60,9 +60,16 @@ pub struct ConnectorStatus {
     pub kind: String,
     pub configured: bool,
     pub demo_mode: bool,
+    /// Honest user-facing connection state: `"connected"` | `"not_connected"` | `"demo_forced"` | `"local"`.
+    #[serde(default = "default_connection_state")]
+    pub connection_state: String,
     pub tool_count: usize,
     pub keychain_service: Option<String>,
     pub allowed_hosts: Vec<String>,
+}
+
+fn default_connection_state() -> String {
+    "not_connected".into()
 }
 
 #[async_trait]

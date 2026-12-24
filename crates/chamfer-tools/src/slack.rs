@@ -129,13 +129,23 @@ impl ToolExecutor for SlackConnector {
     }
 
     fn status(&self) -> ConnectorStatus {
-        let has_live = self.live_token().is_some();
+        let forced_demo = self.demo_mode.load(Ordering::Relaxed);
+        let has_live =
+            !forced_demo && read_secret(Some(SLACK_ENV_VAR), SLACK_KEYCHAIN_SERVICE).is_some();
+        let connection_state = if forced_demo {
+            "demo_forced"
+        } else if has_live {
+            "connected"
+        } else {
+            "not_connected"
+        };
         ConnectorStatus {
             id: "slack".into(),
             display_name: "Slack".into(),
             kind: "builtin_slack".into(),
             configured: has_live,
-            demo_mode: !has_live,
+            demo_mode: forced_demo,
+            connection_state: connection_state.into(),
             tool_count: 7,
             keychain_service: Some(SLACK_KEYCHAIN_SERVICE.into()),
             allowed_hosts: vec!["slack.com".into()],
@@ -242,6 +252,18 @@ impl ToolExecutor for SlackConnector {
     async fn execute(&self, tool_name: &str, args: &Value) -> Result<ToolExecutionResult> {
         if let Some(tok) = self.live_token() {
             return self.execute_live(&tok, tool_name, args).await;
+        }
+        if !self.demo_mode.load(Ordering::Relaxed) {
+            return Ok(ToolExecutionResult {
+                source_tag: "slack:not_connected".into(),
+                content: json!({
+                    "error": "not_connected",
+                    "message": "Slack is not connected yet. Open Connections in Chamfer to connect a Slack Bot or User token, or turn on Sample Data Mode to try with demo messages."
+                })
+                .to_string(),
+                external_untrusted: false,
+                citation_label: None,
+            });
         }
         self.execute_demo(tool_name, args)
     }

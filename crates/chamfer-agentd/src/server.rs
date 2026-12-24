@@ -12,15 +12,20 @@ use axum::{
     },
     routing::{delete, get, post},
 };
-use chamfer_llm::{PricingRegistry, ProviderRouter, VllmMlxManager};
+use chamfer_llm::{
+    PricingRegistry, ProviderRouter, VllmMlxManager, find_vllm_mlx_binary, normalize_hf_model_id,
+    resolve_local_fused_or_textonly_dir,
+};
 use chamfer_memory::AgentMemoryStore;
 use chamfer_policy::ApprovalDecision;
 use chamfer_tools::{
-    DeclarativeConnector, GMAIL_KEYCHAIN_SERVICE, GmailConnector, LocalWorkspaceConnector,
-    McpServerConfig, McpStdioConnector, SlackConnector, ToolExecutor, ToolRegistry, write_secret,
+    DeclarativeConnector, GMAIL_ENV_VAR, GMAIL_KEYCHAIN_SERVICE, GmailConnector,
+    LocalWorkspaceConnector, McpServerConfig, McpStdioConnector, SLACK_ENV_VAR,
+    SLACK_KEYCHAIN_SERVICE, SlackConnector, ToolExecutor, ToolRegistry, delete_secret, read_secret,
+    write_secret,
 };
 use futures::stream::{self, Stream};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -29,10 +34,85 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use uuid::Uuid;
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeStatus {
+    /// `"idle"` | `"starting"` | `"ready"` | `"missing_runtime"` | `"error"`
+    pub state: String,
+    pub target_model: String,
+    pub message: String,
+    pub vllm_mlx_installed: bool,
+    pub model_cached_locally: bool,
+    pub install_command: Option<String>,
+}
+
+impl RuntimeStatus {
+    pub fn probe_initial(target_model: &str) -> Self {
+        let vllm_installed = is_vllm_mlx_installed();
+        let (_, model_id) = PricingRegistry::split_model_spec(target_model);
+        let cached = is_model_cached_locally(&model_id);
+        if target_model.starts_with("vllm/") && !vllm_installed {
+            Self {
+                state: "missing_runtime".into(),
+                target_model: target_model.to_string(),
+                message: "Local Apple Silicon MLX runtime (`vllm-mlx`) is not installed. Run `uv tool install vllm-mlx` in Terminal, or switch to Ollama / Gemini in Settings.".into(),
+                vllm_mlx_installed: false,
+                model_cached_locally: cached,
+                install_command: Some("uv tool install vllm-mlx".into()),
+            }
+        } else {
+            Self {
+                state: "idle".into(),
+                target_model: target_model.to_string(),
+                message: if cached {
+                    "Local model cached on disk — will load into Apple Silicon Metal (~6–10s) when you pick a workspace.".into()
+                } else {
+                    "Ready — selecting a workspace will download (~7.46 GiB once) and load the local model.".into()
+                },
+                vllm_mlx_installed: vllm_installed,
+                model_cached_locally: cached,
+                install_command: if vllm_installed {
+                    None
+                } else {
+                    Some("uv tool install vllm-mlx".into())
+                },
+            }
+        }
+    }
+}
+
+pub fn is_vllm_mlx_installed() -> bool {
+    if find_vllm_mlx_binary().is_some() {
+        return true;
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let uv_py = PathBuf::from(&home).join(".local/share/uv/tools/vllm-mlx/bin/python");
+        if uv_py.is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_model_cached_locally(raw_model_id: &str) -> bool {
+    let norm = normalize_hf_model_id(raw_model_id);
+    if resolve_local_fused_or_textonly_dir(&norm).is_some() {
+        return true;
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let hub = PathBuf::from(home).join(".cache/huggingface/hub");
+        let slug = format!("models--{}", norm.replace('/', "--"));
+        if hub.join(slug).is_dir() {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Clone)]
 pub struct PendingOAuth {
     pub code_verifier: String,
     pub client_id: String,
+    pub client_secret: Option<String>,
     pub redirect_uri: String,
 }
 
@@ -41,6 +121,7 @@ pub struct AppState {
     pub agent: Arc<AgentOrchestrator>,
     pub coder: CoderEngine,
     pub active_experience: Arc<RwLock<String>>,
+    pub runtime: Arc<RwLock<RuntimeStatus>>,
     pub connectors_dir: PathBuf,
     pub config_path: PathBuf,
     pub config: Arc<RwLock<AgentConfig>>,
@@ -52,10 +133,12 @@ pub struct AppState {
 
 impl AppState {
     pub fn for_testing(agent: Arc<AgentOrchestrator>, dir: PathBuf) -> Self {
+        let model = agent.model_spec();
         Self {
             agent,
             coder: CoderEngine::new(),
             active_experience: Arc::new(RwLock::new("assistant".into())),
+            runtime: Arc::new(RwLock::new(RuntimeStatus::probe_initial(&model))),
             connectors_dir: dir.join("connectors"),
             config_path: dir.join("agent.toml"),
             config: Arc::new(RwLock::new(AgentConfig::default())),
@@ -65,6 +148,184 @@ impl AppState {
             pending_oauth: Arc::new(Mutex::new(HashMap::new())),
         }
     }
+
+    pub fn update_runtime(&self, state: &str, target_model: &str, message: String) {
+        let vllm_installed = is_vllm_mlx_installed();
+        let (_, model_id) = PricingRegistry::split_model_spec(target_model);
+        let cached = is_model_cached_locally(&model_id);
+        let status = RuntimeStatus {
+            state: state.to_string(),
+            target_model: target_model.to_string(),
+            message: message.clone(),
+            vllm_mlx_installed: vllm_installed,
+            model_cached_locally: cached,
+            install_command: if vllm_installed {
+                None
+            } else {
+                Some("uv tool install vllm-mlx".into())
+            },
+        };
+        *self.runtime.write().expect("runtime lock poisoned") = status;
+        let _ = self
+            .agent
+            .events_tx
+            .send(crate::orchestrator::AgentEvent::RuntimeUpdated {
+                state: state.to_string(),
+                target_model: target_model.to_string(),
+                message,
+            });
+    }
+
+    pub fn is_testing_mode(&self) -> bool {
+        self.gmail.is_none()
+    }
+}
+
+/// Spawns a tracked background MLX startup / single-slot model swap and streams live progress
+/// updates to `AppState.runtime` + SSE `/v1/events`.
+pub fn spawn_mlx_warmup(st: AppState, target_model: String) -> bool {
+    if !target_model.starts_with("vllm/") {
+        st.update_runtime(
+            "ready",
+            &target_model,
+            format!("Using external/local provider `{target_model}`."),
+        );
+        return false;
+    }
+    if !is_vllm_mlx_installed() {
+        st.update_runtime(
+            "missing_runtime",
+            &target_model,
+            "Local MLX runtime (`vllm-mlx`) is not installed. Run `uv tool install vllm-mlx` in Terminal, or switch to Ollama / Gemini in Settings.".into(),
+        );
+        return false;
+    }
+
+    let (_, model_id) = PricingRegistry::split_model_spec(&target_model);
+    let cached = is_model_cached_locally(&model_id);
+    let initial_msg = if cached {
+        format!("Loading `{model_id}` into Apple Silicon Metal (~6–10s)...")
+    } else {
+        format!(
+            "First launch: downloading `{model_id}` (~7.46 GiB) from Hugging Face Hub & loading into Metal..."
+        )
+    };
+    st.update_runtime("starting", &target_model, initial_msg);
+
+    tokio::spawn(async move {
+        let Ok(pricing) = PricingRegistry::load_builtin() else {
+            st.update_runtime(
+                "error",
+                &target_model,
+                "Failed to load Chamfer pricing registry.".into(),
+            );
+            return;
+        };
+        let mgr = VllmMlxManager::default();
+        let cur = mgr.status().await;
+        if cur.running && cur.active_models.iter().any(|m| m == &model_id) {
+            st.update_runtime("ready", &target_model, format!("Model ready: {model_id}"));
+            return;
+        }
+        let st_cb = st.clone();
+        let target_cb = target_model.clone();
+        match mgr
+            .ensure_speculative_serving_with_progress(&model_id, None, true, &pricing, |msg| {
+                st_cb.update_runtime("starting", &target_cb, msg.to_string());
+            })
+            .await
+        {
+            Ok(_) => {
+                st.update_runtime(
+                    "ready",
+                    &target_model,
+                    format!("Local MLX model ready: {model_id}"),
+                );
+            }
+            Err(err) => {
+                st.update_runtime(
+                    "error",
+                    &target_model,
+                    format!("Failed to start local MLX model `{model_id}`: {err}"),
+                );
+            }
+        }
+    });
+    true
+}
+
+/// Waits smoothly if a local `vllm/*` model is currently warming up, or fails fast with an
+/// actionable install hint if `vllm-mlx` is missing.
+async fn wait_for_local_model_ready(st: &AppState, target_model: &str) -> Result<(), String> {
+    if !target_model.starts_with("vllm/") {
+        return Ok(());
+    }
+    if !is_vllm_mlx_installed() {
+        st.update_runtime(
+            "missing_runtime",
+            target_model,
+            "Local MLX runtime (`vllm-mlx`) is not installed. Run `uv tool install vllm-mlx` in Terminal, or switch to Ollama / Gemini in Settings.".into(),
+        );
+        return Err(
+            "Local MLX runtime (`vllm-mlx`) is not installed. Install it with `uv tool install vllm-mlx` in Terminal, or pick Ollama / Gemini in Settings.".into(),
+        );
+    }
+
+    let (_, model_id) = PricingRegistry::split_model_spec(target_model);
+    let mgr = VllmMlxManager::default();
+    let cur = mgr.status().await;
+    if cur.running && cur.active_models.iter().any(|m| m == &model_id) {
+        st.update_runtime(
+            "ready",
+            target_model,
+            format!("Local MLX model ready: {model_id}"),
+        );
+        return Ok(());
+    }
+
+    // If not already starting, trigger warm-up automatically if configured
+    let cur_state = st
+        .runtime
+        .read()
+        .expect("runtime lock poisoned")
+        .state
+        .clone();
+    if cur_state != "starting" {
+        let auto_start = st
+            .config
+            .read()
+            .expect("config lock poisoned")
+            .auto_start_mlx;
+        if auto_start {
+            spawn_mlx_warmup(st.clone(), target_model.to_string());
+        } else {
+            return Err(format!(
+                "Local MLX server is not running for `{model_id}` (auto_start_mlx is disabled). Start it via `chamfer vllm start {model_id} --speculative` or enable Auto-start in Settings."
+            ));
+        }
+    }
+
+    // Wait up to 120s while MLX finishes loading into Metal (avoids `Connection refused` race!)
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+    while tokio::time::Instant::now() < deadline {
+        let rt = st.runtime.read().expect("runtime lock poisoned").clone();
+        if rt.state == "error" || rt.state == "missing_runtime" {
+            return Err(rt.message);
+        }
+        let s = mgr.status().await;
+        if s.running && s.active_models.iter().any(|m| m == &model_id) {
+            st.update_runtime(
+                "ready",
+                target_model,
+                format!("Local MLX model ready: {model_id}"),
+            );
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    Err(format!(
+        "Timed out waiting for local MLX model `{model_id}` to finish loading (check /tmp/chamfer-vllm-mlx-8000.log)."
+    ))
 }
 
 /// Builds a complete runtime `AppState` from `AgentConfig` — shared by both the standalone
@@ -126,11 +387,17 @@ pub async fn build_runtime_state(
     } else {
         "assistant".to_string()
     };
+    let initial_model = if initial_exp == "coder" {
+        cfg.coder_model.clone()
+    } else {
+        cfg.model.clone()
+    };
 
     Ok(AppState {
         agent,
         coder: CoderEngine::new(),
         active_experience: Arc::new(RwLock::new(initial_exp)),
+        runtime: Arc::new(RwLock::new(RuntimeStatus::probe_initial(&initial_model))),
         connectors_dir: conn_dir,
         config_path,
         config: Arc::new(RwLock::new(cfg)),
@@ -144,6 +411,7 @@ pub async fn build_runtime_state(
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/v1/health", get(health))
+        .route("/v1/runtime/recheck", post(recheck_runtime))
         .route("/v1/events", get(sse_events))
         .route("/v1/config", get(get_config).put(update_config))
         .route("/v1/experience/switch", post(switch_experience))
@@ -154,11 +422,17 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/coder/clear", post(coder_clear_chat))
         .route("/v1/coder/dream", post(coder_run_dream))
         .route("/v1/goals", get(list_goals).post(submit_goal))
-        .route("/v1/goals/{id}", get(get_goal))
+        .route("/v1/goals/{id}", get(get_goal).delete(delete_goal))
+        .route("/v1/goals/{id}/reply", post(reply_goal))
         .route("/v1/approvals", get(list_approvals))
         .route("/v1/approvals/{id}/decide", post(decide_approval))
         .route("/v1/connectors", get(list_connectors))
         .route("/v1/connectors/secret", post(save_connector_secret))
+        .route(
+            "/v1/connectors/secret/{service}",
+            delete(delete_connector_secret),
+        )
+        .route("/v1/connectors/{id}/test", post(test_connector))
         .route(
             "/v1/connectors/declarative",
             post(install_declarative_connector),
@@ -185,6 +459,15 @@ async fn health(State(st): State<AppState>) -> Json<Value> {
         .expect("experience lock poisoned")
         .clone();
     let mlx_status = VllmMlxManager::default().status().await;
+    let mut rt = st.runtime.read().expect("runtime lock poisoned").clone();
+    if mlx_status.running && rt.state != "ready" {
+        let (_, target_id) = PricingRegistry::split_model_spec(&rt.target_model);
+        if mlx_status.active_models.iter().any(|m| m == &target_id) {
+            rt.state = "ready".into();
+            rt.message = format!("Local MLX model ready: {target_id}");
+            *st.runtime.write().expect("runtime lock poisoned") = rt.clone();
+        }
+    }
     Json(json!({
         "status": "ok",
         "service": "chamfer-agentd",
@@ -193,6 +476,7 @@ async fn health(State(st): State<AppState>) -> Json<Value> {
         "coder_model": cfg.coder_model,
         "mlx_running": mlx_status.running,
         "mlx_active_models": mlx_status.active_models,
+        "runtime": rt,
         "demo_mode": cfg.demo_mode,
         "offline": cfg.offline,
         "pending_approvals": pending_approvals,
@@ -239,35 +523,19 @@ async fn switch_experience(
         cfg.model.clone()
     };
 
-    let mut swap_triggered = false;
-    if !body.skip_mlx_swap && cfg.auto_start_mlx && target_model.starts_with("vllm/") {
-        swap_triggered = true;
-        let model_for_bg = target_model.clone();
-        tokio::spawn(async move {
-            let (_, model_id) = PricingRegistry::split_model_spec(&model_for_bg);
-            if let Ok(pricing) = PricingRegistry::load_builtin() {
-                let mgr = VllmMlxManager::default();
-                let cur = mgr.status().await;
-                if !(cur.running && cur.active_models.iter().any(|m| m == &model_id)) {
-                    let _ = mgr
-                        .ensure_speculative_serving_with_progress(
-                            &model_id,
-                            None,
-                            true,
-                            &pricing,
-                            |_| {},
-                        )
-                        .await;
-                }
-            }
-        });
-    }
+    let swap_triggered = if !body.skip_mlx_swap && cfg.auto_start_mlx {
+        spawn_mlx_warmup(st.clone(), target_model.clone())
+    } else {
+        false
+    };
 
+    let rt = st.runtime.read().expect("runtime lock poisoned").clone();
     Ok(Json(json!({
         "status": "switched",
         "active_experience": exp,
         "target_model": target_model,
-        "mlx_swap_triggered": swap_triggered
+        "mlx_swap_triggered": swap_triggered,
+        "runtime": rt
     })))
 }
 
@@ -362,6 +630,11 @@ async fn coder_run_task(
         ));
     }
     let cfg = st.config.read().expect("config lock poisoned").clone();
+    if !st.coder.has_llm_override()
+        && let Err(msg) = wait_for_local_model_ready(&st, &cfg.coder_model).await
+    {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": msg}))));
+    }
     let rec = st
         .coder
         .run_task(body, &cfg.coder_model, cfg.offline)
@@ -544,9 +817,13 @@ async fn add_mcp_server(
     })))
 }
 
+const GMAIL_OAUTH_CLIENT_SECRET_SERVICE: &str = "chamfer.gmail.oauth_client_secret";
+const GMAIL_REFRESH_TOKEN_SERVICE: &str = "chamfer.gmail.refresh_token";
+
 #[derive(Deserialize)]
 struct GmailOAuthStartBody {
     client_id: Option<String>,
+    client_secret: Option<String>,
     redirect_base: Option<String>,
 }
 
@@ -556,7 +833,8 @@ async fn start_gmail_oauth(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let client_id = body
         .client_id
-        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .or_else(|| {
             st.config
                 .read()
@@ -568,10 +846,32 @@ async fn start_gmail_oauth(
             (
                 StatusCode::BAD_REQUEST,
                 Json(json!({
-                    "error": "Set `gmail_oauth_client_id` in Settings (Google Cloud Desktop OAuth Client ID) or paste an access token directly."
+                    "error": "Paste your Google Desktop OAuth Client ID to sign in with Google."
                 })),
             )
         })?;
+
+    // Persist client_id to agent.toml if supplied so future logins work in one click.
+    {
+        let mut cfg = st.config.write().expect("config lock poisoned");
+        if cfg.gmail_oauth_client_id.as_deref() != Some(client_id.as_str()) {
+            cfg.gmail_oauth_client_id = Some(client_id.clone());
+            let _ = cfg.save(&st.config_path);
+        }
+    }
+
+    // Store optional Google Desktop client_secret strictly in OS Keychain (never agent.toml).
+    let client_secret = match body
+        .client_secret
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(sec) => {
+            let _ = write_secret(GMAIL_OAUTH_CLIENT_SECRET_SERVICE, &sec);
+            Some(sec)
+        }
+        None => read_secret(None, GMAIL_OAUTH_CLIENT_SECRET_SERVICE),
+    };
 
     let state_tok = Uuid::new_v4().simple().to_string();
     let code_verifier = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
@@ -591,6 +891,7 @@ async fn start_gmail_oauth(
             PendingOAuth {
                 code_verifier,
                 client_id: client_id.clone(),
+                client_secret,
                 redirect_uri: redirect_uri.clone(),
             },
         );
@@ -640,13 +941,16 @@ async fn gmail_oauth_callback(
     };
 
     let client = reqwest::Client::new();
-    let form_body = format!(
+    let mut form_body = format!(
         "grant_type=authorization_code&code={}&client_id={}&code_verifier={}&redirect_uri={}",
         url_encode(&code),
         url_encode(&pending.client_id),
         url_encode(&pending.code_verifier),
         url_encode(&pending.redirect_uri),
     );
+    if let Some(ref sec) = pending.client_secret {
+        form_body.push_str(&format!("&client_secret={}", url_encode(sec)));
+    }
     let resp = client
         .post("https://oauth2.googleapis.com/token")
         .header("Content-Type", "application/x-www-form-urlencoded")
@@ -660,8 +964,19 @@ async fn gmail_oauth_callback(
                 && let Some(tok) = val.get("access_token").and_then(Value::as_str)
             {
                 let _ = write_secret(GMAIL_KEYCHAIN_SERVICE, tok);
+                if let Some(ref_tok) = val.get("refresh_token").and_then(Value::as_str) {
+                    let _ = write_secret(GMAIL_REFRESH_TOKEN_SERVICE, ref_tok);
+                }
+                let _ =
+                    st.agent
+                        .events_tx
+                        .send(crate::orchestrator::AgentEvent::ConnectorUpdated {
+                            connector_id: "gmail".into(),
+                            connected: true,
+                            summary: "Gmail connected via Google Sign-In.".into(),
+                        });
                 return Html(
-                    "<html><body style='font-family:-apple-system;padding:32px'><h2>Connected to Gmail!</h2><p>Your OAuth token has been saved securely in macOS Keychain (<code>chamfer.gmail.token</code>). You can close this browser tab and return to Chamfer Agent.</p></body></html>"
+                    "<html><body style='font-family:-apple-system;padding:32px;max-width:520px;margin:auto'><h2>Connected to Gmail</h2><p>Your token is saved securely in macOS Keychain (<code>chamfer.gmail.token</code>). You can close this tab and return to Chamfer.</p></body></html>"
                         .into(),
                 );
             }
@@ -670,7 +985,7 @@ async fn gmail_oauth_callback(
         Ok(r) => {
             let txt = r.text().await.unwrap_or_default();
             Html(format!(
-                "<html><body style='font-family:-apple-system;padding:32px'><h2>OAuth Exchange Failed</h2><pre>{txt}</pre></body></html>"
+                "<html><body style='font-family:-apple-system;padding:32px;max-width:600px;margin:auto'><h2>OAuth Exchange Failed</h2><p>If Google reported <code>client_secret is missing</code>, paste your Desktop OAuth Client Secret in the Connect Gmail sheet and retry.</p><pre style='white-space:pre-wrap'>{txt}</pre></body></html>"
             ))
         }
         Err(e) => Html(format!(
@@ -746,6 +1061,12 @@ async fn submit_goal(
             Json(json!({"error": "prompt must not be empty"})),
         ));
     }
+    let model_spec = st.agent.model_spec();
+    if !st.is_testing_mode()
+        && let Err(msg) = wait_for_local_model_ready(&st, &model_spec).await
+    {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": msg}))));
+    }
     match st.agent.run_goal(body.prompt).await {
         Ok(goal) => Ok(Json(serde_json::to_value(goal).unwrap_or_default())),
         Err(err) => Err((
@@ -783,6 +1104,53 @@ async fn get_goal(
             Json(json!({"error": e.to_string()})),
         )),
     }
+}
+
+#[derive(Deserialize)]
+struct ReplyGoalBody {
+    message: String,
+}
+
+async fn reply_goal(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ReplyGoalBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if body.message.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "message must not be empty"})),
+        ));
+    }
+    let model_spec = st.agent.model_spec();
+    if !st.is_testing_mode()
+        && let Err(msg) = wait_for_local_model_ready(&st, &model_spec).await
+    {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": msg}))));
+    }
+    match st.agent.reply_to_goal(&id, body.message).await {
+        Ok(goal) => Ok(Json(serde_json::to_value(goal).unwrap_or_default())),
+        Err(err) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": err.to_string()})),
+        )),
+    }
+}
+
+async fn delete_goal(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    st.agent
+        .memory
+        .delete_goal(&id)
+        .map(|deleted| Json(json!({ "deleted": deleted, "id": id })))
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+        })
 }
 
 #[derive(Deserialize)]
@@ -826,16 +1194,177 @@ struct SecretBody {
 }
 
 async fn save_connector_secret(
+    State(st): State<AppState>,
     Json(body): Json<SecretBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     write_secret(&body.keychain_service, &body.token)
-        .map(|_| Json(json!({"status": "saved_to_keychain", "service": body.keychain_service})))
+        .map(|_| {
+            let cid = if body.keychain_service == GMAIL_KEYCHAIN_SERVICE {
+                "gmail"
+            } else if body.keychain_service == SLACK_KEYCHAIN_SERVICE {
+                "slack"
+            } else {
+                &body.keychain_service
+            };
+            let _ = st
+                .agent
+                .events_tx
+                .send(crate::orchestrator::AgentEvent::ConnectorUpdated {
+                    connector_id: cid.to_string(),
+                    connected: true,
+                    summary: format!("Saved credential for {cid}."),
+                });
+            Json(json!({"status": "saved_to_keychain", "service": body.keychain_service}))
+        })
         .map_err(|e| {
             (
                 StatusCode::BAD_REQUEST,
                 Json(json!({"error": e.to_string()})),
             )
         })
+}
+
+async fn delete_connector_secret(
+    State(st): State<AppState>,
+    Path(service): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    delete_secret(&service)
+        .map(|_| {
+            let _ = st
+                .agent
+                .events_tx
+                .send(crate::orchestrator::AgentEvent::ConnectorUpdated {
+                    connector_id: service.clone(),
+                    connected: false,
+                    summary: format!("Disconnected `{service}`."),
+                });
+            Json(json!({"status": "deleted", "service": service}))
+        })
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+        })
+}
+
+async fn test_connector(Path(id): Path<String>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+        .unwrap_or_default();
+    match id.as_str() {
+        "gmail" => {
+            let Some(tok) = read_secret(Some(GMAIL_ENV_VAR), GMAIL_KEYCHAIN_SERVICE) else {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "No Gmail token saved in macOS Keychain yet."})),
+                ));
+            };
+            let resp = client
+                .get("https://gmail.googleapis.com/gmail/v1/users/me/profile")
+                .bearer_auth(tok)
+                .send()
+                .await
+                .map_err(|e| {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({"error": format!("Network error verifying Gmail: {e}")})),
+                    )
+                })?;
+            if !resp.status().is_success() {
+                let code = resp.status();
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": format!("Google rejected the saved token (HTTP {code}). Try signing in again or pasting a fresh token.")
+                    })),
+                ));
+            }
+            let val: Value = resp.json().await.unwrap_or_default();
+            let email = val
+                .get("emailAddress")
+                .and_then(Value::as_str)
+                .unwrap_or("Gmail account");
+            Ok(Json(json!({
+                "ok": true,
+                "connector_id": "gmail",
+                "account": email,
+                "message": format!("Connected as {email}")
+            })))
+        }
+        "slack" => {
+            let Some(tok) = read_secret(Some(SLACK_ENV_VAR), SLACK_KEYCHAIN_SERVICE) else {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "No Slack token saved in macOS Keychain yet."})),
+                ));
+            };
+            let resp = client
+                .post("https://slack.com/api/auth.test")
+                .bearer_auth(tok)
+                .send()
+                .await
+                .map_err(|e| {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({"error": format!("Network error verifying Slack: {e}")})),
+                    )
+                })?;
+            let val: Value = resp.json().await.unwrap_or_default();
+            if val.get("ok").and_then(Value::as_bool) != Some(true) {
+                let err = val
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("invalid_auth");
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": format!("Slack rejected the token ({err}). Check that you copied a Bot (xoxb-) or User (xoxp-) OAuth token.")
+                    })),
+                ));
+            }
+            let team = val
+                .get("team")
+                .and_then(Value::as_str)
+                .unwrap_or("Slack workspace");
+            let user = val.get("user").and_then(Value::as_str).unwrap_or("chamfer");
+            Ok(Json(json!({
+                "ok": true,
+                "connector_id": "slack",
+                "account": format!("{team} (@{user})"),
+                "message": format!("Connected to {team} as @{user}")
+            })))
+        }
+        _ => Ok(Json(json!({
+            "ok": true,
+            "connector_id": id,
+            "message": "Ready locally"
+        }))),
+    }
+}
+
+async fn recheck_runtime(State(st): State<AppState>) -> Json<Value> {
+    let target_model = {
+        let exp = st
+            .active_experience
+            .read()
+            .expect("experience lock poisoned")
+            .clone();
+        let cfg = st.config.read().expect("config lock poisoned");
+        if exp == "coder" {
+            cfg.coder_model.clone()
+        } else {
+            cfg.model.clone()
+        }
+    };
+    let fresh = RuntimeStatus::probe_initial(&target_model);
+    *st.runtime.write().expect("runtime lock poisoned") = fresh.clone();
+    if fresh.vllm_mlx_installed && target_model.starts_with("vllm/") {
+        spawn_mlx_warmup(st.clone(), target_model);
+    }
+    let current = st.runtime.read().expect("runtime lock poisoned").clone();
+    Json(json!({ "runtime": current }))
 }
 
 #[derive(Deserialize)]

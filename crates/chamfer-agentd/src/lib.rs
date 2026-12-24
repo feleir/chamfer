@@ -150,6 +150,7 @@ mod tests {
 
         let mock_llm = Arc::new(MockLlmProvider::with_outputs(vec![
             "<tool_call>\n{\"name\": \"slack_post_message\", \"arguments\": {\"channel\": \"#ops\", \"text\": \"Deploy finished\"}}\n</tool_call>".into(),
+            "Sure — I also verified the deploy update was posted to #ops.".into(),
         ]));
         let agent = Arc::new(
             AgentOrchestrator::new(
@@ -220,6 +221,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(decided["approval"]["status"], "edited_and_approved");
+
+        // 3b. Continue the same Goal as a multi-turn conversation!
+        let gid = g["id"].as_str().unwrap();
+        let replied: serde_json::Value = client
+            .post(format!("{base}/v1/goals/{gid}/reply"))
+            .json(&json!({"message": "Did that go through?"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(replied["status"], "completed");
+        assert!(
+            replied["messages"].as_array().unwrap().len() >= 5,
+            "expected multi-turn message history: {replied}"
+        );
+        assert!(
+            replied["final_response"]
+                .as_str()
+                .unwrap()
+                .contains("verified the deploy update")
+        );
 
         // 4. Memory CRUD
         let created_fact: serde_json::Value = client

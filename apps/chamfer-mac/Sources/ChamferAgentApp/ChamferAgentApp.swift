@@ -4,6 +4,11 @@ import ChamferAgentCore
 import CChamferAgentd
 
 final class ChamferAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         chamfer_agentd_stop_embedded()
     }
@@ -34,7 +39,6 @@ struct ChamferAgentApp: App {
         let rc = chamfer_agentd_start_embedded(nil, &boundPort)
         if rc == 0 {
             state.daemonURLString = "http://127.0.0.1:\(boundPort)"
-            state.statusMessage = "Embedded Chamfer engine ready on 127.0.0.1:\(boundPort)"
         }
         self.appState = state
     }
@@ -42,17 +46,57 @@ struct ChamferAgentApp: App {
     var body: some Scene {
         WindowGroup("Chamfer") {
             RootExperienceView(state: appState)
-                .frame(minWidth: 1000, minHeight: 700)
+                .frame(minWidth: 960, minHeight: 680)
                 .task {
                     appState.start()
                 }
         }
+        .windowStyle(.titleBar)
+        .windowToolbarStyle(.unified(showsTitle: false))
         .defaultSize(width: 1180, height: 780)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("New Chat") {
+                    appState.startNewChat()
+                }
+                .keyboardShortcut("n", modifiers: .command)
+
+                Button("Open Project Folder…") {
+                    if let folder = pickProjectFolder() {
+                        Task { await appState.selectExperience(.coder, openRepoPath: folder) }
+                    }
+                }
+                .keyboardShortcut("o", modifiers: .command)
+            }
+            CommandMenu("Workspace") {
+                Button("Personal Assistant") {
+                    Task { await appState.selectExperience(.assistant) }
+                }
+                .keyboardShortcut("1", modifiers: .command)
+
+                Button("Coding Workspace") {
+                    Task { await appState.selectExperience(.coder) }
+                }
+                .keyboardShortcut("2", modifiers: .command)
+
+                Divider()
+
+                Button("Settings…") {
+                    appState.ui.showSettingsSheet = true
+                }
+                .keyboardShortcut(",", modifiers: .command)
+            }
+        }
+
+        Settings {
+            SettingsView(state: appState)
+                .frame(width: 680, height: 540)
+        }
 
         MenuBarExtra {
             MenuBarQuickView(state: appState)
-                .frame(width: 360)
-                .padding(12)
+                .frame(width: 340)
+                .padding(14)
         } label: {
             let count = appState.pendingApprovals.count
             HStack(spacing: 4) {
@@ -73,108 +117,132 @@ struct RootExperienceView: View {
         Group {
             if state.experience == .picker {
                 ExperiencePickerView(state: state)
+            } else if state.experience == .coder {
+                CoderWorkspaceView(state: state)
+                    .toolbar { unifiedToolbar }
             } else {
-                UnifiedWorkspaceView(state: state)
+                AssistantSplitView(state: state)
+                    .toolbar { unifiedToolbar }
             }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            ToastOverlay(ui: state.ui)
+        }
+        .sheet(isPresented: $state.ui.showSettingsSheet) {
+            SettingsSheetContainer(state: state)
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var unifiedToolbar: some ToolbarContent {
+        ToolbarItem(placement: .navigation) {
+            if state.experience == .assistant {
+                Button {
+                    state.startNewChat()
+                } label: {
+                    Label("New Chat", systemImage: "square.and.pencil")
+                }
+                .help("New Chat (⌘N)")
+            } else {
+                Button {
+                    if let folder = pickProjectFolder() {
+                        Task { await state.openRepoFolder(path: folder) }
+                    }
+                } label: {
+                    Label("Open Folder", systemImage: "folder")
+                }
+                .help("Open Project Folder (⌘O)")
+            }
+        }
+
+        ToolbarItem(placement: .principal) {
+            Picker(
+                "Workspace",
+                selection: Binding(
+                    get: { state.experience },
+                    set: { next in
+                        Task { await state.selectExperience(next) }
+                    }
+                )
+            ) {
+                Text("Assistant").tag(AppExperience.assistant)
+                Text("Coder").tag(AppExperience.coder)
+            }
+            .pickerStyle(.segmented)
+            .frame(width: 210)
+        }
+
+        ToolbarItemGroup(placement: .primaryAction) {
+            ModelStatusPillButton(state: state)
+
+            Button {
+                state.ui.showSettingsSheet = true
+            } label: {
+                Image(systemName: "gearshape")
+            }
+            .help("Settings (⌘,)")
         }
     }
 }
 
-struct UnifiedWorkspaceView: View {
+struct ModelStatusPillButton: View {
     @Bindable var state: AgentAppState
 
-    var body: some View {
-        VStack(spacing: 0) {
-            // Unified Top Experience Switcher Bar
-            HStack(spacing: 12) {
-                Button {
-                    state.experience = .picker
-                } label: {
-                    Label("Home", systemImage: "square.grid.2x2")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                Picker(
-                    "Experience",
-                    selection: Binding(
-                        get: { state.experience },
-                        set: { next in
-                            Task { await state.selectExperience(next) }
-                        }
-                    )
-                ) {
-                    Label("Personal Assistant", systemImage: "sparkles").tag(AppExperience.assistant)
-                    Label("Coding Workspace", systemImage: "chevron.left.forwardslash.chevron.right").tag(AppExperience.coder)
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 340)
-
-                Spacer()
-
-                if let h = state.health {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(h.mlxRunning == true ? Color.green : Color.orange)
-                            .frame(width: 7, height: 7)
-                        Text(state.experience == .coder ? state.config.coderModel : state.config.model)
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Button {
-                    state.experience = .assistant
-                    state.selectedTab = .settings
-                } label: {
-                    Image(systemName: "gearshape")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("Settings & Policy")
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .background(Color(nsColor: .windowBackgroundColor))
-
-            Divider()
-
-            if let err = state.errorMessage {
-                HStack {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.red)
-                    Text(err)
-                        .font(.caption)
-                    Spacer()
-                    Button("Dismiss") { state.errorMessage = nil }
-                        .buttonStyle(.borderless)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(Color.red.opacity(0.10))
-            } else if let msg = state.statusMessage {
-                HStack {
-                    Image(systemName: "info.circle.fill")
-                        .foregroundStyle(.blue)
-                    Text(msg)
-                        .font(.caption)
-                        .lineLimit(1)
-                    Spacer()
-                    Button("Clear") { state.statusMessage = nil }
-                        .buttonStyle(.borderless)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 6)
-                .background(Color.blue.opacity(0.08))
-            }
-
-            if state.experience == .coder {
-                CoderWorkspaceView(state: state)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                AssistantSplitView(state: state)
-            }
+    private var pillMeta: (color: Color, label: String, spinning: Bool) {
+        let friendly = ChamferTheme.friendlyModelName(state.activeModelSlug)
+        guard let rt = state.runtimeStatus else {
+            return (state.isConnected ? .green : .orange, state.isConnected ? friendly : "Starting…", !state.isConnected)
         }
+        switch rt.state {
+        case "missing_runtime":
+            return (.orange, "Setup Needed", false)
+        case "starting":
+            if !rt.modelCachedLocally {
+                return (.blue, "Downloading…", true)
+            }
+            return (.purple, "Loading \(friendly)…", true)
+        case "error":
+            return (.red, "Model Offline", false)
+        case "ready":
+            return (.green, friendly, false)
+        default:
+            return (state.health?.mlxRunning == true ? .green : .secondary, friendly, false)
+        }
+    }
+
+    var body: some View {
+        let meta = pillMeta
+        Button {
+            state.ui.showEnginePopover.toggle()
+        } label: {
+            HStack(spacing: 6) {
+                if meta.spinning {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.75)
+                } else {
+                    Circle()
+                        .fill(meta.color)
+                        .frame(width: 7, height: 7)
+                }
+                Text(meta.label)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(Color(nsColor: .controlBackgroundColor))
+            .clipShape(Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(ChamferTheme.hairline, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .popover(isPresented: $state.ui.showEnginePopover, arrowEdge: .bottom) {
+            LocalEnginePopover(state: state)
+        }
+        .help("Local AI runtime status")
     }
 }
 
@@ -183,69 +251,184 @@ struct AssistantSplitView: View {
 
     var body: some View {
         NavigationSplitView {
-            List(AppTab.allCases, selection: $state.selectedTab) { tab in
-                HStack {
-                    Label(tab.rawValue, systemImage: tab.systemImage)
-                    Spacer()
-                    if tab == .approvals && !state.pendingApprovals.isEmpty {
-                        Text("\(state.pendingApprovals.count)")
-                            .font(.caption.bold())
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Color.orange.opacity(0.22))
-                            .foregroundStyle(.orange)
-                            .clipShape(Capsule())
+            List {
+                // Primary New Chat button
+                Section {
+                    Button {
+                        state.startNewChat()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "plus.circle.fill")
+                                .foregroundStyle(.tint)
+                            Text("New Chat")
+                                .font(.callout.weight(.medium))
+                            Spacer()
+                            Text("⌘N")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.vertical, 3)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                // Conversations (ChatGPT / Claude Desktop thread list)
+                if !state.goals.isEmpty {
+                    Section("Recent") {
+                        ForEach(state.goals) { goal in
+                            let isSelected = state.selectedTab == .chat && state.ui.activeGoalId == goal.id
+                            Button {
+                                state.selectChatThread(goal.id)
+                            } label: {
+                                HStack(spacing: 8) {
+                                    if goal.status == .waitingApproval {
+                                        Circle()
+                                            .fill(Color.orange)
+                                            .frame(width: 7, height: 7)
+                                    } else if goal.status == .running {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                            .scaleEffect(0.65)
+                                    }
+                                    Text(goal.displayTitle)
+                                        .font(.callout)
+                                        .lineLimit(1)
+                                        .foregroundStyle(isSelected ? .primary : .secondary)
+                                    Spacer(minLength: 4)
+                                    Text(ChamferTheme.relativeTime(goal.updatedAt))
+                                        .font(.caption2)
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .padding(.vertical, 3)
+                                .padding(.horizontal, 6)
+                                .background(
+                                    isSelected
+                                        ? Color.accentColor.opacity(0.16)
+                                        : Color.clear
+                                )
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                Button(role: .destructive) {
+                                    Task { await state.deleteGoal(goal.id) }
+                                } label: {
+                                    Label("Delete Conversation", systemImage: "trash")
+                                }
+                            }
+                        }
                     }
                 }
-                .tag(tab)
+
+                // Workspace Sections (3 calm destinations)
+                Section("Workspace") {
+                    sidebarRow(
+                        tab: .approvals,
+                        title: "Approvals",
+                        icon: "checkmark.shield",
+                        badgeCount: state.pendingApprovals.count,
+                        badgeColor: .orange
+                    )
+                    sidebarRow(
+                        tab: .connectors,
+                        title: "Connections",
+                        icon: "cable.connector",
+                        badgeCount: 0,
+                        badgeColor: .secondary
+                    )
+                    sidebarRow(
+                        tab: .memory,
+                        title: "Memory",
+                        icon: "brain.head.profile",
+                        badgeCount: state.dreamStats?.undreamedPreferenceEpisodes ?? 0,
+                        badgeColor: .purple
+                    )
+                }
             }
             .listStyle(.sidebar)
-            .safeAreaInset(edge: .bottom) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Divider()
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(state.isConnected ? Color.green : Color.red)
-                            .frame(width: 8, height: 8)
-                        Text(state.isConnected ? "Embedded Engine Ready" : "Starting Engine...")
-                            .font(.caption.weight(.semibold))
-                        Spacer()
-                        Button {
-                            Task { await state.refreshAll() }
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Refresh engine state")
-                    }
-                    if let h = state.health {
-                        Text("\(h.connectors) connectors · \(h.tools) tools")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .padding(10)
-            }
-            .navigationTitle("Assistant")
+            .navigationSplitViewColumnWidth(min: 215, ideal: 245, max: 300)
         } detail: {
-            Group {
-                switch state.selectedTab {
-                case .goals:
-                    GoalsView(state: state)
-                case .approvals:
-                    ApprovalsView(state: state)
-                case .connectors:
-                    ConnectorsView(state: state)
-                case .memory:
-                    MemoryDreamView(state: state)
-                case .audit:
-                    AuditLogView(state: state)
-                case .settings:
-                    SettingsView(state: state)
+            VStack(spacing: 0) {
+                RuntimeStatusBanner(state: state)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 10)
+
+                Group {
+                    switch state.selectedTab {
+                    case .chat:
+                        GoalsView(state: state)
+                    case .approvals:
+                        ApprovalsView(state: state)
+                    case .connectors:
+                        ConnectorsView(state: state)
+                    case .memory:
+                        MemoryDreamView(state: state)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func sidebarRow(
+        tab: AppTab,
+        title: String,
+        icon: String,
+        badgeCount: Int,
+        badgeColor: Color
+    ) -> some View {
+        let isSelected = state.selectedTab == tab
+        Button {
+            state.selectedTab = tab
+        } label: {
+            HStack(spacing: 8) {
+                Label(title, systemImage: icon)
+                    .font(.callout)
+                    .foregroundStyle(isSelected ? .primary : .secondary)
+                Spacer()
+                if badgeCount > 0 {
+                    Text("\(badgeCount)")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(badgeColor.opacity(0.18))
+                        .foregroundStyle(badgeColor)
+                        .clipShape(Capsule())
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.vertical, 3)
+            .padding(.horizontal, 6)
+            .background(isSelected ? Color.accentColor.opacity(0.16) : Color.clear)
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+    }
+}
+
+struct SettingsSheetContainer: View {
+    @Bindable var state: AgentAppState
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Settings")
+                    .font(.headline)
+                Spacer()
+                Button("Done") {
+                    state.ui.showSettingsSheet = false
+                }
+                .keyboardShortcut(.cancelAction)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            Divider()
+            SettingsView(state: state)
+        }
+        .frame(width: 680, height: 560)
     }
 }
 
@@ -253,15 +436,15 @@ struct MenuBarQuickView: View {
     @Bindable var state: AgentAppState
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("Chamfer")
                     .font(.headline)
                 Spacer()
                 Circle()
-                    .fill(state.isConnected ? Color.green : Color.red)
-                    .frame(width: 8, height: 8)
-                Text(state.isConnected ? "Local" : "Starting")
+                    .fill(state.isConnected ? Color.green : Color.orange)
+                    .frame(width: 7, height: 7)
+                Text(ChamferTheme.friendlyModelName(state.activeModelSlug))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -285,24 +468,32 @@ struct MenuBarQuickView: View {
             }
 
             HStack(spacing: 6) {
-                TextField("Quick Assistant Goal...", text: $state.quickPrompt)
+                TextField("Ask Chamfer…", text: $state.quickPrompt)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { submit() }
-                Button("Run") { submit() }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(state.isSubmittingGoal || state.quickPrompt.trimmingCharacters(in: .whitespaces).isEmpty)
+                Button {
+                    submit()
+                } label: {
+                    Image(systemName: "arrow.up")
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(state.isSubmittingGoal || state.quickPrompt.trimmingCharacters(in: .whitespaces).isEmpty)
             }
 
             if !state.pendingApprovals.isEmpty {
                 Divider()
-                Text("Pending Approvals (\(state.pendingApprovals.count))")
-                    .font(.caption.bold())
+                Text("Needs Approval (\(state.pendingApprovals.count))")
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(.orange)
                 ForEach(state.pendingApprovals.prefix(3)) { appr in
+                    let meta = ChamferTheme.actionMeta(for: appr.toolName)
                     HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(appr.toolName)
-                                .font(.caption.monospaced().bold())
+                        Image(systemName: meta.icon)
+                            .foregroundStyle(meta.tint)
+                            .font(.caption)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(meta.title)
+                                .font(.caption.weight(.medium))
                             Text(appr.reason)
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
@@ -310,11 +501,12 @@ struct MenuBarQuickView: View {
                         }
                         Spacer()
                         Button("Review") {
-                            state.experience = .assistant
-                            state.selectedTab = .approvals
+                            state.selectChatThread(appr.goalId)
                             NSApp.activate(ignoringOtherApps: true)
                         }
                         .font(.caption)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
                 }
             }
@@ -324,11 +516,14 @@ struct MenuBarQuickView: View {
                 Button("Open Chamfer") {
                     NSApp.activate(ignoringOtherApps: true)
                 }
+                .buttonStyle(.borderless)
                 Spacer()
                 Button("Quit") {
                     chamfer_agentd_stop_embedded()
                     NSApp.terminate(nil)
                 }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
             }
         }
     }
@@ -336,6 +531,7 @@ struct MenuBarQuickView: View {
     private func submit() {
         let p = state.quickPrompt
         state.quickPrompt = ""
+        NSApp.activate(ignoringOtherApps: true)
         Task { await state.submitGoal(p) }
     }
 }

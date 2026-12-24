@@ -9,7 +9,13 @@ public enum AgentClientError: LocalizedError, Sendable {
         case .invalidURL(let url):
             return "Invalid Chamfer daemon URL: \(url)"
         case .httpError(let code, let body):
-            return "Chamfer daemon returned HTTP \(code): \(body)"
+            if let data = body.data(using: .utf8),
+               let obj = try? JSONDecoder().decode([String: String].self, from: data),
+               let message = obj["error"], !message.isEmpty {
+                return message
+            }
+            let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "Request failed (HTTP \(code))." : trimmed
         }
     }
 }
@@ -51,6 +57,11 @@ public struct AgentClient: Sendable {
         try await perform(try makeRequest(path: "/v1/health"))
     }
 
+    public func recheckRuntime() async throws -> RuntimeStatus {
+        let resp: RuntimeRecheckResponse = try await perform(try makeRequest(path: "/v1/runtime/recheck", method: "POST"))
+        return resp.runtime
+    }
+
     public func listGoals() async throws -> [GoalRecord] {
         let resp: GoalsListResponse = try await perform(try makeRequest(path: "/v1/goals"))
         return resp.goals
@@ -59,6 +70,19 @@ public struct AgentClient: Sendable {
     public func submitGoal(prompt: String) async throws -> GoalRecord {
         let body = try JSONEncoder().encode(["prompt": prompt])
         return try await perform(try makeRequest(path: "/v1/goals", method: "POST", body: body))
+    }
+
+    public func replyToGoal(id: String, message: String) async throws -> GoalRecord {
+        let body = try JSONEncoder().encode(["message": message])
+        return try await perform(try makeRequest(path: "/v1/goals/\(id)/reply", method: "POST", body: body))
+    }
+
+    public func deleteGoal(id: String) async throws {
+        let req = try makeRequest(path: "/v1/goals/\(id)", method: "DELETE")
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw AgentClientError.httpError(http.statusCode, String(data: data, encoding: .utf8) ?? "")
+        }
     }
 
     public func listApprovals(pendingOnly: Bool = false) async throws -> [ApprovalRequest] {
@@ -84,6 +108,19 @@ public struct AgentClient: Sendable {
         if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw AgentClientError.httpError(http.statusCode, String(data: data, encoding: .utf8) ?? "")
         }
+    }
+
+    public func deleteConnectorSecret(keychainService: String) async throws {
+        let encoded = keychainService.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? keychainService
+        let req = try makeRequest(path: "/v1/connectors/secret/\(encoded)", method: "DELETE")
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw AgentClientError.httpError(http.statusCode, String(data: data, encoding: .utf8) ?? "")
+        }
+    }
+
+    public func testConnector(id: String) async throws -> ConnectorTestResponse {
+        try await perform(try makeRequest(path: "/v1/connectors/\(id)/test", method: "POST"))
     }
 
     public func installDeclarativeConnector(filename: String, tomlContent: String) async throws {
@@ -154,10 +191,13 @@ public struct AgentClient: Sendable {
         }
     }
 
-    public func startGmailOAuth(clientId: String? = nil) async throws -> OAuthStartResponse {
+    public func startGmailOAuth(clientId: String? = nil, clientSecret: String? = nil) async throws -> OAuthStartResponse {
         var payload: [String: String] = ["redirect_base": baseURL.absoluteString]
         if let clientId, !clientId.isEmpty {
             payload["client_id"] = clientId
+        }
+        if let clientSecret, !clientSecret.isEmpty {
+            payload["client_secret"] = clientSecret
         }
         let body = try JSONEncoder().encode(payload)
         return try await perform(try makeRequest(path: "/v1/oauth/gmail/start", method: "POST", body: body))

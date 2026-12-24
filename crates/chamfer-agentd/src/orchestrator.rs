@@ -306,6 +306,9 @@ impl AgentOrchestrator {
         // Replay up to the last 12 conversation turns so follow-up replies keep full context!
         let replay_start = prior_history.len().saturating_sub(12);
         for m in &prior_history[replay_start..] {
+            if m.content.trim().is_empty() {
+                continue;
+            }
             match m.role.as_str() {
                 "user" => messages.push(ChatMessage::user(&m.content)),
                 "assistant" => messages.push(ChatMessage::assistant(&m.content)),
@@ -421,6 +424,26 @@ impl AgentOrchestrator {
             let calls = parse_qwen_tool_calls(&content);
 
             if calls.is_empty() {
+                if step_idx == 0
+                    && turn_tool_summaries.is_empty()
+                    && !routed_tools.is_empty()
+                    && is_tool_stall_phrase(&content)
+                {
+                    let tool_names: Vec<&str> =
+                        routed_tools.iter().map(|t| t.name.as_str()).collect();
+                    self.emit(AgentEvent::Activity {
+                        goal_id: goal_id.clone(),
+                        phase: "tool_nudge".into(),
+                        detail: "Executing tool lookup now…".into(),
+                    });
+                    messages.push(ChatMessage::assistant(&content));
+                    messages.push(ChatMessage::user(format!(
+                        "You did not emit a <tool_call> block yet. Do NOT reply with filler like 'One moment...'. Emit the <tool_call>{{\"name\": ..., \"arguments\": ...}}</tool_call> XML block NOW using one of: {}.",
+                        tool_names.join(", ")
+                    )));
+                    continue;
+                }
+
                 let speed_ms = if turn_eval_ms > 0 {
                     turn_eval_ms
                 } else {
@@ -863,6 +886,31 @@ impl AgentOrchestrator {
         });
         Ok(receipt)
     }
+}
+
+fn is_tool_stall_phrase(text: &str) -> bool {
+    if text.len() > 240 {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    [
+        "one moment",
+        "just a moment",
+        "hold on",
+        "hang on",
+        "let me check",
+        "i'll check",
+        "i will check",
+        "let me search",
+        "i'll search",
+        "let me look",
+        "i'll look",
+        "checking your",
+        "searching your",
+        "looking up",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
 }
 
 fn infer_active_domains(prompt: &str) -> Vec<String> {

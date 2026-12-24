@@ -620,16 +620,21 @@ public struct AgentEventEnvelope: Codable, Equatable, Sendable {
     public let toolName: String?
     public let phase: String?
     public let detail: String?
+    public let delta: String?
+    public let tokensSoFar: Int?
+    public let liveTokPerSec: Double?
     public let connectorId: String?
     public let connected: Bool?
     public let approval: ApprovalRequest?
     public let receipt: DreamPassReceipt?
 
     enum CodingKeys: String, CodingKey {
-        case type, summary, message, state, phase, detail, connected, approval, receipt
+        case type, summary, message, state, phase, detail, delta, connected, approval, receipt
         case goalId = "goal_id"
         case targetModel = "target_model"
         case toolName = "tool_name"
+        case tokensSoFar = "tokens_so_far"
+        case liveTokPerSec = "live_tok_per_sec"
         case connectorId = "connector_id"
     }
 

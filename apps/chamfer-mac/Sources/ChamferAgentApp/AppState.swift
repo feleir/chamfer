@@ -38,6 +38,9 @@ public final class AgentUIState {
     public var optimisticUserMessage: String?
     public var liveActivityText: String?
     public var liveActivityLog: [String] = []
+    public var streamingResponseText: String = ""
+    public var streamingTokenCount: Int = 0
+    public var streamingTokPerSec: Double = 0.0
     public var lastMeasuredTokPerSec: Double?
     public var expandedToolMessageIds: Set<String> = []
     public var activeCitationPopoverId: String?
@@ -300,6 +303,20 @@ public final class AgentAppState {
                 ui.hideDownloadBanner = false
                 await refreshHealthAndQueues()
             }
+        case "token_delta":
+            if let delta = event.delta, !delta.isEmpty {
+                ui.streamingResponseText.append(delta)
+            }
+            if let tok = event.tokensSoFar, tok > 0 {
+                ui.streamingTokenCount = tok
+            }
+            if let tps = event.liveTokPerSec, tps > 0 {
+                ui.streamingTokPerSec = tps
+            }
+        case "stream_reset":
+            ui.streamingResponseText = ""
+            ui.streamingTokenCount = 0
+            ui.streamingTokPerSec = 0.0
         case "activity":
             if let detail = event.detail, !detail.isEmpty {
                 ui.liveActivityText = detail
@@ -437,6 +454,9 @@ public final class AgentAppState {
         isSubmittingGoal = true
         ui.optimisticUserMessage = trimmed
         ui.liveActivityLog = []
+        ui.streamingResponseText = ""
+        ui.streamingTokenCount = 0
+        ui.streamingTokPerSec = 0.0
         if runtimeStatus?.state == "starting" {
             ui.liveActivityText = "Waiting for local model to finish loading (~8s)…"
             ui.liveActivityLog.append("Waiting for local Apple Silicon MLX model…")
@@ -449,6 +469,9 @@ public final class AgentAppState {
             ui.optimisticUserMessage = nil
             ui.liveActivityText = nil
             ui.liveActivityLog = []
+            ui.streamingResponseText = ""
+            ui.streamingTokenCount = 0
+            ui.streamingTokPerSec = 0.0
         }
 
         do {

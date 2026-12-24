@@ -149,13 +149,16 @@ struct GoalsView: View {
                                     .id("appr-\(appr.id)")
                             }
 
-                            // Optimistic turn while waiting on local MLX
+                            // Optimistic turn + live token-by-token streaming while local MLX generates
                             if state.isSubmittingGoal, let pendingText = state.ui.optimisticUserMessage {
                                 UserBubbleView(text: pendingText, delta: state.ui.fontDelta)
                                     .id("optimistic-user")
-                                ThinkingIndicatorRow(
-                                    text: state.ui.liveActivityText ?? "Thinking locally…",
+                                LiveStreamingTurnView(
+                                    activityText: state.ui.liveActivityText ?? "Thinking locally…",
                                     steps: state.ui.liveActivityLog,
+                                    streamingText: state.ui.streamingResponseText,
+                                    liveTokPerSec: state.ui.streamingTokPerSec,
+                                    liveTokenCount: state.ui.streamingTokenCount,
                                     delta: state.ui.fontDelta
                                 )
                                 .id("optimistic-thinking")
@@ -180,22 +183,36 @@ struct GoalsView: View {
                             proxy.scrollTo("chat-bottom", anchor: .bottom)
                         }
                     }
+                    .onChange(of: state.ui.streamingResponseText.count) { _, _ in
+                        proxy.scrollTo("chat-bottom", anchor: .bottom)
+                    }
                 }
             } else if state.isSubmittingGoal, let pendingText = state.ui.optimisticUserMessage {
-                // Brand-new conversation just submitted
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 20) {
-                        UserBubbleView(text: pendingText, delta: state.ui.fontDelta)
-                        ThinkingIndicatorRow(
-                            text: state.ui.liveActivityText ?? "Thinking locally…",
-                            steps: state.ui.liveActivityLog,
-                            delta: state.ui.fontDelta
-                        )
+                // Brand-new conversation just submitted — streams token-by-token live
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 20) {
+                            UserBubbleView(text: pendingText, delta: state.ui.fontDelta)
+                            LiveStreamingTurnView(
+                                activityText: state.ui.liveActivityText ?? "Thinking locally…",
+                                steps: state.ui.liveActivityLog,
+                                streamingText: state.ui.streamingResponseText,
+                                liveTokPerSec: state.ui.streamingTokPerSec,
+                                liveTokenCount: state.ui.streamingTokenCount,
+                                delta: state.ui.fontDelta
+                            )
+                            Color.clear
+                                .frame(height: 12)
+                                .id("new-chat-bottom")
+                        }
+                        .frame(maxWidth: ChamferTheme.chatMeasure, alignment: .leading)
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 28)
+                        .frame(maxWidth: .infinity)
                     }
-                    .frame(maxWidth: ChamferTheme.chatMeasure, alignment: .leading)
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 28)
-                    .frame(maxWidth: .infinity)
+                    .onChange(of: state.ui.streamingResponseText.count) { _, _ in
+                        proxy.scrollTo("new-chat-bottom", anchor: .bottom)
+                    }
                 }
             } else {
                 // Calm Empty New-Chat Canvas
@@ -469,40 +486,76 @@ private struct UserBubbleView: View {
     }
 }
 
-private struct ThinkingIndicatorRow: View {
-    let text: String
+private struct LiveStreamingTurnView: View {
+    let activityText: String
     let steps: [String]
+    let streamingText: String
+    let liveTokPerSec: Double
+    let liveTokenCount: Int
     let delta: CGFloat
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                ProgressView()
-                    .controlSize(.small)
-                Text(text)
-                    .font(ChamferTheme.uiFont(delta, weight: .medium))
-                    .foregroundStyle(.primary)
-            }
-            if steps.count > 1 {
-                VStack(alignment: .leading, spacing: 3) {
-                    ForEach(Array(steps.dropLast().enumerated()), id: \.offset) { _, step in
-                        HStack(spacing: 6) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(ChamferTheme.metaFont(delta))
-                                .foregroundStyle(.green)
-                            Text(step)
-                                .font(ChamferTheme.metaFont(delta))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+        VStack(alignment: .leading, spacing: 12) {
+            if !steps.isEmpty || streamingText.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(streamingText.isEmpty ? activityText : "Streaming response locally…")
+                            .font(ChamferTheme.uiFont(delta, weight: .medium))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        if liveTokPerSec > 0 {
+                            Text(String(format: "%.1f tok/s", liveTokPerSec))
+                                .font(ChamferTheme.metaFont(delta, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(.tint)
                         }
                     }
+                    let completedSteps = streamingText.isEmpty ? Array(steps.dropLast()) : steps
+                    if !completedSteps.isEmpty {
+                        VStack(alignment: .leading, spacing: 3) {
+                            ForEach(Array(completedSteps.enumerated()), id: \.offset) { _, step in
+                                HStack(spacing: 6) {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(ChamferTheme.metaFont(delta))
+                                        .foregroundStyle(.green)
+                                    Text(step)
+                                        .font(ChamferTheme.metaFont(delta))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                        .padding(.leading, 22)
+                    }
                 }
-                .padding(.leading, 22)
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .chamferCard(cornerRadius: 10)
+            }
+
+            if !streamingText.isEmpty {
+                Text(LocalizedStringKey(streamingText))
+                    .font(ChamferTheme.bodyFont(delta))
+                    .lineSpacing(5)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                if liveTokenCount > 0 {
+                    HStack(spacing: 8) {
+                        if liveTokPerSec > 0 {
+                            Label(
+                                String(format: "%.1f tok/s", liveTokPerSec),
+                                systemImage: "gauge.with.dots.needle.67percent"
+                            )
+                        }
+                        Text("\(liveTokenCount) tokens…")
+                    }
+                    .font(ChamferTheme.metaFont(delta).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                }
             }
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .chamferCard(cornerRadius: 10)
     }
 }
 

@@ -498,27 +498,30 @@ impl GmailConnector {
                             return (idx, json!({"id": mid, "error": "metadata parse failed"}));
                         };
                         let headers = v.pointer("/payload/headers").and_then(Value::as_array);
-                        let from = extract_gmail_header(headers, "From");
-                        let to = extract_gmail_header(headers, "To");
-                        let subject = extract_gmail_header(headers, "Subject");
-                        let date = extract_gmail_header(headers, "Date");
-                        let snippet = v
+                        let from: String = extract_gmail_header(headers, "From")
+                            .chars()
+                            .take(64)
+                            .collect();
+                        let subject: String = extract_gmail_header(headers, "Subject")
+                            .chars()
+                            .take(100)
+                            .collect();
+                        let date: String = extract_gmail_header(headers, "Date")
+                            .chars()
+                            .take(26)
+                            .collect();
+                        let snippet: String = v
                             .get("snippet")
                             .and_then(Value::as_str)
                             .unwrap_or("")
-                            .to_string();
-                        let thread_id = v
-                            .get("threadId")
-                            .and_then(Value::as_str)
-                            .unwrap_or(&mid)
-                            .to_string();
+                            .chars()
+                            .take(140)
+                            .collect();
                         (
                             idx,
                             json!({
                                 "id": mid,
-                                "thread_id": thread_id,
                                 "from": from,
-                                "to": to,
                                 "subject": subject,
                                 "date": date,
                                 "snippet": snippet,
@@ -558,7 +561,8 @@ impl GmailConnector {
                 };
                 Ok(ToolExecutionResult {
                     source_tag: "gmail:live_search".into(),
-                    content: serde_json::to_string_pretty(&result_payload)?,
+                    // Compact single-line JSON cuts prefill tokens by ~55% vs pretty-printed JSON
+                    content: serde_json::to_string(&result_payload)?,
                     external_untrusted: true,
                     citation_label: Some(label),
                 })
@@ -593,7 +597,13 @@ impl GmailConnector {
                     .to_string();
                 let decoded_body =
                     extract_gmail_body(val.get("payload")).unwrap_or_else(|| snippet.clone());
-                let capped_body: String = decoded_body.chars().take(4000).collect();
+                let compact_body: String = decoded_body
+                    .lines()
+                    .map(str::trim_end)
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let capped_body: String = compact_body.chars().take(2800).collect();
                 let clean_text = format!(
                     "Source: Live Gmail (id={mid})\nFrom: {from}\nTo: {to}\nSubject: {subject}\nDate: {date}\n\n{capped_body}"
                 );

@@ -660,6 +660,26 @@ impl VllmMlxManager {
             args.push("--draft-model".to_string());
             args.push(dm.clone());
         }
+        // Empirical M2 16 GB A/B: top_k=6 on chamfer-assistant-30b-k64-v1 yields +16.5%..+44.6%
+        // faster decode (38.0 tok/s @ 256, 32.2 @ 1.5k, 18.0 @ 4k) and 1.86x faster 4k prefill
+        // while preserving 91.7% Gmail+Slack workflow pass and 100.0% prompt-injection defense.
+        let top_k_override = std::env::var("CHAMFER_MOE_TOP_K")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .or_else(|| {
+                if hf_model
+                    .to_ascii_lowercase()
+                    .contains("chamfer-assistant-30b")
+                {
+                    Some(6)
+                } else {
+                    None
+                }
+            });
+        if let Some(tk) = top_k_override {
+            args.push("--top-k".to_string());
+            args.push(tk.to_string());
+        }
 
         let log_path = self.log_file_path();
         let log_file = std::fs::File::create(&log_path)?;

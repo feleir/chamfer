@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use chamfer_core::{ChatMessage, GenerateRequest, LlmProvider, ThinkingMode};
+use chamfer_core::{ChatMessage, GenerateRequest, LlmProvider, StreamChunk, ThinkingMode};
 use chamfer_memory::{
     AgentMemoryStore, CitationRecord, DEFAULT_MAX_MEMORY_TOKENS_PER_DOMAIN, DreamPassReceipt,
     EpisodicEntry, GoalMessageRecord, GoalRecord, GoalStatus, GoalStepRecord, PreferenceOutcome,
@@ -61,6 +61,15 @@ pub enum AgentEvent {
         goal_id: String,
         phase: String,
         detail: String,
+    },
+    TokenDelta {
+        goal_id: String,
+        delta: String,
+        tokens_so_far: u64,
+        live_tok_per_sec: f64,
+    },
+    StreamReset {
+        goal_id: String,
     },
 }
 
@@ -348,9 +357,86 @@ impl AgentOrchestrator {
                 response_format: None,
             };
             let gen_start = std::time::Instant::now();
-            let resp = match active_llm.generate(req).await {
+            let tx_stream = self.events_tx.clone();
+            let gid_stream = goal_id.clone();
+            let mut raw_buf = String::new();
+            let mut flushed_len: usize = 0;
+            let mut suppress_stream = false;
+            let mut first_tok_at: Option<std::time::Instant> = None;
+            let mut stream_chunks: u64 = 0;
+
+            let resp = match active_llm
+                .stream_generate(
+                    req,
+                    Box::new(move |chunk| {
+                        if let StreamChunk::ContentDelta(delta) = chunk {
+                            if delta.is_empty() {
+                                return;
+                            }
+                            let now = std::time::Instant::now();
+                            let ft = *first_tok_at.get_or_insert(now);
+                            stream_chunks = stream_chunks.saturating_add(1);
+                            raw_buf.push_str(&delta);
+                            if suppress_stream {
+                                return;
+                            }
+                            let trimmed = raw_buf.trim_start();
+                            if trimmed.starts_with("<tool_call") {
+                                suppress_stream = true;
+                                if flushed_len > 0 {
+                                    let _ = tx_stream.send(AgentEvent::StreamReset {
+                                        goal_id: gid_stream.clone(),
+                                    });
+                                }
+                                return;
+                            }
+                            // Wait briefly while the opening prefix could still become "<tool_call>"
+                            if trimmed.starts_with('<')
+                                && trimmed.len() < 11
+                                && "<tool_call>".starts_with(trimmed)
+                            {
+                                return;
+                            }
+                            // Stop flushing before any mid-stream `<tool_call` tag
+                            let safe_end = if let Some(pos) = raw_buf.find("<tool_call") {
+                                suppress_stream = true;
+                                pos
+                            } else if let Some(lt) = raw_buf.rfind('<') {
+                                let tail = &raw_buf[lt..];
+                                if tail.len() < 11 && "<tool_call>".starts_with(tail) {
+                                    lt
+                                } else {
+                                    raw_buf.len()
+                                }
+                            } else {
+                                raw_buf.len()
+                            };
+                            if safe_end > flushed_len && raw_buf.is_char_boundary(safe_end) {
+                                let out_delta = raw_buf[flushed_len..safe_end].to_string();
+                                flushed_len = safe_end;
+                                let elapsed_s = ft.elapsed().as_secs_f64();
+                                let live_tps = if elapsed_s > 0.05 && stream_chunks > 1 {
+                                    ((stream_chunks as f64 / elapsed_s) * 10.0).round() / 10.0
+                                } else {
+                                    0.0
+                                };
+                                let _ = tx_stream.send(AgentEvent::TokenDelta {
+                                    goal_id: gid_stream.clone(),
+                                    delta: out_delta,
+                                    tokens_so_far: stream_chunks,
+                                    live_tok_per_sec: live_tps,
+                                });
+                            }
+                        }
+                    }),
+                )
+                .await
+            {
                 Ok(r) => r,
                 Err(err) => {
+                    self.emit(AgentEvent::StreamReset {
+                        goal_id: goal_id.clone(),
+                    });
                     goal.status = GoalStatus::Failed;
                     let err_text = format!("LLM error: {err}");
                     goal.final_response = Some(err_text.clone());
@@ -431,10 +517,17 @@ impl AgentOrchestrator {
                 {
                     let tool_names: Vec<&str> =
                         routed_tools.iter().map(|t| t.name.as_str()).collect();
+                    self.emit(AgentEvent::StreamReset {
+                        goal_id: goal_id.clone(),
+                    });
                     self.emit(AgentEvent::Activity {
                         goal_id: goal_id.clone(),
                         phase: "tool_nudge".into(),
                         detail: "Executing tool lookup now…".into(),
+                    });
+                    // Tool calls detected — clear any pre-tool streamed text so the final answer streams cleanly
+                    self.emit(AgentEvent::StreamReset {
+                        goal_id: goal_id.clone(),
                     });
                     messages.push(ChatMessage::assistant(&content));
                     messages.push(ChatMessage::user(format!(
@@ -492,6 +585,10 @@ impl AgentOrchestrator {
                 return Ok(goal);
             }
 
+            // Tool calls detected — clear any pre-tool streamed text so the final answer streams cleanly
+            self.emit(AgentEvent::StreamReset {
+                goal_id: goal_id.clone(),
+            });
             messages.push(ChatMessage::assistant(&content));
             let mut observations = Vec::new();
             let mut staged_approvals: Vec<ApprovalRequest> = Vec::new();

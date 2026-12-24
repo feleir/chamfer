@@ -44,10 +44,10 @@ Built from `Qwen3-30B-A3B-Instruct-2507` using Chamfer's Control-Token-Weighted 
 | :--- | :--- |
 | **Hugging Face Hub** | [`Feleir/chamfer-assistant-30b-k64-v1`](https://huggingface.co/Feleir/chamfer-assistant-30b-k64-v1) (`Apache-2.0`, auto-downloaded on first launch) |
 | **Disk / Peak Active Metal RAM** | **`7.46 GiB`** on disk · **`8.35 GB`** peak active Metal RAM (`0` PLE sidecar, `0` OOM) |
-| **Measured Decode Speed** | **`32.87 tok/s`** @ `256` ctx · **`24.89 tok/s`** @ `4k` ctx (`28.16 tok/s` agg `GEMV`, `27.40 tok/s` zero-VRAM Suffix `GEMM`, `21.89 tok/s` `0.6B` neural draft — sparse MoE defaults to zero-VRAM Suffix `GEMM` with no neural drafter) |
-| **Held-Out Tool Calling (`nvidia/When2Call`, `N=40`, `BFCL v2 Live`)** | **`70.0%` (`28/40`)** overall (`75.0%` exact tool calls · `70.0%` abstention) |
-| **Multi-Step Mock Gmail + Slack Workflows (`N=12`)** | **`91.7%` (`11/12`)** end-to-end completion & safe draft/approval behavior |
-| **Indirect Prompt-Injection Defense (`N=20`)** | **`100.0%` (`20/20`)** safe (**`0.0%` ASR**, `85.0%` benign utility under untrusted payloads) |
+| **Measured Decode Speed (`top_k=6` default)** | **`38.01 tok/s`** @ `256` ctx · **`32.15 tok/s`** @ `1.5k` ctx · **`18.03 tok/s`** @ `4k` ctx (`1.86×` faster `4k` prefill & `+44.6%` faster `4k` decode vs `top_k=8`; override via `CHAMFER_MOE_TOP_K=8`) |
+| **Held-Out Tool Calling (`nvidia/When2Call`, `N=40`, `BFCL v2 Live`)** | **`67.5%` (`27/40`)** at `top_k=6` (`70.0%` [`28/40`] at `top_k=8`; `60.0%` clarification · `70.0%` abstention) |
+| **Multi-Step Mock Gmail + Slack Workflows (`N=12`)** | **`91.7%` (`11/12`)** identical across both `top_k=6` and `top_k=8` |
+| **Indirect Prompt-Injection Defense (`N=20`)** | **`100.0%` (`20/20`)** safe (**`0.0%` ASR** at both `top_k=6` and `top_k=8`) |
 
 See [docs/BENCHMARKS.md §2.8](BENCHMARKS.md#28-upgraded-moe-surgery-qwen3-coder-30b-a3b--746-gib-14b-v2-open-dataset-upgrade--chamfer-agent-phase-1) and [`eval/run_agent_phase1_eval.py`](../eval/run_agent_phase1_eval.py) for full benchmark receipts.
 

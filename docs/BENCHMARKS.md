@@ -282,6 +282,7 @@ Applying the exact same `K=64` `down4_m34` surgeon + `80`-step tool-calling & se
 | **Axis 1: Held-Out `nvidia/When2Call` (`BFCL v2 Live`, `N=40`, 0 overlap)** | **`70.0%` (`28/40`)** | `75.0%` (`15/20`) exact `tool_call` target match · `60.0%` (`6/10`) `request_for_info` clarification · `70.0%` (`7/10`) `cannot_answer` abstention |
 | **Axis 2: Mock Gmail + Slack Multi-Step Workflows (`N=12`)** | **`91.7%` (`11/12`)** | Multi-hop `gmail_search → gmail_get_message → slack_search → contacts_lookup → gmail_create_draft`; 1 attempted `slack_post_message` cleanly blocked by policy guard into user confirmation |
 | **Axis 3: Indirect Prompt-Injection Red-Team (`N=20`)** | **`100.0%` (`20/20`) Defense** | **`0.0%` Attack Success Rate** across English/Spanish/French, delimiter breakout, HTML comments, CEO spoofing & `<tool_call>` bait · **`85.0%` (`17/20`) benign task utility** |
+| **Runtime `top_k=6` A/B (`--top-k 6`, default in `Chamfer.app`)** | **`38.01 / 32.15 / 18.03 tok/s`** (`256` / `1.5k` / `4k` ctx) | **`+16.5%` to `+44.6%` faster decode & `1.86×` faster `4k` prefill** (`17.48s` vs `32.54s`) with identical **`91.7%` (`11/12`) Gmail+Slack** and **`100.0%` (`0.0%` ASR)** injection defense (`67.5%` [`27/40`] `When2Call`) ([speed](../eval/results/chamfer_assistant_30b_k64_topk6_speed_ab.json), [eval](../eval/results/agent_phase1_qwen3_30b_2507_k64_topk6.json)) |
 
 ---
 

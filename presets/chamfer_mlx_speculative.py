@@ -882,11 +882,32 @@ def cmd_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+def apply_moe_top_k_override(model, top_k: Optional[int]) -> int:
+    if not top_k or top_k <= 0:
+        return 0
+    patched = 0
+    inner = getattr(model, "model", model)
+    layers = getattr(inner, "layers", [])
+    for layer in layers:
+        mlp = getattr(layer, "mlp", None)
+        if mlp is not None and hasattr(mlp, "top_k") and hasattr(mlp, "num_experts"):
+            k = min(int(top_k), int(mlp.num_experts))
+            mlp.top_k = k
+            patched += 1
+    return patched
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     import threading
     from mlx_lm.utils import load
 
     model, tokenizer = load(args.model, lazy=False)
+    patched_layers = apply_moe_top_k_override(model, getattr(args, "top_k", None))
+    if patched_layers > 0:
+        print(
+            f"[chamfer-speculative-mlx] Applied MoE top_k={args.top_k} across {patched_layers} layers",
+            flush=True,
+        )
     draft_model = None
     if args.draft_model and args.draft_model.strip().lower() not in {"none", "off", ""}:
         draft_model, _ = load(args.draft_model, lazy=False)
@@ -1106,6 +1127,7 @@ def main() -> int:
     ps.add_argument("--port", type=int, default=8000)
     ps.add_argument("--k-suffix", type=int, default=12)
     ps.add_argument("--k-draft", type=int, default=5)
+    ps.add_argument("--top-k", type=int, default=None, help="Optional MoE active experts override (e.g. 6 instead of 8)")
     ps.add_argument("--architect-thinking", action="store_true")
     ps.add_argument("--no-architect-thinking", action="store_true")
 

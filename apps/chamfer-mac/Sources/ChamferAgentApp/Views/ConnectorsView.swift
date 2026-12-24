@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import ChamferAgentCore
 
@@ -63,8 +64,21 @@ struct ConnectorsView: View {
 
                 // Native macOS Keychain Setup for Gmail + Slack
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Configure macOS Keychain Credentials")
-                        .font(.headline)
+                    HStack {
+                        Text("Configure macOS Keychain Credentials")
+                            .font(.headline)
+                        Spacer()
+                        Button {
+                            Task {
+                                if let url = await state.beginGmailOAuth() {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            }
+                        } label: {
+                            Label("Sign in with Google (OAuth PKCE)", systemImage: "person.badge.key.fill")
+                        }
+                        .buttonStyle(.bordered)
+                    }
 
                     HStack(spacing: 8) {
                         SecureField("Gmail OAuth Access Token (saved to chamfer.gmail.token)", text: $state.gmailTokenInput)

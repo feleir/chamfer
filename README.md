@@ -206,24 +206,22 @@ chamfer skill install
 chamfer ledger stats && chamfer ledger turns
 ```
 
-### 4. Chamfer Agent — Local macOS Personal Assistant (`chamfer-agentd` + SwiftUI App)
+### 4. Chamfer Agent — Single-Executable macOS Personal Assistant (`ChamferAgent.app` + CLI)
 
 ```bash
-# Install & run the personal assistant daemon (auto-downloads Feleir/chamfer-assistant-30b-k64-v1)
-cargo install --path crates/chamfer-agentd
-chamfer-agentd serve --demo --auto-start-mlx
-
-# Or build & open the native macOS SwiftUI + Menu Bar app (macOS 14+)
+# Build & double-click the self-contained macOS SwiftUI + embedded Rust app (ONE binary, macOS 14+)
 ./scripts/build-chamfer-mac.sh
 open apps/chamfer-mac/.build/ChamferAgent.app
 
-# CLI quick-ask, macOS Keychain connector setup, Memory Vault & Personal Dreaming
+# Or use the standalone CLI (shares ~/.config/chamfer/agent.toml & macOS Keychain)
+cargo install --path crates/chamfer-agentd
 chamfer-agentd --demo ask "Check CloudHost invoice in Gmail and Slack #finance-ops"
+chamfer-agentd config show
 chamfer-agentd connectors set-secret chamfer.gmail.token "ya29.YOUR_TOKEN"
 chamfer-agentd memory list && chamfer-agentd dream run
 ```
 
-See [docs/CHAMFER_AGENT.md](docs/CHAMFER_AGENT.md) for Gmail/Slack setup, 15-line declarative `connector.toml` templates (`presets/connectors/`), Seatbelt-confined MCP stdio servers, and the Approval Queue / taint-tracking security model.
+See [docs/CHAMFER_AGENT.md](docs/CHAMFER_AGENT.md) for all `20` built-in Gmail/Slack/macOS Calendar & Reminders tools, persistent `~/.config/chamfer/agent.toml`, 1-click Google OAuth PKCE setup, 15-line declarative `connector.toml` templates (`presets/connectors/`), Seatbelt-confined MCP stdio servers, and the Approval Queue / taint-tracking security model.
 
 ---
 

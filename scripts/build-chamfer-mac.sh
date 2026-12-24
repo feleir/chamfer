@@ -7,19 +7,19 @@ BUNDLE_DIR="$APP_DIR/.build/ChamferAgent.app"
 CONTENTS_DIR="$BUNDLE_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 
-echo "[1/3] Building chamfer-agentd (release)..."
-cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" --bin chamfer-agentd
+echo "[1/3] Building embedded Rust static library libchamfer_agentd.a (release)..."
+MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" --package chamfer-agentd --lib --bin chamfer-agentd
 
-echo "[2/3] Building ChamferAgentApp SwiftUI macOS binary (release)..."
+echo "[2/3] Linking single-executable ChamferAgentApp (SwiftUI + embedded Rust daemon)..."
 swift build --package-path "$APP_DIR" -c release --product ChamferAgentApp
 
-echo "[3/3] Packaging $BUNDLE_DIR..."
+echo "[3/3] Packaging single-executable macOS bundle $BUNDLE_DIR..."
 rm -rf "$BUNDLE_DIR"
 mkdir -p "$MACOS_DIR"
 
+# Only ONE self-contained Mach-O executable lives inside Contents/MacOS/
 cp "$APP_DIR/.build/release/ChamferAgentApp" "$MACOS_DIR/ChamferAgentApp"
-cp "$ROOT_DIR/target/release/chamfer-agentd" "$MACOS_DIR/chamfer-agentd"
-chmod +x "$MACOS_DIR/ChamferAgentApp" "$MACOS_DIR/chamfer-agentd"
+chmod +x "$MACOS_DIR/ChamferAgentApp"
 
 cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -52,6 +52,6 @@ cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
 </plist>
 EOF
 
-echo "Built macOS bundle: $BUNDLE_DIR"
-echo "Run daemon:  $MACOS_DIR/chamfer-agentd serve --demo"
-echo "Launch app:  open $BUNDLE_DIR"
+echo "Built single-executable macOS app: $BUNDLE_DIR"
+ls -lh "$MACOS_DIR"
+echo "Just double-click or run: open $BUNDLE_DIR"

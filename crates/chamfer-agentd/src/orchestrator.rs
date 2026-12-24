@@ -14,7 +14,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -128,11 +128,11 @@ For each function call, return a json object with function name and arguments wi
 
 #[derive(Clone)]
 pub struct AgentOrchestrator {
-    pub model_spec: String,
-    pub llm: Arc<dyn LlmProvider>,
+    model_spec: Arc<RwLock<String>>,
+    llm: Arc<RwLock<Arc<dyn LlmProvider>>>,
     pub tools: ToolRegistry,
     pub memory: AgentMemoryStore,
-    pub policy: PolicyEngine,
+    policy: Arc<RwLock<PolicyEngine>>,
     pub approvals: ApprovalQueue,
     pub events_tx: broadcast::Sender<AgentEvent>,
     pub orpo_export_path: PathBuf,
@@ -149,15 +149,31 @@ impl AgentOrchestrator {
         let (events_tx, _) = broadcast::channel(256);
         let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
         Self {
-            model_spec: model_spec.into(),
-            llm,
+            model_spec: Arc::new(RwLock::new(model_spec.into())),
+            llm: Arc::new(RwLock::new(llm)),
             tools,
             memory,
-            policy,
+            policy: Arc::new(RwLock::new(policy)),
             approvals: ApprovalQueue::new(),
             events_tx,
             orpo_export_path: PathBuf::from(home).join(".cache/chamfer/agent_personal_orpo.jsonl"),
         }
+    }
+
+    pub fn model_spec(&self) -> String {
+        self.model_spec
+            .read()
+            .expect("model_spec lock poisoned")
+            .clone()
+    }
+
+    pub fn set_policy(&self, policy: PolicyEngine) {
+        *self.policy.write().expect("policy lock poisoned") = policy;
+    }
+
+    pub fn set_model_and_llm(&self, model_spec: String, llm: Arc<dyn LlmProvider>) {
+        *self.model_spec.write().expect("model_spec lock poisoned") = model_spec;
+        *self.llm.write().expect("llm lock poisoned") = llm;
     }
 
     pub fn with_orpo_export_path(mut self, path: PathBuf) -> Self {
@@ -209,7 +225,9 @@ impl AgentOrchestrator {
         let mut messages = vec![ChatMessage::system(sys_prompt), ChatMessage::user(&prompt_str)];
         let mut sec_state = TurnSecurityState::default();
 
-        let (_, model_name) = chamfer_llm::PricingRegistry::split_model_spec(&self.model_spec);
+        let active_model_spec = self.model_spec();
+        let (_, model_name) = chamfer_llm::PricingRegistry::split_model_spec(&active_model_spec);
+        let active_llm = Arc::clone(&self.llm.read().expect("llm lock poisoned"));
 
         for step_idx in 0..MAX_TOOL_STEPS {
             let req = GenerateRequest {
@@ -221,8 +239,7 @@ impl AgentOrchestrator {
                 thinking: ThinkingMode::Off,
                 response_format: None,
             };
-            let resp = self
-                .llm
+            let resp = active_llm
                 .generate(req)
                 .await
                 .with_context(|| format!("LLM generation failed on goal `{goal_id}` step {step_idx}"))?;
@@ -274,7 +291,12 @@ impl AgentOrchestrator {
                     }
                 };
 
-                match self.policy.evaluate(&tool_name, risk_tier, &sec_state) {
+                let decision = self
+                    .policy
+                    .read()
+                    .expect("policy lock poisoned")
+                    .evaluate(&tool_name, risk_tier, &sec_state);
+                match decision {
                     PolicyDecision::Allow => {
                         match self.tools.execute(&tool_name, &args).await {
                             Ok(exec_res) => {

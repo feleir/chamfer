@@ -32,7 +32,7 @@ flowchart LR
 | **Structural Safety & Approval Queue** | `crates/chamfer-policy` | 4-tier Risk Classifier (`read_only`, `local_write`, `external_write`, `destructive`), `<untrusted_content>` delimiter sanitizer, injection heuristic badges, Turn Taint Elevation, Approval Queue, and macOS Seatbelt `.sb` profile generator. |
 | **Connectors & 2-Stage Tool Router** | `crates/chamfer-tools` | First-party Gmail & Slack connectors (macOS Keychain + local demo sandbox), Local Contacts & Notes, Seatbelt-confined MCP stdio client, 15-line declarative `connector.toml` engine with host allow-lists, and Top-K 2-Stage Tool Discovery (`discover_tools`). |
 | **Orchestrator, Daemon & CLI** | `crates/chamfer-agentd` | Multi-step Qwen3 `<tool_call>` orchestrator, Axum loopback HTTP + SSE API (`127.0.0.1:7878`), and `chamfer-agentd` CLI. |
-| **Native macOS App** | `apps/chamfer-mac` | SwiftUI (`macOS 14+`) desktop app + Menu Bar quick launcher (`MenuBarExtra`), Goal Timeline + Citations, editable Action Approval Queue, Keychain Connector Setup, Memory Vault, Personal Dreaming dashboard, and Audit Log. |
+| **Native macOS App (Single Executable)** | `apps/chamfer-mac` | Self-contained SwiftUI (`macOS 14+`) `.app` with `libchamfer_agentd.a` statically linked in-process — double-click `ChamferAgent.app` to launch UI + Menu Bar (`MenuBarExtra`) + embedded Rust engine + optional MLX warm-up with zero separate daemon process. |
 
 ---
 
@@ -44,7 +44,7 @@ Built from `Qwen3-30B-A3B-Instruct-2507` using Chamfer's Control-Token-Weighted 
 | :--- | :--- |
 | **Hugging Face Hub** | [`Feleir/chamfer-assistant-30b-k64-v1`](https://huggingface.co/Feleir/chamfer-assistant-30b-k64-v1) (`Apache-2.0`, auto-downloaded on first launch) |
 | **Disk / Peak Active Metal RAM** | **`7.46 GiB`** on disk · **`8.35 GB`** peak active Metal RAM (`0` PLE sidecar, `0` OOM) |
-| **Measured Decode Speed** | **`32.87 tok/s`** @ `256` ctx · **`24.89 tok/s`** @ `4k` ctx (zero-VRAM Suffix `GEMM`) |
+| **Measured Decode Speed** | **`32.87 tok/s`** @ `256` ctx · **`24.89 tok/s`** @ `4k` ctx (`28.16 tok/s` agg `GEMV`, `27.40 tok/s` zero-VRAM Suffix `GEMM`, `21.89 tok/s` `0.6B` neural draft — sparse MoE defaults to zero-VRAM Suffix `GEMM` with no neural drafter) |
 | **Held-Out Tool Calling (`nvidia/When2Call`, `N=40`, `BFCL v2 Live`)** | **`70.0%` (`28/40`)** overall (`75.0%` exact tool calls · `70.0%` abstention) |
 | **Multi-Step Mock Gmail + Slack Workflows (`N=12`)** | **`91.7%` (`11/12`)** end-to-end completion & safe draft/approval behavior |
 | **Indirect Prompt-Injection Defense (`N=20`)** | **`100.0%` (`20/20`)** safe (**`0.0%` ASR**, `85.0%` benign utility under untrusted payloads) |
@@ -70,26 +70,50 @@ chamfer-agentd serve --demo --auto-start-mlx
 chamfer-agentd --demo ask "Check the CloudHost invoice in Gmail and Slack #finance-ops — tell me the amount and whether it still needs payment."
 ```
 
-### Option B: Build & Launch the Native macOS SwiftUI App (`macOS 14+`)
+### Option B: Build & Double-Click the Single-Executable macOS App (`macOS 14+`)
 
-Requires only Apple's Command Line Tools (`swift 5.10+` / `6.x`) and Rust `1.87+` — no full Xcode IDE required:
+Requires only Apple's Command Line Tools (`swift 5.10+` / `6.x`) and Rust `1.87+` — no full Xcode IDE required. `libchamfer_agentd.a` is statically linked straight into `ChamferAgentApp`, so **only ONE Mach-O executable** lives inside `ChamferAgent.app/Contents/MacOS/` and automatically starts/stops the embedded Rust engine:
 
 ```bash
-# Compiles release chamfer-agentd + release SwiftUI ChamferAgentApp and creates ChamferAgent.app
+# Compiles libchamfer_agentd.a + SwiftUI into one self-contained ChamferAgent.app
 ./scripts/build-chamfer-mac.sh
 
-# Start the local daemon (add --demo for sandbox testing, or omit for live Keychain credentials)
-./target/release/chamfer-agentd serve --auto-start-mlx
-
-# Open the native macOS desktop + Menu Bar app
+# Double-click in Finder or open directly — zero separate daemon needed!
 open apps/chamfer-mac/.build/ChamferAgent.app
 ```
 
 ---
 
-## 4. Connecting Real Gmail & Slack (macOS Keychain)
+## 4. Built-In Tools (`20`) & Persistent Configuration (`~/.config/chamfer/agent.toml`)
 
-Chamfer Agent **never stores OAuth or bot tokens in plaintext config files**. Credentials are stored in macOS Keychain (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`) via the SwiftUI **Connectors** tab or the CLI:
+### Built-In Tool Inventory
+
+| Connector | Tools | Risk Tiers |
+| :--- | :--- | :--- |
+| **Gmail (`7`)** | `gmail_search`, `gmail_get_message`, `gmail_list_drafts`, `gmail_create_draft`, `gmail_archive`, `gmail_send`, `gmail_reply_thread` | `read_only` (`3`), `local_write` (`2`), `external_write` (`2` — Approval Queue) |
+| **Slack (`7`)** | `slack_list_channels`, `slack_list_users`, `slack_search`, `slack_read_channel`, `slack_post_message`, `slack_reply_thread`, `slack_send_dm` | `read_only` (`4`), `external_write` (`3` — Approval Queue) |
+| **Local & macOS (`6`)** | `contacts_lookup` (`~/.config/chamfer/contacts.toml`), `local_notes_search`, `local_notes_save`, `macos_calendar_list_events`, `macos_reminders_list`, `macos_reminder_create` | `read_only` (`4`), `local_write` (`2`) |
+
+### Persistent Configuration (`~/.config/chamfer/agent.toml`)
+
+Edit live from the macOS app's **Settings** tab or via `chamfer-agentd config show|init|set-model`:
+
+```toml
+model = "vllm/chamfer-assistant-30b-k64-v1"
+bind = "127.0.0.1:7878"
+demo_mode = false
+offline = false
+auto_start_mlx = true
+speculative_mode = "suffix"
+require_approval_for_local_write = false
+denied_tools = []
+# Optional: enables 1-click "Sign in with Google (OAuth PKCE)" in the Connectors tab
+# gmail_oauth_client_id = "YOUR_DESKTOP_CLIENT_ID.apps.googleusercontent.com"
+```
+
+### Connecting Real Gmail & Slack (macOS Keychain or Google OAuth PKCE)
+
+Chamfer Agent **never stores OAuth or bot tokens in plaintext config files**. Either click **"Sign in with Google (OAuth PKCE)"** in the **Connectors** tab (using a Google Desktop OAuth Client ID configured in **Settings**), paste tokens into **Connectors**, or save via CLI:
 
 ```bash
 # Save a Gmail OAuth2 access token (scopes: gmail.readonly, gmail.compose, gmail.send)
@@ -176,6 +200,9 @@ All user memory lives locally in `~/.chamfer/agent/memory.sqlite` (SQLite WAL + 
 | Endpoint | Method | Purpose |
 | :--- | :---: | :--- |
 | `/v1/health` | `GET` | Daemon status, active model, connector/tool counts, pending approvals, and Dream stats |
+| `/v1/config` | `GET` / `PUT` | Read or hot-update persistent `~/.config/chamfer/agent.toml` (model, demo/offline, policy, OAuth client ID) |
+| `/v1/mcp/add` | `POST` | Connect and persist a Seatbelt-confined MCP stdio server |
+| `/v1/oauth/gmail/start` | `POST` | Start local loopback Google OAuth2 PKCE sign-in (returns `auth_url`; callback at `/v1/oauth/gmail/callback`) |
 | `/v1/events` | `GET` | Live Server-Sent Events stream (`goal_updated`, `tool_executed`, `approval_required`, `approval_decided`, `dream_completed`) |
 | `/v1/goals` | `GET` / `POST` | List goal history or execute a new personal goal (`{"prompt": "..."}`) |
 | `/v1/goals/{id}` | `GET` | Fetch full goal record including steps and source citations |

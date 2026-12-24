@@ -1,11 +1,14 @@
+pub mod config;
+pub mod ffi;
 pub mod orchestrator;
 pub mod server;
 
+pub use config::AgentConfig;
 pub use orchestrator::{
     AgentEvent, AgentOrchestrator, DEFAULT_ASSISTANT_MODEL, build_agent_system_prompt,
     parse_qwen_tool_calls,
 };
-pub use server::{AppState, build_router};
+pub use server::{AppState, build_router, build_runtime_state};
 
 #[cfg(test)]
 mod tests {
@@ -148,10 +151,7 @@ mod tests {
             .with_orpo_export_path(dir.path().join("orpo.jsonl")),
         );
 
-        let router = build_router(AppState {
-            agent,
-            connectors_dir: dir.path().join("connectors"),
-        });
+        let router = build_router(AppState::for_testing(agent, dir.path().to_path_buf()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -262,5 +262,44 @@ mod tests {
             .await
             .unwrap();
         assert!(!audit["audit"].as_array().unwrap().is_empty());
+
+        // 6. Persistent agent.toml Config GET/PUT + Gmail OAuth PKCE start URL
+        let cfg_get: serde_json::Value = client
+            .get(format!("{base}/v1/config"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cfg_get["config"]["model"], DEFAULT_ASSISTANT_MODEL);
+
+        let mut updated_cfg = cfg_get["config"].clone();
+        updated_cfg["require_approval_for_local_write"] = json!(true);
+        updated_cfg["gmail_oauth_client_id"] = json!("demo-client-123.apps.googleusercontent.com");
+        let cfg_put: serde_json::Value = client
+            .put(format!("{base}/v1/config"))
+            .json(&updated_cfg)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cfg_put["status"], "saved");
+        assert!(dir.path().join("agent.toml").is_file());
+
+        let oauth: serde_json::Value = client
+            .post(format!("{base}/v1/oauth/gmail/start"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let auth_url = oauth["auth_url"].as_str().unwrap();
+        assert!(auth_url.contains("accounts.google.com/o/oauth2/v2/auth"));
+        assert!(auth_url.contains("code_challenge_method=S256"));
     }
 }

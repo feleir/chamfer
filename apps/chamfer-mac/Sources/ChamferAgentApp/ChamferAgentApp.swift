@@ -1,19 +1,39 @@
+import AppKit
 import SwiftUI
 import ChamferAgentCore
+import CChamferAgentd
+
+final class ChamferAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationWillTerminate(_ notification: Notification) {
+        chamfer_agentd_stop_embedded()
+    }
+}
 
 @main
 struct ChamferAgentApp: App {
-    private let appState = AgentAppState()
+    @NSApplicationDelegateAdaptor(ChamferAppDelegate.self) private var appDelegate
+    private let appState: AgentAppState
+
+    init() {
+        let state = AgentAppState()
+        var boundPort: UInt16 = 7878
+        let rc = chamfer_agentd_start_embedded(nil, &boundPort)
+        if rc == 0 {
+            state.daemonURLString = "http://127.0.0.1:\(boundPort)"
+            state.statusMessage = "Embedded Chamfer engine ready on 127.0.0.1:\(boundPort)"
+        }
+        self.appState = state
+    }
 
     var body: some Scene {
         WindowGroup("Chamfer Agent") {
             MainContentView(state: appState)
-                .frame(minWidth: 960, minHeight: 660)
+                .frame(minWidth: 980, minHeight: 680)
                 .task {
                     appState.start()
                 }
         }
-        .defaultSize(width: 1120, height: 740)
+        .defaultSize(width: 1140, height: 760)
 
         MenuBarExtra {
             MenuBarQuickView(state: appState)
@@ -61,7 +81,7 @@ struct MainContentView: View {
                         Circle()
                             .fill(state.isConnected ? Color.green : Color.red)
                             .frame(width: 8, height: 8)
-                        Text(state.isConnected ? "Daemon Connected" : "Daemon Offline")
+                        Text(state.isConnected ? "Embedded Engine Ready" : "Starting Engine...")
                             .font(.caption.weight(.semibold))
                         Spacer()
                         Button {
@@ -70,7 +90,7 @@ struct MainContentView: View {
                             Image(systemName: "arrow.clockwise")
                         }
                         .buttonStyle(.borderless)
-                        .help("Refresh daemon state")
+                        .help("Refresh engine state")
                     }
                     if let h = state.health {
                         Text(h.model)
@@ -128,6 +148,8 @@ struct MainContentView: View {
                         MemoryDreamView(state: state)
                     case .audit:
                         AuditLogView(state: state)
+                    case .settings:
+                        SettingsView(state: state)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -148,7 +170,7 @@ struct MenuBarQuickView: View {
                 Circle()
                     .fill(state.isConnected ? Color.green : Color.red)
                     .frame(width: 8, height: 8)
-                Text(state.isConnected ? "Local" : "Offline")
+                Text(state.isConnected ? "Local" : "Starting")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -194,6 +216,7 @@ struct MenuBarQuickView: View {
                 }
                 Spacer()
                 Button("Quit") {
+                    chamfer_agentd_stop_embedded()
                     NSApp.terminate(nil)
                 }
             }

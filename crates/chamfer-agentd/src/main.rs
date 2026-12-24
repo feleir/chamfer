@@ -1,15 +1,11 @@
-use anyhow::{Context, Result};
-use chamfer_agentd::{AgentOrchestrator, AppState, DEFAULT_ASSISTANT_MODEL, build_router};
-use chamfer_llm::{PricingRegistry, ProviderRouter, VllmMlxManager, probe_hardware};
+use anyhow::Result;
+use chamfer_agentd::{AgentConfig, build_router, build_runtime_state};
+use chamfer_llm::{PricingRegistry, VllmMlxManager, probe_hardware};
 use chamfer_memory::AgentMemoryStore;
-use chamfer_policy::PolicyEngine;
-use chamfer_tools::{
-    GmailConnector, LocalWorkspaceConnector, SlackConnector, ToolRegistry, write_secret,
-};
+use chamfer_tools::write_secret;
 use clap::{Parser, Subcommand};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -19,11 +15,15 @@ use tracing_subscriber::EnvFilter;
     about = "Chamfer Agent — Local-First macOS Personal Assistant Daemon & CLI"
 )]
 struct Cli {
-    /// Model spec (default: `vllm/chamfer-assistant-30b-k64-v1` — auto-downloads from Hugging Face)
-    #[arg(long, global = true, default_value = DEFAULT_ASSISTANT_MODEL)]
-    model: String,
+    /// Custom `agent.toml` config path (default: `~/.config/chamfer/agent.toml`)
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
 
-    /// Force local sandbox demo mode for Gmail & Slack (no tokens required)
+    /// Override assistant model spec (default from `agent.toml`: `vllm/chamfer-assistant-30b-k64-v1`)
+    #[arg(long, global = true)]
+    model: Option<String>,
+
+    /// Force local sandbox demo mode for Gmail, Slack & Calendar/Reminders
     #[arg(long, global = true)]
     demo: bool,
 
@@ -41,24 +41,31 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Start the local HTTP + SSE daemon for the Chamfer macOS app
+    /// Start the local loopback HTTP + SSE daemon for the native macOS SwiftUI app
     Serve {
-        #[arg(long, default_value = "127.0.0.1:7878")]
-        bind: SocketAddr,
-        /// Auto-launch the local Apple Silicon MLX speculative server if not already running
+        /// Loopback bind address (defaults to `agent.toml` bind `127.0.0.1:7878`)
+        #[arg(long)]
+        bind: Option<SocketAddr>,
+        /// Automatically start `vllm-mlx` with the assistant model if not already serving
         #[arg(long)]
         auto_start_mlx: bool,
     },
-    /// Execute a single personal-assistant goal from the terminal
+    /// Execute a single personal-assistant goal from the CLI and print JSON output
     Ask {
+        /// Goal prompt (e.g., "Check CloudHost invoice in Gmail and Slack #finance-ops")
         prompt: String,
     },
-    /// Inspect and configure connectors (Gmail, Slack, MCP, declarative TOML)
+    /// Inspect or modify persistent `~/.config/chamfer/agent.toml`
+    Config {
+        #[command(subcommand)]
+        action: ConfigCmd,
+    },
+    /// Manage connectors and macOS Keychain credentials
     Connectors {
         #[command(subcommand)]
         action: ConnectorCmd,
     },
-    /// Inspect, add, or delete persistent semantic user memories
+    /// Inspect, add, or delete entries in the local Memory Vault
     Memory {
         #[command(subcommand)]
         action: MemoryCmd,
@@ -68,17 +75,24 @@ enum Commands {
         #[command(subcommand)]
         action: DreamCmd,
     },
-    /// Check hardware, local MLX server, connectors, and memory vault health
+    /// Print hardware, assistant model, config, connector, and memory diagnostics
     Doctor,
+}
+
+#[derive(Subcommand)]
+enum ConfigCmd {
+    Show,
+    Init,
+    SetModel { model: String },
 }
 
 #[derive(Subcommand)]
 enum ConnectorCmd {
     List,
-    /// Save an OAuth/Bot token securely into macOS Keychain (never plaintext)
     SetSecret {
-        /// Keychain service name (e.g. `chamfer.gmail.token` or `chamfer.slack.token`)
+        /// Keychain service name (e.g., `chamfer.gmail.token` or `chamfer.slack.token`)
         service: String,
+        /// OAuth / Bot token stored directly in OS Keychain (never written to plaintext config)
         token: String,
     },
 }
@@ -90,6 +104,7 @@ enum MemoryCmd {
         domain: Option<String>,
     },
     Add {
+        #[arg(long, default_value = "general")]
         domain: String,
         fact: String,
     },
@@ -104,47 +119,19 @@ enum DreamCmd {
     Stats,
 }
 
-fn default_connectors_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(home).join(".config/chamfer/connectors")
-}
-
-fn default_notes_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(home).join(".chamfer/agent/notes")
-}
-
-fn build_orchestrator(cli: &Cli) -> Result<(Arc<AgentOrchestrator>, PathBuf)> {
-    let db_path = cli
-        .memory_db
-        .clone()
-        .unwrap_or_else(AgentMemoryStore::default_path);
-    let memory = AgentMemoryStore::open(db_path)?;
-
-    let tools = ToolRegistry::new();
-    tools.register(Arc::new(GmailConnector::new(cli.demo)));
-    tools.register(Arc::new(SlackConnector::new(cli.demo)));
-    tools.register(Arc::new(LocalWorkspaceConnector::new(default_notes_dir())));
-    let conn_dir = default_connectors_dir();
-    let loaded = tools.load_declarative_dir(&conn_dir);
-    if !loaded.is_empty() {
-        tracing::info!("Loaded declarative TOML connectors: {:?}", loaded);
+fn load_effective_config(cli: &Cli) -> (AgentConfig, PathBuf) {
+    let cfg_path = cli.config.clone().unwrap_or_else(AgentConfig::default_path);
+    let mut cfg = AgentConfig::load_or_default(&cfg_path);
+    if let Some(ref m) = cli.model {
+        cfg.model = m.clone();
     }
-
-    let pricing = PricingRegistry::load_builtin()?;
-    let router = ProviderRouter::new(pricing, None).with_offline(cli.offline);
-    let llm = router
-        .resolve(&cli.model)
-        .with_context(|| format!("failed to resolve LLM provider for `{}`", cli.model))?;
-
-    let agent = Arc::new(AgentOrchestrator::new(
-        &cli.model,
-        llm,
-        tools,
-        memory,
-        PolicyEngine::default(),
-    ));
-    Ok((agent, conn_dir))
+    if cli.demo {
+        cfg.demo_mode = true;
+    }
+    if cli.offline {
+        cfg.offline = true;
+    }
+    (cfg, cfg_path)
 }
 
 #[tokio::main]
@@ -154,13 +141,16 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let (cfg, cfg_path) = load_effective_config(&cli);
+
     match &cli.command {
         Commands::Serve {
             bind,
             auto_start_mlx,
         } => {
-            if *auto_start_mlx && cli.model.starts_with("vllm/") {
-                let (_, model_id) = PricingRegistry::split_model_spec(&cli.model);
+            let should_auto_mlx = *auto_start_mlx || cfg.auto_start_mlx;
+            if should_auto_mlx && cfg.model.starts_with("vllm/") {
+                let (_, model_id) = PricingRegistry::split_model_spec(&cfg.model);
                 let pricing = PricingRegistry::load_builtin()?;
                 let mgr = VllmMlxManager::default();
                 let st = mgr.status().await;
@@ -173,29 +163,51 @@ async fn main() -> Result<()> {
                         .await;
                 }
             }
-            let (agent, conn_dir) = build_orchestrator(&cli)?;
-            let app = build_router(AppState {
-                agent,
-                connectors_dir: conn_dir,
-            });
-            let listener = tokio::net::TcpListener::bind(bind).await?;
+            let bind_addr: SocketAddr = bind
+                .or_else(|| cfg.bind.parse().ok())
+                .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 7878)));
+            let model_display = cfg.model.clone();
+            let demo_display = cfg.demo_mode;
+            let state = build_runtime_state(cfg, cfg_path, cli.memory_db.clone()).await?;
+            let app = build_router(state);
+            let listener = tokio::net::TcpListener::bind(bind_addr).await?;
             println!(
-                "[chamfer-agentd] Listening on http://{bind} (model={}, demo={})",
-                cli.model, cli.demo
+                "[chamfer-agentd] Listening on http://{bind_addr} (model={model_display}, demo={demo_display})"
             );
             axum::serve(listener, app).await?;
         }
         Commands::Ask { prompt } => {
-            let (agent, _) = build_orchestrator(&cli)?;
-            let goal = agent.run_goal(prompt.clone()).await?;
+            let state = build_runtime_state(cfg, cfg_path, cli.memory_db.clone()).await?;
+            let goal = state.agent.run_goal(prompt.clone()).await?;
             println!("{}", serde_json::to_string_pretty(&goal)?);
         }
-        Commands::Connectors { action } => match action {
-            ConnectorCmd::List => {
-                let (agent, _) = build_orchestrator(&cli)?;
+        Commands::Config { action } => match action {
+            ConfigCmd::Show => {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&agent.tools.list_connectors())?
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "config_path": cfg_path.display().to_string(),
+                        "config": cfg
+                    }))?
+                );
+            }
+            ConfigCmd::Init => {
+                cfg.save(&cfg_path)?;
+                println!("Wrote {}", cfg_path.display());
+            }
+            ConfigCmd::SetModel { model } => {
+                let mut updated = cfg.clone();
+                updated.model = model.clone();
+                updated.save(&cfg_path)?;
+                println!("Updated model to `{model}` in {}", cfg_path.display());
+            }
+        },
+        Commands::Connectors { action } => match action {
+            ConnectorCmd::List => {
+                let state = build_runtime_state(cfg, cfg_path, cli.memory_db.clone()).await?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&state.agent.tools.list_connectors())?
                 );
             }
             ConnectorCmd::SetSecret { service, token } => {
@@ -227,30 +239,31 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Dream { action } => {
-            let (agent, _) = build_orchestrator(&cli)?;
+            let state = build_runtime_state(cfg, cfg_path, cli.memory_db.clone()).await?;
             match action {
                 DreamCmd::Run => {
-                    let rec = agent.run_dream_pass()?;
+                    let rec = state.agent.run_dream_pass()?;
                     println!("{}", serde_json::to_string_pretty(&rec)?);
                 }
                 DreamCmd::Stats => {
-                    let st = agent.memory.dream_stats()?;
+                    let st = state.agent.memory.dream_stats()?;
                     println!("{}", serde_json::to_string_pretty(&st)?);
                 }
             }
         }
         Commands::Doctor => {
             let hw = probe_hardware();
-            let (agent, conn_dir) = build_orchestrator(&cli)?;
-            let dream = agent.memory.dream_stats()?;
+            let state = build_runtime_state(cfg.clone(), cfg_path.clone(), cli.memory_db.clone()).await?;
+            let dream = state.agent.memory.dream_stats()?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "hardware": hw,
-                    "assistant_model": cli.model,
-                    "connectors_dir": conn_dir.display().to_string(),
-                    "connectors": agent.tools.list_connectors(),
-                    "tool_count": agent.tools.all_tools().len(),
+                    "config_path": cfg_path.display().to_string(),
+                    "config": cfg,
+                    "connectors_dir": state.connectors_dir.display().to_string(),
+                    "connectors": state.agent.tools.list_connectors(),
+                    "tool_count": state.agent.tools.all_tools().len(),
                     "dream_stats": dream,
                 }))?
             );

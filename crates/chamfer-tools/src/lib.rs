@@ -178,12 +178,21 @@ impl ToolRegistry {
                     }
                 }
                 // Slight domain-synonym boosts for core personal-assistant terms
-                if (q_low.contains("email") || q_low.contains("mail") || q_low.contains("inbox") || q_low.contains("draft"))
+                if (q_low.contains("email")
+                    || q_low.contains("mail")
+                    || q_low.contains("inbox")
+                    || q_low.contains("draft")
+                    || q_low.contains("archive")
+                    || q_low.contains("reply"))
                     && t.connector_id == "gmail"
                 {
                     score += 2.5;
                 }
-                if (q_low.contains("slack") || q_low.contains("channel") || q_low.contains('#'))
+                if (q_low.contains("slack")
+                    || q_low.contains("channel")
+                    || q_low.contains("thread")
+                    || q_low.contains("dm")
+                    || q_low.contains('#'))
                     && t.connector_id == "slack"
                 {
                     score += 2.5;
@@ -192,6 +201,16 @@ impl ToolRegistry {
                     && t.name == "contacts_lookup"
                 {
                     score += 2.5;
+                }
+                if (q_low.contains("calendar") || q_low.contains("meeting") || q_low.contains("schedule") || q_low.contains("event"))
+                    && t.name.contains("calendar")
+                {
+                    score += 3.0;
+                }
+                if (q_low.contains("reminder") || q_low.contains("todo") || q_low.contains("remind"))
+                    && t.name.contains("reminder")
+                {
+                    score += 3.0;
                 }
                 (score, t)
             })
@@ -275,6 +294,31 @@ mod tests {
             .unwrap();
         assert!(s.content.contains("INV-88412"));
         assert!(s.external_untrusted);
+
+        // Verify expanded Gmail, Slack & macOS Calendar/Reminders tools
+        assert_eq!(reg.all_tools().len(), 20);
+        let users = reg.execute("slack_list_users", &json!({})).await.unwrap();
+        assert!(users.content.contains("U01ELENA"));
+        let dm = reg
+            .execute("slack_send_dm", &json!({"user": "@elena", "text": "Confirmed"}))
+            .await
+            .unwrap();
+        assert!(dm.content.contains("dm_to"));
+        let arch = reg
+            .execute("gmail_archive", &json!({"message_id": "msg_103"}))
+            .await
+            .unwrap();
+        assert!(arch.content.contains("archived"));
+        let cal = reg
+            .execute("macos_calendar_list_events", &json!({"days_ahead": 2}))
+            .await
+            .unwrap();
+        assert!(cal.content.contains("Q4 Launch Readiness Sync"));
+        let rem = reg
+            .execute("macos_reminder_create", &json!({"title": "Check CI", "list": "Work"}))
+            .await
+            .unwrap();
+        assert!(rem.content.contains("Check CI"));
     }
 
     #[tokio::test]

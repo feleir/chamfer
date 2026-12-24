@@ -434,3 +434,113 @@ public struct AgentEventEnvelope: Codable, Equatable, Sendable {
         return try? JSONDecoder().decode(AgentEventEnvelope.self, from: data)
     }
 }
+
+// MARK: - Persistent Configuration (`~/.config/chamfer/agent.toml`) & OAuth
+
+public struct McpServerConfig: Codable, Equatable, Identifiable, Sendable {
+    public var id: String
+    public var displayName: String
+    public var command: String
+    public var args: [String]
+    public var allowNetwork: Bool
+    public var defaultRisk: String?
+    public var externalUntrusted: Bool
+
+    public init(
+        id: String,
+        displayName: String,
+        command: String,
+        args: [String] = [],
+        allowNetwork: Bool = false,
+        defaultRisk: String? = nil,
+        externalUntrusted: Bool = true
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.command = command
+        self.args = args
+        self.allowNetwork = allowNetwork
+        self.defaultRisk = defaultRisk
+        self.externalUntrusted = externalUntrusted
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, command, args
+        case displayName = "display_name"
+        case allowNetwork = "allow_network"
+        case defaultRisk = "default_risk"
+        case externalUntrusted = "external_untrusted"
+    }
+}
+
+public struct AgentConfigModel: Codable, Equatable, Sendable {
+    public var model: String
+    public var bind: String
+    public var demoMode: Bool
+    public var offline: Bool
+    public var autoStartMlx: Bool
+    public var speculativeMode: String
+    public var requireApprovalForLocalWrite: Bool
+    public var deniedTools: [String]
+    public var gmailOauthClientId: String?
+    public var mcpServers: [McpServerConfig]
+
+    public init(
+        model: String = "vllm/chamfer-assistant-30b-k64-v1",
+        bind: String = "127.0.0.1:7878",
+        demoMode: Bool = false,
+        offline: Bool = false,
+        autoStartMlx: Bool = true,
+        speculativeMode: String = "suffix",
+        requireApprovalForLocalWrite: Bool = false,
+        deniedTools: [String] = [],
+        gmailOauthClientId: String? = nil,
+        mcpServers: [McpServerConfig] = []
+    ) {
+        self.model = model
+        self.bind = bind
+        self.demoMode = demoMode
+        self.offline = offline
+        self.autoStartMlx = autoStartMlx
+        self.speculativeMode = speculativeMode
+        self.requireApprovalForLocalWrite = requireApprovalForLocalWrite
+        self.deniedTools = deniedTools
+        self.gmailOauthClientId = gmailOauthClientId
+        self.mcpServers = mcpServers
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case model, bind, offline
+        case demoMode = "demo_mode"
+        case autoStartMlx = "auto_start_mlx"
+        case speculativeMode = "speculative_mode"
+        case requireApprovalForLocalWrite = "require_approval_for_local_write"
+        case deniedTools = "denied_tools"
+        case gmailOauthClientId = "gmail_oauth_client_id"
+        case mcpServers = "mcp_servers"
+    }
+}
+
+public struct ConfigEnvelope: Codable, Sendable {
+    public let config: AgentConfigModel
+    public let configPath: String
+    public let recommendedModels: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case config
+        case configPath = "config_path"
+        case recommendedModels = "recommended_models"
+    }
+}
+
+public struct OAuthStartResponse: Codable, Sendable {
+    public let authUrl: String
+    public let state: String
+    public let redirectUri: String
+
+    enum CodingKeys: String, CodingKey {
+        case state
+        case authUrl = "auth_url"
+        case redirectUri = "redirect_uri"
+    }
+}

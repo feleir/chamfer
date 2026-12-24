@@ -8,6 +8,7 @@ public enum AppTab: String, CaseIterable, Identifiable, Sendable {
     case connectors = "Connectors"
     case memory = "Memory & Dream"
     case audit = "Audit Log"
+    case settings = "Settings"
 
     public var id: String { rawValue }
 
@@ -18,6 +19,7 @@ public enum AppTab: String, CaseIterable, Identifiable, Sendable {
         case .connectors: return "cable.connector"
         case .memory: return "brain.head.profile"
         case .audit: return "list.bullet.rectangle.portrait"
+        case .settings: return "gearshape"
         }
     }
 }
@@ -80,6 +82,26 @@ public final class AgentAppState {
     """
     public var newMemoryDomain: String = "email"
     public var newMemoryFactText: String = ""
+
+    // Settings & MCP configuration state (`~/.config/chamfer/agent.toml`)
+    public var config: AgentConfigModel = AgentConfigModel()
+    public var configPath: String = "~/.config/chamfer/agent.toml"
+    public var recommendedModels: [String] = [
+        "vllm/chamfer-assistant-30b-k64-v1",
+        "vllm/chamfer-qwen3-coder-30b-k64-v1",
+        "vllm/chamfer-qwen2.5-coder-14b-v2",
+        "vllm/chamfer-qwen3.5-4b-reasoner-v1",
+        "ollama/qwen3.5:9b",
+        "gemini/gemini-flash-latest"
+    ]
+    public var deniedToolsInput: String = ""
+    public var gmailClientIdInput: String = ""
+    public var mcpIdInput: String = ""
+    public var mcpDisplayNameInput: String = ""
+    public var mcpCommandInput: String = ""
+    public var mcpArgsInput: String = ""
+    public var mcpAllowNetwork: Bool = false
+    public var isSavingConfig: Bool = false
 
     private var sseTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
@@ -168,6 +190,7 @@ public final class AgentAppState {
             async let c = client.listConnectors()
             async let m = client.listMemory()
             async let au = client.listAudit()
+            async let cfg = client.getConfig()
 
             goals = try await g
             approvals = try await a
@@ -178,6 +201,14 @@ public final class AgentAppState {
             facts = memResp.facts
             episodes = memResp.episodes
             auditEntries = try await au
+            let cfgEnv = try await cfg
+            config = cfgEnv.config
+            configPath = cfgEnv.configPath
+            if let recs = cfgEnv.recommendedModels, !recs.isEmpty {
+                recommendedModels = recs
+            }
+            deniedToolsInput = cfgEnv.config.deniedTools.joined(separator: ", ")
+            gmailClientIdInput = cfgEnv.config.gmailOauthClientId ?? ""
         } catch {
             isConnected = false
             errorMessage = "Daemon unreachable at \(daemonURLString). Launch `chamfer-agentd serve`."
@@ -276,6 +307,71 @@ public final class AgentAppState {
             await refreshAll()
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    public func saveConfig() async {
+        isSavingConfig = true
+        errorMessage = nil
+        defer { isSavingConfig = false }
+        var updated = config
+        updated.deniedTools = deniedToolsInput
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let cleanCid = gmailClientIdInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.gmailOauthClientId = cleanCid.isEmpty ? nil : cleanCid
+        do {
+            let env = try await client.updateConfig(updated)
+            config = env.config
+            configPath = env.configPath
+            statusMessage = "Saved configuration to \(env.configPath)."
+            await refreshAll()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func addMcpServer() async {
+        let id = mcpIdInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cmd = mcpCommandInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, !cmd.isEmpty else { return }
+        let name = mcpDisplayNameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let args = mcpArgsInput
+            .split(separator: " ")
+            .map(String.init)
+            .filter { !$0.isEmpty }
+        let cfg = McpServerConfig(
+            id: id,
+            displayName: name.isEmpty ? id : name,
+            command: cmd,
+            args: args,
+            allowNetwork: mcpAllowNetwork
+        )
+        errorMessage = nil
+        do {
+            try await client.addMcpServer(cfg)
+            mcpIdInput = ""
+            mcpDisplayNameInput = ""
+            mcpCommandInput = ""
+            mcpArgsInput = ""
+            statusMessage = "Connected Seatbelt-confined MCP server `\(id)`."
+            await refreshAll()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func beginGmailOAuth() async -> URL? {
+        errorMessage = nil
+        do {
+            let cleanCid = gmailClientIdInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resp = try await client.startGmailOAuth(clientId: cleanCid.isEmpty ? nil : cleanCid)
+            statusMessage = "Opened Google Sign-In in browser — callback listening on \(resp.redirectUri)"
+            return URL(string: resp.authUrl)
+        } catch {
+            errorMessage = error.localizedDescription
+            return nil
         }
     }
 }

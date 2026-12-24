@@ -12,13 +12,26 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "CChamferAgentd",
+            path: "Sources/CChamferAgentd",
+            publicHeadersPath: "include"
+        ),
+        .target(
             name: "ChamferAgentCore",
             path: "Sources/ChamferAgentCore"
         ),
         .executableTarget(
             name: "ChamferAgentApp",
-            dependencies: ["ChamferAgentCore"],
-            path: "Sources/ChamferAgentApp"
+            dependencies: ["ChamferAgentCore", "CChamferAgentd"],
+            path: "Sources/ChamferAgentApp",
+            linkerSettings: [
+                .unsafeFlags(["-L../../target/release", "-lchamfer_agentd"]),
+                .linkedFramework("Security"),
+                .linkedFramework("SystemConfiguration"),
+                .linkedFramework("CoreFoundation"),
+                .linkedLibrary("iconv"),
+                .linkedLibrary("z")
+            ]
         ),
         .testTarget(
             name: "ChamferAgentCoreTests",

@@ -5,6 +5,8 @@ use async_trait::async_trait;
 use chamfer_policy::RiskTier;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const GMAIL_KEYCHAIN_SERVICE: &str = "chamfer.gmail.token";
@@ -23,6 +25,7 @@ pub struct DemoEmail {
 #[derive(Debug, Default)]
 struct DemoMailbox {
     messages: Vec<DemoEmail>,
+    archived_ids: HashSet<String>,
     drafts: Vec<Value>,
     sent: Vec<Value>,
 }
@@ -30,7 +33,7 @@ struct DemoMailbox {
 /// Gmail connector supporting real Gmail REST API v1 (with macOS Keychain / env OAuth bearer token)
 /// and an automatic deterministic local sandbox mode when no token is configured or `demo_mode = true`.
 pub struct GmailConnector {
-    demo_mode: bool,
+    demo_mode: Arc<AtomicBool>,
     base_url: String,
     client: reqwest::Client,
     demo: Arc<Mutex<DemoMailbox>>,
@@ -43,7 +46,7 @@ impl GmailConnector {
             ..Default::default()
         };
         Self {
-            demo_mode: force_demo,
+            demo_mode: Arc::new(AtomicBool::new(force_demo)),
             base_url: "https://gmail.googleapis.com/gmail/v1/users/me".into(),
             client: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(20))
@@ -51,6 +54,10 @@ impl GmailConnector {
                 .expect("reqwest client"),
             demo: Arc::new(Mutex::new(mb)),
         }
+    }
+
+    pub fn set_demo_mode(&self, demo: bool) {
+        self.demo_mode.store(demo, Ordering::Relaxed);
     }
 
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
@@ -68,7 +75,7 @@ impl GmailConnector {
     }
 
     fn live_token(&self) -> Option<String> {
-        if self.demo_mode {
+        if self.demo_mode.load(Ordering::Relaxed) {
             return None;
         }
         read_secret(Some(GMAIL_ENV_VAR), GMAIL_KEYCHAIN_SERVICE)
@@ -118,7 +125,7 @@ impl ToolExecutor for GmailConnector {
             kind: "builtin_gmail".into(),
             configured: has_live,
             demo_mode: !has_live,
-            tool_count: 4,
+            tool_count: 7,
             keychain_service: Some(GMAIL_KEYCHAIN_SERVICE.into()),
             allowed_hosts: vec!["gmail.googleapis.com".into()],
         }
@@ -156,6 +163,19 @@ impl ToolExecutor for GmailConnector {
                 }),
             },
             ToolSpec {
+                name: "gmail_list_drafts".into(),
+                connector_id: "gmail".into(),
+                description: "List existing Gmail drafts (read_only).".into(),
+                risk_tier: RiskTier::ReadOnly,
+                external_untrusted: false,
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "max_results": { "type": "integer", "description": "Maximum drafts to return (default 10)" }
+                    }
+                }),
+            },
+            ToolSpec {
                 name: "gmail_create_draft".into(),
                 connector_id: "gmail".into(),
                 description: "Create a Gmail draft without sending (local_write).".into(),
@@ -172,9 +192,23 @@ impl ToolExecutor for GmailConnector {
                 }),
             },
             ToolSpec {
+                name: "gmail_archive".into(),
+                connector_id: "gmail".into(),
+                description: "Archive a Gmail message by removing it from INBOX (local_write).".into(),
+                risk_tier: RiskTier::LocalWrite,
+                external_untrusted: false,
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "message_id": { "type": "string", "description": "Gmail message ID to archive" }
+                    },
+                    "required": ["message_id"]
+                }),
+            },
+            ToolSpec {
                 name: "gmail_send".into(),
                 connector_id: "gmail".into(),
-                description: "Send an email immediately via Gmail (external_write — ALWAYS staged for user approval).".into(),
+                description: "Send a new email immediately via Gmail (external_write — ALWAYS staged for user approval).".into(),
                 risk_tier: RiskTier::ExternalWrite,
                 external_untrusted: false,
                 parameters: json!({
@@ -185,6 +219,24 @@ impl ToolExecutor for GmailConnector {
                         "body": { "type": "string" }
                     },
                     "required": ["to", "subject", "body"]
+                }),
+            },
+            ToolSpec {
+                name: "gmail_reply_thread".into(),
+                connector_id: "gmail".into(),
+                description: "Reply directly to an existing Gmail thread/message (external_write — ALWAYS staged for user approval).".into(),
+                risk_tier: RiskTier::ExternalWrite,
+                external_untrusted: false,
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "message_id": { "type": "string", "description": "Original Gmail message ID being replied to" },
+                        "thread_id": { "type": "string", "description": "Optional Gmail thread ID (defaults to message_id)" },
+                        "to": { "type": "string", "description": "Recipient email address" },
+                        "subject": { "type": "string", "description": "Reply subject (Re: ...)" },
+                        "body": { "type": "string", "description": "Reply body text" }
+                    },
+                    "required": ["message_id", "to", "body"]
                 }),
             },
         ]
@@ -211,13 +263,17 @@ impl GmailConnector {
                     .collect();
                 let mut hits = Vec::new();
                 for m in &mb.messages {
+                    if mb.archived_ids.contains(&m.id) && !q.contains("archive") {
+                        continue;
+                    }
                     let hay = format!("{} {} {} {}", m.from, m.subject, m.body, m.date).to_ascii_lowercase();
                     if terms.is_empty() || terms.iter().any(|t| hay.contains(t)) {
                         hits.push(json!({
                             "id": m.id,
                             "from": m.from,
                             "subject": m.subject,
-                            "date": m.date
+                            "date": m.date,
+                            "archived": mb.archived_ids.contains(&m.id)
                         }));
                     }
                     if hits.len() >= max_r {
@@ -255,6 +311,16 @@ impl GmailConnector {
                     citation_label: Some(format!("Gmail: {} ({})", m.subject, m.from)),
                 })
             }
+            "gmail_list_drafts" => {
+                let max_r = args.get("max_results").and_then(Value::as_u64).unwrap_or(10) as usize;
+                let drafts: Vec<_> = mb.drafts.iter().rev().take(max_r).cloned().collect();
+                Ok(ToolExecutionResult {
+                    source_tag: "gmail:drafts".into(),
+                    content: serde_json::to_string_pretty(&drafts)?,
+                    external_untrusted: false,
+                    citation_label: Some(format!("Gmail drafts ({})", drafts.len())),
+                })
+            }
             "gmail_create_draft" => {
                 let id = format!("draft_{}", mb.drafts.len() + 1);
                 let rec = json!({
@@ -272,13 +338,43 @@ impl GmailConnector {
                     citation_label: Some(format!("Gmail Draft {id}")),
                 })
             }
-            "gmail_send" => {
+            "gmail_archive" => {
+                let mid = args
+                    .get("message_id")
+                    .and_then(Value::as_str)
+                    .context("missing message_id")?;
+                mb.archived_ids.insert(mid.to_string());
+                Ok(ToolExecutionResult {
+                    source_tag: format!("gmail:archive:{mid}"),
+                    content: json!({"archived": true, "message_id": mid, "mode": "demo"}).to_string(),
+                    external_untrusted: false,
+                    citation_label: Some(format!("Archived Gmail {mid}")),
+                })
+            }
+            "gmail_send" | "gmail_reply_thread" => {
                 let id = format!("sent_{}", mb.sent.len() + 1);
+                let reply_to = args.get("message_id").and_then(Value::as_str);
+                let thread_id = args
+                    .get("thread_id")
+                    .and_then(Value::as_str)
+                    .or(reply_to);
+                let subject = args
+                    .get("subject")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        reply_to
+                            .and_then(|mid| mb.messages.iter().find(|m| m.id == mid))
+                            .map(|m| format!("Re: {}", m.subject))
+                            .unwrap_or_default()
+                    });
                 let rec = json!({
                     "sent_id": id,
                     "status": "sent",
+                    "thread_id": thread_id,
+                    "in_reply_to": reply_to,
                     "to": args.get("to").and_then(Value::as_str).unwrap_or(""),
-                    "subject": args.get("subject").and_then(Value::as_str).unwrap_or(""),
+                    "subject": subject,
                     "body": args.get("body").and_then(Value::as_str).unwrap_or(""),
                     "mode": "demo"
                 });
@@ -347,18 +443,75 @@ impl GmailConnector {
                     citation_label: Some(format!("Gmail message {mid}")),
                 })
             }
-            "gmail_create_draft" | "gmail_send" => {
+            "gmail_list_drafts" => {
+                let max_r = args.get("max_results").and_then(Value::as_u64).unwrap_or(10);
+                let resp = self
+                    .client
+                    .get(format!("{}/drafts", self.base_url))
+                    .bearer_auth(token)
+                    .query(&[("maxResults", max_r.to_string())])
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    bail!("Gmail API list_drafts failed ({status}): {body}");
+                }
+                Ok(ToolExecutionResult {
+                    source_tag: "gmail:drafts".into(),
+                    content: body,
+                    external_untrusted: false,
+                    citation_label: Some("Gmail live drafts".into()),
+                })
+            }
+            "gmail_archive" => {
+                let mid = args
+                    .get("message_id")
+                    .and_then(Value::as_str)
+                    .context("missing message_id")?;
+                let resp = self
+                    .client
+                    .post(format!("{}/messages/{mid}/modify", self.base_url))
+                    .bearer_auth(token)
+                    .json(&json!({ "removeLabelIds": ["INBOX"] }))
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    bail!("Gmail API archive failed ({status}): {body}");
+                }
+                Ok(ToolExecutionResult {
+                    source_tag: format!("gmail:archive:{mid}"),
+                    content: body,
+                    external_untrusted: false,
+                    citation_label: Some(format!("Archived Gmail {mid}")),
+                })
+            }
+            "gmail_create_draft" | "gmail_send" | "gmail_reply_thread" => {
                 let to = args.get("to").and_then(Value::as_str).context("missing to")?;
-                let subject = args.get("subject").and_then(Value::as_str).unwrap_or("");
+                let subject = args.get("subject").and_then(Value::as_str).unwrap_or("Re:");
                 let body_txt = args.get("body").and_then(Value::as_str).unwrap_or("");
-                let rfc2822 = format!(
-                    "To: {to}\r\nSubject: {subject}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body_txt}"
-                );
+                let reply_mid = args.get("message_id").and_then(Value::as_str);
+                let thread_id = args.get("thread_id").and_then(Value::as_str).or(reply_mid);
+
+                let mut headers = format!("To: {to}\r\nSubject: {subject}\r\n");
+                if let Some(mid) = reply_mid {
+                    headers.push_str(&format!("In-Reply-To: <{mid}>\r\nReferences: <{mid}>\r\n"));
+                }
+                headers.push_str("Content-Type: text/plain; charset=utf-8\r\n\r\n");
+                let rfc2822 = format!("{headers}{body_txt}");
                 let raw_b64 = base64url_encode(rfc2822.as_bytes());
+
                 let (url, payload) = if tool_name == "gmail_create_draft" {
                     (
                         format!("{}/drafts", self.base_url),
                         json!({ "message": { "raw": raw_b64 } }),
+                    )
+                } else if let Some(tid) = thread_id {
+                    (
+                        format!("{}/messages/send", self.base_url),
+                        json!({ "raw": raw_b64, "threadId": tid }),
                     )
                 } else {
                     (

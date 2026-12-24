@@ -136,6 +136,33 @@ public struct AgentClient: Sendable {
         return resp.audit
     }
 
+    public func getConfig() async throws -> ConfigEnvelope {
+        try await perform(try makeRequest(path: "/v1/config"))
+    }
+
+    public func updateConfig(_ config: AgentConfigModel) async throws -> ConfigEnvelope {
+        let body = try JSONEncoder().encode(config)
+        return try await perform(try makeRequest(path: "/v1/config", method: "PUT", body: body))
+    }
+
+    public func addMcpServer(_ cfg: McpServerConfig) async throws {
+        let body = try JSONEncoder().encode(cfg)
+        let req = try makeRequest(path: "/v1/mcp/add", method: "POST", body: body)
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw AgentClientError.httpError(http.statusCode, String(data: data, encoding: .utf8) ?? "")
+        }
+    }
+
+    public func startGmailOAuth(clientId: String? = nil) async throws -> OAuthStartResponse {
+        var payload: [String: String] = ["redirect_base": baseURL.absoluteString]
+        if let clientId, !clientId.isEmpty {
+            payload["client_id"] = clientId
+        }
+        let body = try JSONEncoder().encode(payload)
+        return try await perform(try makeRequest(path: "/v1/oauth/gmail/start", method: "POST", body: body))
+    }
+
     /// Streams live Server-Sent Events from `/v1/events`.
     public func eventStream() -> AsyncStream<AgentEventEnvelope> {
         let req = try? makeRequest(path: "/v1/events")

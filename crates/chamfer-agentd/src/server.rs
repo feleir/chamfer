@@ -1,30 +1,142 @@
+use crate::config::AgentConfig;
 use crate::orchestrator::AgentOrchestrator;
+use anyhow::{Context, Result};
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
     http::StatusCode,
-    response::sse::{Event, KeepAlive, Sse},
+    response::{
+        Html,
+        sse::{Event, KeepAlive, Sse},
+    },
     routing::{delete, get, post},
 };
+use chamfer_llm::{PricingRegistry, ProviderRouter};
+use chamfer_memory::AgentMemoryStore;
 use chamfer_policy::ApprovalDecision;
-use chamfer_tools::{DeclarativeConnector, ToolExecutor, write_secret};
+use chamfer_tools::{
+    DeclarativeConnector, GMAIL_KEYCHAIN_SERVICE, GmailConnector, LocalWorkspaceConnector,
+    McpServerConfig, McpStdioConnector, SlackConnector, ToolExecutor, ToolRegistry, write_secret,
+};
 use futures::stream::{self, Stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct PendingOAuth {
+    pub code_verifier: String,
+    pub client_id: String,
+    pub redirect_uri: String,
+}
 
 #[derive(Clone)]
 pub struct AppState {
     pub agent: Arc<AgentOrchestrator>,
     pub connectors_dir: PathBuf,
+    pub config_path: PathBuf,
+    pub config: Arc<RwLock<AgentConfig>>,
+    pub gmail: Option<Arc<GmailConnector>>,
+    pub slack: Option<Arc<SlackConnector>>,
+    pub local: Option<Arc<LocalWorkspaceConnector>>,
+    pub pending_oauth: Arc<Mutex<HashMap<String, PendingOAuth>>>,
+}
+
+impl AppState {
+    pub fn for_testing(agent: Arc<AgentOrchestrator>, dir: PathBuf) -> Self {
+        Self {
+            agent,
+            connectors_dir: dir.join("connectors"),
+            config_path: dir.join("agent.toml"),
+            config: Arc::new(RwLock::new(AgentConfig::default())),
+            gmail: None,
+            slack: None,
+            local: None,
+            pending_oauth: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+/// Builds a complete runtime `AppState` from `AgentConfig` — shared by both the standalone
+/// `chamfer-agentd` CLI binary and the embedded macOS single-executable `ChamferAgentApp`.
+pub async fn build_runtime_state(
+    cfg: AgentConfig,
+    config_path: PathBuf,
+    memory_db_override: Option<PathBuf>,
+) -> Result<AppState> {
+    let db_path = memory_db_override.unwrap_or_else(AgentMemoryStore::default_path);
+    let memory = AgentMemoryStore::open(db_path)?;
+
+    let tools = ToolRegistry::new();
+    let gmail = Arc::new(GmailConnector::new(cfg.demo_mode));
+    let slack = Arc::new(SlackConnector::new(cfg.demo_mode));
+    let local = Arc::new(LocalWorkspaceConnector::new_with_mode(
+        AgentConfig::default_notes_dir(),
+        cfg.demo_mode,
+    ));
+    tools.register(gmail.clone());
+    tools.register(slack.clone());
+    tools.register(local.clone());
+
+    let conn_dir = AgentConfig::default_connectors_dir();
+    let loaded = tools.load_declarative_dir(&conn_dir);
+    if !loaded.is_empty() {
+        tracing::info!("Loaded declarative TOML connectors: {:?}", loaded);
+    }
+
+    for mcp_cfg in &cfg.mcp_servers {
+        match McpStdioConnector::connect(mcp_cfg.clone()).await {
+            Ok(conn) => {
+                tracing::info!(
+                    id = %mcp_cfg.id,
+                    tools = conn.tools().len(),
+                    "Connected Seatbelt-confined MCP stdio server"
+                );
+                tools.register(Arc::new(conn));
+            }
+            Err(err) => {
+                tracing::warn!(id = %mcp_cfg.id, "Skipping unreachable MCP server: {err}");
+            }
+        }
+    }
+
+    let pricing = PricingRegistry::load_builtin()?;
+    let router = ProviderRouter::new(pricing, None).with_offline(cfg.offline);
+    let llm = router
+        .resolve(&cfg.model)
+        .with_context(|| format!("failed to resolve LLM provider for `{}`", cfg.model))?;
+
+    let policy = cfg.build_policy();
+    let agent = Arc::new(AgentOrchestrator::new(
+        &cfg.model,
+        llm,
+        tools,
+        memory,
+        policy,
+    ));
+
+    Ok(AppState {
+        agent,
+        connectors_dir: conn_dir,
+        config_path,
+        config: Arc::new(RwLock::new(cfg)),
+        gmail: Some(gmail),
+        slack: Some(slack),
+        local: Some(local),
+        pending_oauth: Arc::new(Mutex::new(HashMap::new())),
+    })
 }
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/events", get(sse_events))
+        .route("/v1/config", get(get_config).put(update_config))
         .route("/v1/goals", get(list_goals).post(submit_goal))
         .route("/v1/goals/{id}", get(get_goal))
         .route("/v1/approvals", get(list_approvals))
@@ -32,6 +144,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/connectors", get(list_connectors))
         .route("/v1/connectors/secret", post(save_connector_secret))
         .route("/v1/connectors/declarative", post(install_declarative_connector))
+        .route("/v1/mcp/add", post(add_mcp_server))
+        .route("/v1/oauth/gmail/start", post(start_gmail_oauth))
+        .route("/v1/oauth/gmail/callback", get(gmail_oauth_callback))
         .route("/v1/memory", get(list_memory).post(upsert_memory))
         .route("/v1/memory/{id}", delete(delete_memory))
         .route("/v1/dream/stats", get(dream_stats))
@@ -44,15 +159,280 @@ async fn health(State(st): State<AppState>) -> Json<Value> {
     let pending_approvals = st.agent.approvals.list(true).len();
     let connectors = st.agent.tools.list_connectors();
     let dream = st.agent.memory.dream_stats().ok();
+    let cfg = st.config.read().expect("config lock poisoned").clone();
     Json(json!({
         "status": "ok",
         "service": "chamfer-agentd",
-        "model": st.agent.model_spec,
+        "model": st.agent.model_spec(),
+        "demo_mode": cfg.demo_mode,
+        "offline": cfg.offline,
         "pending_approvals": pending_approvals,
         "connectors": connectors.len(),
         "tools": st.agent.tools.all_tools().len(),
         "dream": dream,
     }))
+}
+
+async fn get_config(State(st): State<AppState>) -> Json<Value> {
+    let cfg = st.config.read().expect("config lock poisoned").clone();
+    Json(json!({
+        "config": cfg,
+        "config_path": st.config_path.display().to_string(),
+        "recommended_models": [
+            "vllm/chamfer-assistant-30b-k64-v1",
+            "vllm/chamfer-qwen3-coder-30b-k64-v1",
+            "vllm/chamfer-qwen2.5-coder-14b-v2",
+            "vllm/chamfer-qwen3.5-4b-reasoner-v1",
+            "ollama/qwen3.5:9b",
+            "gemini/gemini-flash-latest"
+        ]
+    }))
+}
+
+async fn update_config(
+    State(st): State<AppState>,
+    Json(new_cfg): Json<AgentConfig>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let prev = st.config.read().expect("config lock poisoned").clone();
+    if new_cfg.model != prev.model || new_cfg.offline != prev.offline {
+        let pricing = PricingRegistry::load_builtin()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+        let router = ProviderRouter::new(pricing, None).with_offline(new_cfg.offline);
+        let llm = router
+            .resolve(&new_cfg.model)
+            .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))))?;
+        st.agent.set_model_and_llm(new_cfg.model.clone(), llm);
+    }
+
+    st.agent.set_policy(new_cfg.build_policy());
+    if let Some(ref g) = st.gmail {
+        g.set_demo_mode(new_cfg.demo_mode);
+    }
+    if let Some(ref s) = st.slack {
+        s.set_demo_mode(new_cfg.demo_mode);
+    }
+    if let Some(ref l) = st.local {
+        l.set_demo_mode(new_cfg.demo_mode);
+    }
+
+    new_cfg
+        .save(&st.config_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))))?;
+    *st.config.write().expect("config lock poisoned") = new_cfg.clone();
+
+    let _ = st.agent.memory.record_audit(
+        None,
+        "config_updated",
+        None,
+        None,
+        false,
+        &format!(
+            "model={} demo={} offline={} local_write_approval={} denied={:?}",
+            new_cfg.model,
+            new_cfg.demo_mode,
+            new_cfg.offline,
+            new_cfg.require_approval_for_local_write,
+            new_cfg.denied_tools
+        ),
+    );
+
+    Ok(Json(json!({
+        "status": "saved",
+        "config": new_cfg,
+        "config_path": st.config_path.display().to_string()
+    })))
+}
+
+async fn add_mcp_server(
+    State(st): State<AppState>,
+    Json(mcp_cfg): Json<McpServerConfig>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let conn = McpStdioConnector::connect(mcp_cfg.clone())
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))))?;
+    let status = conn.status();
+    st.agent.tools.register(Arc::new(conn));
+
+    let updated_cfg = {
+        let mut guard = st.config.write().expect("config lock poisoned");
+        guard.mcp_servers.retain(|m| m.id != mcp_cfg.id);
+        guard.mcp_servers.push(mcp_cfg);
+        guard.clone()
+    };
+    let _ = updated_cfg.save(&st.config_path);
+
+    Ok(Json(json!({
+        "status": "connected",
+        "connector": status
+    })))
+}
+
+#[derive(Deserialize)]
+struct GmailOAuthStartBody {
+    client_id: Option<String>,
+    redirect_base: Option<String>,
+}
+
+async fn start_gmail_oauth(
+    State(st): State<AppState>,
+    Json(body): Json<GmailOAuthStartBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let client_id = body
+        .client_id
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            st.config
+                .read()
+                .expect("config lock poisoned")
+                .gmail_oauth_client_id
+                .clone()
+        })
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "Set `gmail_oauth_client_id` in Settings (Google Cloud Desktop OAuth Client ID) or paste an access token directly."
+                })),
+            )
+        })?;
+
+    let state_tok = Uuid::new_v4().simple().to_string();
+    let code_verifier = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let challenge_hash = Sha256::digest(code_verifier.as_bytes());
+    let code_challenge = base64url_no_pad(&challenge_hash);
+
+    let base = body
+        .redirect_base
+        .unwrap_or_else(|| "http://127.0.0.1:7878".into());
+    let redirect_uri = format!("{}/v1/oauth/gmail/callback", base.trim_end_matches('/'));
+
+    st.pending_oauth
+        .lock()
+        .expect("oauth lock poisoned")
+        .insert(
+            state_tok.clone(),
+            PendingOAuth {
+                code_verifier,
+                client_id: client_id.clone(),
+                redirect_uri: redirect_uri.clone(),
+            },
+        );
+
+    let scope = "https://www.googleapis.com/auth/gmail.readonly%20https://www.googleapis.com/auth/gmail.compose%20https://www.googleapis.com/auth/gmail.send%20https://www.googleapis.com/auth/gmail.modify";
+    let auth_url = format!(
+        "https://accounts.google.com/o/oauth2/v2/auth?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&code_challenge={}&code_challenge_method=S256&access_type=offline&prompt=consent",
+        url_encode(&client_id),
+        url_encode(&redirect_uri),
+        scope,
+        state_tok,
+        code_challenge
+    );
+    Ok(Json(json!({
+        "auth_url": auth_url,
+        "state": state_tok,
+        "redirect_uri": redirect_uri
+    })))
+}
+
+#[derive(Deserialize)]
+struct OAuthCallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+async fn gmail_oauth_callback(
+    State(st): State<AppState>,
+    Query(q): Query<OAuthCallbackQuery>,
+) -> Html<String> {
+    if let Some(err) = q.error {
+        return Html(format!(
+            "<html><body style='font-family:-apple-system;padding:32px'><h2>Google Sign-In Cancelled</h2><p>{err}</p></body></html>"
+        ));
+    }
+    let (Some(code), Some(state_tok)) = (q.code, q.state) else {
+        return Html("<html><body style='font-family:-apple-system;padding:32px'><h2>Missing OAuth parameters</h2></body></html>".into());
+    };
+    let pending = st
+        .pending_oauth
+        .lock()
+        .expect("oauth lock poisoned")
+        .remove(&state_tok);
+    let Some(pending) = pending else {
+        return Html("<html><body style='font-family:-apple-system;padding:32px'><h2>Expired or invalid OAuth state</h2></body></html>".into());
+    };
+
+    let client = reqwest::Client::new();
+    let form_body = format!(
+        "grant_type=authorization_code&code={}&client_id={}&code_verifier={}&redirect_uri={}",
+        url_encode(&code),
+        url_encode(&pending.client_id),
+        url_encode(&pending.code_verifier),
+        url_encode(&pending.redirect_uri),
+    );
+    let resp = client
+        .post("https://oauth2.googleapis.com/token")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(form_body)
+        .send()
+        .await;
+
+    match resp {
+        Ok(r) if r.status().is_success() => {
+            if let Ok(val) = r.json::<Value>().await
+                && let Some(tok) = val.get("access_token").and_then(Value::as_str)
+            {
+                let _ = write_secret(GMAIL_KEYCHAIN_SERVICE, tok);
+                return Html(
+                    "<html><body style='font-family:-apple-system;padding:32px'><h2>Connected to Gmail!</h2><p>Your OAuth token has been saved securely in macOS Keychain (<code>chamfer.gmail.token</code>). You can close this browser tab and return to Chamfer Agent.</p></body></html>"
+                        .into(),
+                );
+            }
+            Html("<html><body style='font-family:-apple-system;padding:32px'><h2>Token response missing access_token</h2></body></html>".into())
+        }
+        Ok(r) => {
+            let txt = r.text().await.unwrap_or_default();
+            Html(format!(
+                "<html><body style='font-family:-apple-system;padding:32px'><h2>OAuth Exchange Failed</h2><pre>{txt}</pre></body></html>"
+            ))
+        }
+        Err(e) => Html(format!(
+            "<html><body style='font-family:-apple-system;padding:32px'><h2>Network Error</h2><p>{e}</p></body></html>"
+        )),
+    }
+}
+
+fn base64url_no_pad(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        }
+    }
+    out
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
 }
 
 async fn sse_events(

@@ -76,4 +76,30 @@ struct AgentCoreTests {
         #expect(ev?.summary == "Done")
         #expect(AgentEventEnvelope.parseSSELine(": keepalive") == nil)
     }
+
+    @Test("Decodes ConfigEnvelope and round-trips AgentConfigModel")
+    func decodesConfigEnvelope() throws {
+        let json = """
+        {
+          "config_path": "/tmp/agent.toml",
+          "recommended_models": ["vllm/chamfer-assistant-30b-k64-v1"],
+          "config": {
+            "model": "vllm/chamfer-assistant-30b-k64-v1",
+            "bind": "127.0.0.1:7878",
+            "demo_mode": false,
+            "offline": false,
+            "auto_start_mlx": true,
+            "speculative_mode": "suffix",
+            "require_approval_for_local_write": true,
+            "denied_tools": ["gmail_archive"],
+            "gmail_oauth_client_id": "demo.apps.googleusercontent.com",
+            "mcp_servers": []
+          }
+        }
+        """
+        let env = try JSONDecoder().decode(ConfigEnvelope.self, from: Data(json.utf8))
+        #expect(env.config.requireApprovalForLocalWrite == true)
+        #expect(env.config.deniedTools == ["gmail_archive"])
+        #expect(env.config.gmailOauthClientId == "demo.apps.googleusercontent.com")
+    }
 }

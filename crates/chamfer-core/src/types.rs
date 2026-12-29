@@ -194,6 +194,14 @@ pub enum MessageRole {
     System,
     User,
     Assistant,
+    Tool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NativeToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -202,6 +210,12 @@ pub struct ChatMessage {
     pub content: String,
     #[serde(default)]
     pub cacheable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 impl ChatMessage {
@@ -210,6 +224,9 @@ impl ChatMessage {
             role: MessageRole::System,
             content: content.into(),
             cacheable: true,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
         }
     }
 
@@ -218,6 +235,9 @@ impl ChatMessage {
             role: MessageRole::User,
             content: content.into(),
             cacheable: false,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
         }
     }
 
@@ -226,6 +246,38 @@ impl ChatMessage {
             role: MessageRole::Assistant,
             content: content.into(),
             cacheable: false,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    pub fn assistant_tool_calls(
+        content: impl Into<String>,
+        tool_calls: Vec<serde_json::Value>,
+    ) -> Self {
+        Self {
+            role: MessageRole::Assistant,
+            content: content.into(),
+            cacheable: false,
+            tool_calls: Some(tool_calls),
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    pub fn tool_result(
+        tool_call_id: impl Into<String>,
+        name: impl Into<String>,
+        content: impl Into<String>,
+    ) -> Self {
+        Self {
+            role: MessageRole::Tool,
+            content: content.into(),
+            cacheable: false,
+            tool_calls: None,
+            tool_call_id: Some(tool_call_id.into()),
+            name: Some(name.into()),
         }
     }
 }
@@ -240,6 +292,8 @@ pub struct GenerateRequest {
     pub thinking: ThinkingMode,
     #[serde(default)]
     pub response_format: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -253,6 +307,8 @@ pub enum StreamChunk {
 pub struct GenerateResponse {
     pub content: String,
     pub thinking: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<NativeToolCall>,
     pub usage: TokenUsage,
     pub wire: RawWireExchange,
 }

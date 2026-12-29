@@ -376,6 +376,7 @@ pub async fn run_single_agent_pipeline(
                 max_output_tokens: Some(160),
                 thinking: ThinkingMode::Off,
                 response_format: loc_schema,
+                tools: None,
             };
             if let Ok(loc_resp) = llm.generate(loc_req).await {
                 if let Ok(trec) = deps.ledger.record_turn(
@@ -656,6 +657,7 @@ pub async fn run_single_agent_pipeline(
                     max_output_tokens: Some(384),
                     thinking: ThinkingMode::Budget(512),
                     response_format: None,
+                    tools: None,
                 };
                 if let Ok(arch_resp) = arch_tier.provider.generate(arch_req).await {
                     let _ = deps.ledger.record_turn(
@@ -990,6 +992,7 @@ pub async fn run_single_agent_pipeline(
             max_output_tokens: Some(max_out),
             thinking: active_thinking,
             response_format: None,
+            tools: None,
         };
 
         // Co-batch a `VerifiedRedOnHead` reproducer slot (`R0`) on Turn 0 when `--boost` is active
@@ -1102,6 +1105,7 @@ Do NOT repeat already-finished files, do NOT add prose, close the open ``` or >>
                     max_output_tokens: Some(cont_out_cap),
                     thinking: ThinkingMode::Off,
                     response_format: None,
+                    tools: None,
                 };
                 let bus_cont = deps.bus.clone();
                 let agent_cont = req.agent_id.clone();
@@ -2906,6 +2910,7 @@ Cite actual relative file paths and key modules/functions when relevant. Never s
         max_output_tokens: Some(max_out_tokens),
         thinking: req.thinking_override.unwrap_or(ThinkingMode::Off),
         response_format: None,
+        tools: None,
     };
 
     let bus_for_stream = deps.bus.clone();

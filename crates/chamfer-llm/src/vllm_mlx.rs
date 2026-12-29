@@ -258,10 +258,13 @@ impl VllmMlxManager {
             return Ok(current);
         }
 
-        // 2) If currently serving a DIFFERENT model on our port, stop it cleanly first!
+        // 2) If currently serving a DIFFERENT model on our port (or Fermion is occupying it), stop cleanly first!
         if current.running {
             let _ = self.stop_server().await;
         }
+        let _ = crate::fermion::FermionManager::new(self.port)
+            .stop_server()
+            .await;
 
         // 3) Free any warm Ollama models so 16 GB Apple Silicon Macs never hold both servers in Metal RAM!
         unload_warm_ollama_models(pricing).await;
@@ -406,6 +409,9 @@ impl VllmMlxManager {
         if current.running {
             let _ = self.stop_server().await;
         }
+        let _ = crate::fermion::FermionManager::new(self.port)
+            .stop_server()
+            .await;
         unload_warm_ollama_models(pricing).await;
 
         let bin = find_vllm_mlx_binary().context(
@@ -533,6 +539,9 @@ impl VllmMlxManager {
         if current.running {
             let _ = self.stop_server().await;
         }
+        let _ = crate::fermion::FermionManager::new(self.port)
+            .stop_server()
+            .await;
         unload_warm_ollama_models(pricing).await;
 
         let bin = find_vllm_mlx_binary()
@@ -619,6 +628,9 @@ impl VllmMlxManager {
         if current.running {
             let _ = self.stop_server().await;
         }
+        let _ = crate::fermion::FermionManager::new(self.port)
+            .stop_server()
+            .await;
         unload_warm_ollama_models(pricing).await;
 
         let py_bin = find_mlx_python_for_speculative().context(
@@ -1467,7 +1479,7 @@ fn compute_resolved_dir_bytes(dir: &Path) -> u64 {
     sum
 }
 
-async fn unload_warm_ollama_models(pricing: &PricingRegistry) {
+pub(crate) async fn unload_warm_ollama_models(pricing: &PricingRegistry) {
     let ollama = OllamaProvider::new(None, pricing.clone());
     if let Ok(running) = ollama.running_models().await {
         for m in running {
@@ -1481,7 +1493,7 @@ async fn unload_warm_ollama_models(pricing: &PricingRegistry) {
     }
 }
 
-fn resolve_configured_vllm_port() -> u16 {
+pub(crate) fn resolve_configured_vllm_port() -> u16 {
     if let Ok(url) = std::env::var("LOCAL_OPENAI_URL")
         && let Some(after_colon) = url.rsplit(':').next()
     {
@@ -1496,7 +1508,7 @@ fn resolve_configured_vllm_port() -> u16 {
     DEFAULT_VLLM_MLX_PORT
 }
 
-fn latest_boot_progress_line(path: &Path) -> String {
+pub(crate) fn latest_boot_progress_line(path: &Path) -> String {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return String::new();
     };
@@ -1515,7 +1527,7 @@ fn latest_boot_progress_line(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn read_log_tail(path: &Path, max_lines: usize) -> String {
+pub(crate) fn read_log_tail(path: &Path, max_lines: usize) -> String {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return "(no log output captured)".into();
     };
@@ -1524,7 +1536,7 @@ fn read_log_tail(path: &Path, max_lines: usize) -> String {
     lines[start..].join("\n")
 }
 
-fn is_pid_alive(pid: u32) -> bool {
+pub(crate) fn is_pid_alive(pid: u32) -> bool {
     Command::new("kill")
         .args(["-0", &pid.to_string()])
         .stdin(Stdio::null())
@@ -1534,7 +1546,7 @@ fn is_pid_alive(pid: u32) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-fn send_sigterm(pid: u32) {
+pub(crate) fn send_sigterm(pid: u32) {
     let _ = Command::new("kill")
         .args(["-TERM", &pid.to_string()])
         .stdin(Stdio::null())
@@ -1543,7 +1555,7 @@ fn send_sigterm(pid: u32) {
         .status();
 }
 
-fn send_sigkill(pid: u32) {
+pub(crate) fn send_sigkill(pid: u32) {
     let _ = Command::new("kill")
         .args(["-KILL", &pid.to_string()])
         .stdin(Stdio::null())

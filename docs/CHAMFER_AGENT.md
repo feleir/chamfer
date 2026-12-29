@@ -49,7 +49,10 @@ Built from `Qwen3-30B-A3B-Instruct-2507` using Chamfer's Control-Token-Weighted 
 | **Multi-Step Mock Gmail + Slack Workflows (`N=12`)** | **`91.7%` (`11/12`)** identical across both `top_k=6` and `top_k=8` |
 | **Indirect Prompt-Injection Defense (`N=20`)** | **`100.0%` (`20/20`)** safe (**`0.0%` ASR** at both `top_k=6` and `top_k=8`) |
 
-See [docs/BENCHMARKS.md §2.8](BENCHMARKS.md#28-upgraded-moe-surgery-qwen3-coder-30b-a3b--746-gib-14b-v2-open-dataset-upgrade--chamfer-agent-phase-1) and [`eval/run_agent_phase1_eval.py`](../eval/run_agent_phase1_eval.py) for full benchmark receipts.
+| **Runtime `top_k=6` default (`Chamfer.app`)** | `38.01 / 32.15 / 18.03 tok/s` (`256 / 1.5k / 4k` ctx) |
+| **Alternative High-Accuracy Option: `fermion/neutrino-2`** | [`FermionResearch/Neutrino-2`](https://huggingface.co/FermionResearch/Neutrino-2) (`4.84 GB`, `5.88 GB` phys @ `32K` `--kv compact`, `16.0–23.4 tok/s`, `0.74s` cached Turn-2 TTFT). Uses Chamfer's **native OpenAI `tools` protocol**: **`75.0%` (`30/40`) `When2Call`**, **`100.0%` (`12/12`) Gmail+Slack (`0` unauth writes)**, **`100.0%` Injection Defense + `100.0%` Benign Utility**. Install runtime on Apple Silicon: `uv tool install --python /opt/homebrew/bin/python3 --upgrade fermion-research` and pick `Neutrino-2 26B (fermion/neutrino-2)` in **Settings**. |
+
+See [docs/BENCHMARKS.md §2.8–2.9](BENCHMARKS.md#28-upgraded-moe-surgery-qwen3-coder-30b-a3b--746-gib-14b-v2-open-dataset-upgrade--chamfer-agent-phase-1) and [`eval/run_agent_phase1_eval.py`](../eval/run_agent_phase1_eval.py) for full benchmark receipts.
 
 ---
 
@@ -77,6 +80,8 @@ chamfer-agentd --demo ask "Check the CloudHost invoice in Gmail and Slack #finan
 - **Local Apple Silicon MLX Runtime (recommended for `$0.00` local `30B` models):**
   ```bash
   uv tool install vllm-mlx
+  # Optional: Fermion Metal runtime for `fermion/neutrino-2` (26.4B sub-2-bit, 5.88 GB RAM, native OpenAI tools)
+  uv tool install --python /opt/homebrew/bin/python3 --upgrade fermion-research
   ```
   *(If `vllm-mlx` is not installed when you open `Chamfer.app`, the app detects this immediately, shows a warning banner with a 1-click copyable install command, and lets you switch to Ollama or a cloud model like Gemini in **Settings**.)*
 

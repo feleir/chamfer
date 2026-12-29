@@ -141,6 +141,7 @@ impl LlmProvider for OllamaProvider {
                     MessageRole::System => "system",
                     MessageRole::User => "user",
                     MessageRole::Assistant => "assistant",
+                    MessageRole::Tool => "tool",
                 };
                 serde_json::json!({ "role": role, "content": m.content })
             })
@@ -392,6 +393,7 @@ impl LlmProvider for OllamaProvider {
         let response = GenerateResponse {
             content: final_content,
             thinking: final_thinking,
+            tool_calls: Vec::new(),
             usage,
             wire,
         };

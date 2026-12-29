@@ -422,6 +422,7 @@ SUBAGENT: wave=0 | files=<prod_path_2> | <concise module scope from GOAL>"
         max_output_tokens: Some(420),
         thinking: ThinkingMode::Off,
         response_format: planner_schema,
+        tools: None,
     };
 
     let resp = match llm.generate(req).await {
@@ -551,6 +552,7 @@ SUBAGENT: wave=1 | files=<components_path>,<entrypoint_path> | <focused UI compo
         max_output_tokens: Some(480),
         thinking: ThinkingMode::Off,
         response_format: None,
+        tools: None,
     };
     let Ok(resp) = llm.generate(req).await else {
         return Ok(None);

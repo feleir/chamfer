@@ -426,7 +426,10 @@ pub fn detect_midstream_repetition_loop(accumulated_text: &str) -> bool {
 
 pub fn is_local_provider_spec(model_spec: &str) -> bool {
     let (prov, _) = PricingRegistry::split_model_spec(model_spec);
-    matches!(prov.as_str(), "ollama" | "vllm" | "llamacpp" | "mock")
+    matches!(
+        prov.as_str(),
+        "ollama" | "vllm" | "fermion" | "llamacpp" | "mock"
+    )
 }
 
 /// Probes configured environment variables or `~/.config/chamfer/*_api_key` files to discover

@@ -197,6 +197,7 @@ No markdown fences, no commentary.";
         max_output_tokens: Some(256),
         thinking: ThinkingMode::Off,
         response_format: None,
+        tools: None,
     };
 
     let resp = llm.generate(req).await?;

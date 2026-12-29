@@ -212,12 +212,16 @@ async fn execute_assisted_completion(
         let role = match m.role.as_str() {
             "system" => MessageRole::System,
             "assistant" => MessageRole::Assistant,
+            "tool" => MessageRole::Tool,
             _ => MessageRole::User,
         };
         messages.push(ChatMessage {
             role,
             content: m.content.clone(),
             cacheable: role == MessageRole::System,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
         });
     }
 
@@ -268,6 +272,7 @@ async fn execute_assisted_completion(
         max_output_tokens: req.max_tokens,
         thinking: active_think,
         response_format: None,
+        tools: None,
     };
 
     let mut resp = llm0.generate(gen_req).await?;
@@ -351,6 +356,7 @@ async fn execute_assisted_completion(
                     max_output_tokens: req.max_tokens,
                     thinking: dec1.recommended_thinking.unwrap_or(ThinkingMode::Off),
                     response_format: None,
+                    tools: None,
                 })
                 .await
             {

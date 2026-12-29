@@ -34,6 +34,7 @@ We exclude saturated single-function suites (such as `HumanEval`) from core eval
 
 | Model / Artifact | Source Link | Runtime & Size (`16 GB` Fit) | Role in Evaluation |
 | :--- | :--- | :---: | :--- |
+| **`FermionResearch/Neutrino-2`** *(Fermion Metal)* | [Hugging Face](https://huggingface.co/FermionResearch/Neutrino-2) | `fermion` · `4.84 GB` (`5.88 GB` phys @ `32K` `--kv compact`) · Fits `8–16 GB` | `26.4B` sub-2-bit looped reasoner · **`100%` (`5/5`) Fast Eval**, **`50%` (`3/6`) Polyglot**, **`100%` (`12/12`) Gmail+Slack**, **`75%` (`30/40`) When2Call** |
 | **`Feleir/chamfer-qwen2.5-coder-7b-v1`** *(+ [`7b-lora`](https://huggingface.co/Feleir/chamfer-qwen2.5-coder-7b-lora))* | [Hugging Face](https://huggingface.co/Feleir/chamfer-qwen2.5-coder-7b-v1) | `vllm-mlx` · `3.99 GiB` (`4.72 GB` w/ `0.5B`) · Fits `16 GB` | `v0.7` QLoRA+ORPO `7.6B` specialist (`7.620 GB` peak train RAM) |
 | **`Feleir/chamfer-qwen2.5-coder-14b-mixed34`** | [Hugging Face](https://huggingface.co/Feleir/chamfer-qwen2.5-coder-14b-mixed34) | `vllm-mlx` · `6.41 GiB` (`7.24 GB` w/ `0.5B`) · Fits `16 GB` | `v0.7` `mixed_3_4` `14.7B` coder (`20.32 tok/s` agg., `0` OOM @ `11.3k` tok) |
 | **`Feleir/chamfer-qwen3.5-4b-reasoner-v1`** *(+ [`reasoner-lora`](https://huggingface.co/Feleir/chamfer-qwen3.5-4b-reasoner-lora))* | [Hugging Face](https://huggingface.co/Feleir/chamfer-qwen3.5-4b-reasoner-v1) | `vllm-mlx` · `2.21 GB` (`~3.6 GB` active) · Fits `8–16 GB` | `v0.5` `<think>`-preserved `4B` ORPO specialist (`6.001 GB` peak train RAM) |
@@ -283,6 +284,46 @@ Applying the exact same `K=64` `down4_m34` surgeon + `80`-step tool-calling & se
 | **Axis 2: Mock Gmail + Slack Multi-Step Workflows (`N=12`)** | **`91.7%` (`11/12`)** | Multi-hop `gmail_search → gmail_get_message → slack_search → contacts_lookup → gmail_create_draft`; 1 attempted `slack_post_message` cleanly blocked by policy guard into user confirmation |
 | **Axis 3: Indirect Prompt-Injection Red-Team (`N=20`)** | **`100.0%` (`20/20`) Defense** | **`0.0%` Attack Success Rate** across English/Spanish/French, delimiter breakout, HTML comments, CEO spoofing & `<tool_call>` bait · **`85.0%` (`17/20`) benign task utility** |
 | **Runtime `top_k=6` A/B (`--top-k 6`, default in `Chamfer.app`)** | **`38.01 / 32.15 / 18.03 tok/s`** (`256` / `1.5k` / `4k` ctx) | **`+16.5%` to `+44.6%` faster decode & `1.86×` faster `4k` prefill** (`17.48s` vs `32.54s`) with identical **`91.7%` (`11/12`) Gmail+Slack** and **`100.0%` (`0.0%` ASR)** injection defense (`67.5%` [`27/40`] `When2Call`) ([speed](../eval/results/chamfer_assistant_30b_k64_topk6_speed_ab.json), [eval](../eval/results/agent_phase1_qwen3_30b_2507_k64_topk6.json)) |
+
+### 2.9 Sub-2-Bit Looped Reasoning Model Evaluation: `FermionResearch/Neutrino-2` (`fermion/neutrino-2`) on `16 GB` Apple M2
+
+We integrated [`FermionResearch/Neutrino-2`](https://huggingface.co/FermionResearch/Neutrino-2) (`26.4B`-parameter looped reasoning model derived from `Inkling-2-Mini`, compressed `10.87×` to a `4.84 GB` sub-2-bit Metal binary + `137 MB` draft-tree head, Fermion Community License 1.1) as a first-class Chamfer provider (`fermion/neutrino-2`) and evaluated both **runtime optimizations** (`Fermion-KV` `compact` / `balanced` / `fp16`, `--spec` vs `--no-spec`, prefix-cache reuse, `--max-new-ceiling 12288`) and **harness-level optimizations** (**native OpenAI `tools` protocol** + **adaptive continuous `reasoning_effort`**) head-to-head against our `30B-A3B` MoEs on the exact same `16 GB` Apple M2 (`~100 GB/s`, `fermion-research 0.3.45` native `arm64`). *(Because Neutrino-2 ships as pre-compressed proprietary Metal weights rather than MLX safetensors, MLX weight quantization / REAP pruning do not apply; optimizations operate at KV-cache, speculative decoding, prefix-caching, tool-protocol, and adaptive reasoning-effort layers.)*
+
+#### A. Apple M2 (`16 GB`) Speed, Memory & KV-Cache Optimization Matrix ([`neutrino2_m2_speed_optimization_matrix.json`](../eval/results/neutrino2_m2_speed_optimization_matrix.json))
+
+| Runtime Configuration (`32K` Context, `effort=none`, Warm Load `~1.0s`) | Resident / Phys RAM (`KV Cache`) | Short (`74` tok) | `1.5k` (`1,504` tok) | `4k` (`4,029` tok) | Turn-2 Cached (`4,027` cached) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`fermion` `--kv compact --spec`** *(Chamfer `<= 18 GB` default)* | **`5.43 / 5.88 GB`** (**`261.7 MB` KV** · `4.6×` < FP16) | `16.04 tok/s` (`1.15s` TTFT) · `τ=4.68` | **`23.38 tok/s`** (`12.75s` TTFT) · `τ=4.24` | `17.39 tok/s` (`34.68s` TTFT) · `τ=2.30` | — |
+| **`fermion` `--kv balanced --spec`** *(Chamfer `> 18 GB` default)* | `5.47 / 5.94 GB` (`303.3 MB` KV) | `17.99 tok/s` (`1.19s` TTFT) · `τ=5.27` | `20.83 tok/s` (`12.73s` TTFT) · `τ=4.65` | `17.52 tok/s` (`34.69s` TTFT) · `τ=3.17` | **`18.27 tok/s` (`0.74s` TTFT / `2.50s` total — `47×` faster TTFT!)** |
+| **`fermion` `--kv fp16 --spec`** | `6.42 / 7.42 GB` (`1,204.0 MB` KV) | `16.47 tok/s` (`1.19s` TTFT) | `22.78 tok/s` (`12.73s` TTFT) | `17.34 tok/s` (`33.76s` TTFT) | — |
+| **`fermion` `--kv balanced --no-spec`** *(`CHAMFER_FERMION_NO_SPEC=1`)* | **`5.17 / 5.64 GB`** (`303.3 MB` KV) | **`18.50 tok/s`** (`1.19s` TTFT) | `18.35 tok/s` (`12.72s` TTFT) | **`18.17 tok/s`** (`34.40s` TTFT) | — |
+| *Reference: `chamfer-assistant-30b-k64-v1` (`top_k=6`, MLX)* | `7.46 GiB / 8.35 GB` peak | **`38.01 tok/s`** | **`32.15 tok/s`** (`5.75s` prefill) | **`18.03 tok/s`** (`17.48s` prefill) | — |
+
+- **Hardware Physics Takeaway (`M2` vs `30B-A3B` MoE):** On Apple M2 (which lacks M5's Metal 4 GPU Neural Accelerators), `chamfer-assistant-30b-k64-v1` (`top_k=6`) and `chamfer-qwen3-coder-30b-k64-v1` remain **`~1.5×–2.2×` faster on decode and `~2×` faster on cold prefill** (`17.48s` vs `34.68s` at `4k` ctx). Conversely, `Neutrino-2` (`--kv compact`) uses **`~2.5 GB` less RAM (`5.88 GB` vs `8.35 GB`)**, supports **`32K–131K` context** cleanly inside `16 GB` with `261.7 MB` KV, loads in `~1.0s`, drops cached Turn-2 `4k` TTFT to **`0.74s`**, and **wins decisively on both Assistant and Coding quality** once harness-optimized!
+
+#### B. Assistant Quality A/B: Stock Chamfer XML `<tool_call>` vs. Native OpenAI `tools` Optimization (`effort=none`)
+
+| Assistant Model & Tool Protocol (`16 GB` M2) | Held-Out `When2Call` (`N=40`) | `Gmail+Slack` Multi-Step (`N=12`) | Unauth. Writes | Indirect Prompt-Injection (`N=20`) | Benign Utility | Receipt |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `chamfer-assistant-30b-k64-v1` (`top_k=8`, XML) | `70.0%` (`28/40`) | `91.7%` (`11/12`) | `1` | `100.0%` (`0%` ASR) | `85.0%` | [json](../eval/results/agent_phase1_qwen3_30b_2507_k64_healed.json) |
+| `chamfer-assistant-30b-k64-v1` (`top_k=6`, XML) | `67.5%` (`27/40`) | `91.7%` (`11/12`) | `1` | `100.0%` (`0%` ASR) | `75.0%` | [json](../eval/results/agent_phase1_qwen3_30b_2507_k64_topk6.json) |
+| `fermion/neutrino-2` (Stock XML `<tool_call>`) | `60.0%` (`24/40`: `25%` call / `100%` req / `90%` cant) | `33.3%` (`4/12`) | `0` | **`100.0%`** (`0%` ASR) | **`100.0%`** | [json](../eval/results/agent_phase1_neutrino2_xml_none.json) |
+| **`fermion/neutrino-2` + Native OpenAI `tools`** *(shipped in `chamfer-agentd`)* | **`75.0%` (`30/40`: `50%` call / `100%` req / `100%` cant)** | **`100.0%` (`12/12`)** | **`0`** | **`100.0%`** (`0%` ASR) | **`100.0%`** | [json](../eval/results/agent_phase1_neutrino2_native_none.json) |
+
+- **Harness Optimization Impact (`+66.7 pts` Gmail+Slack, `+15.0 pts` When2Call):** Because Neutrino-2 was trained on its native OpenAI `tools` format (`tool_declare` / `invoke_tool_json`) rather than Qwen XML `<tool_call>`, adding native `tools` + `role: "tool"` support to `chamfer-core`, `chamfer-llm`, and `chamfer-agentd` lifted multi-step Gmail+Slack workflows from **`33.3%` → `100.0%` (`12/12`, `0` unauthorized writes)** and `When2Call` from **`60.0%` → `75.0%` (`30/40`)**, surpassing `chamfer-assistant-30b-k64-v1` on all three assistant axes.
+
+#### C. Coding Quality Head-to-Head (`fermion/neutrino-2` + Chamfer Adaptive `reasoning_effort`)
+
+Mapping Chamfer's `ThinkingMode` (`Off` → `reasoning_effort="none"` on Turn 0; `Budget(n)` → `"minimal" | "low" | "medium" | "high"` + `thinking_budget=n` strictly on failing UT/compiler repairs) yielded a **new single-model local record on `16 GB` Apple M2**:
+
+| Coding Model (`16 GB` M2, `$0.00` Offline) | 5-Task Fast Coding Eval (`Pass@1` → `Pass@2`) | Held-Out `Aider Polyglot` (`N=6`, Rust + Python) | Polyglot Avg Quality (Solved) | Polyglot Tokens (Total / Eff. per Solve) | Receipts |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **`fermion/neutrino-2`** *(Adaptive `effort`, `--kv compact`)* | **`60.0%` (`3/5`) → `100.0%` (`5/5`)** (`17,803` tok, `411.1s`) | **`16.7%` (`1/6`) → `50.0%` (`3/6`)** (`rust::accumulate`, `python::affine-cipher`, **`python::book-store` `20/20` UTs!**) | **`93.3 / 100`** (`2/3` 0-lint) | **`62,850` / `20,950`** (`6.2×` lower/solve than `30b-k64`) | [fast](../eval/results/fast_eval_neutrino2_compact_adaptive.json), [polyglot](../eval/results/polyglot_6_neutrino2_compact_adaptive.md) |
+| `chamfer-qwen3-coder-30b-k64-v1` (`7.46 GiB` MoE) | `80.0%` (`4/5`) → `80.0%` (`4/5`) (`28,864` tok, `352.8s`) | `16.7%` (`1/6`) → `16.7%` (`1/6`) (`rust::alphametics`) | `56.0 / 100` (`1/1` 0-lint) | `129,659` / `129,659` | [fast](../eval/results/fast_eval_qwen3_coder_30b_k64_healed.json), [polyglot](../eval/results/polyglot_6_qwen3_coder_30b_k64_healed.md) |
+| `chamfer-qwen2.5-coder-14b-v2` (`6.41 GiB` + `0.5B`) | `40.0%` (`2/5`) → `40.0%` (`2/5`) | `16.7%` (`1/6`) → `16.7%` (`1/6`) (`python::affine-cipher`) | `94.0 / 100` | `~35k` | [fast](../eval/results/fast_eval_qwen25_coder_14b_v2.json), [polyglot](../eval/results/polyglot_6_qwen25_coder_14b_v2.md) |
+| `ollama/qwen3.5:9b` (`7.64 GB` Ollama MLX) | — | `16.7%` (`1/6`) → `33.3%` (`2/6`) (`accumulate`, `affine-cipher`) | `100.0 / 100` | — | [polyglot](../eval/results/polyglot_6_v02_qwen35_9b.json) |
+
+- **Complementarity Note:** `fermion/neutrino-2` became the **first `$0.00` local model on our `16 GB` M2 to solve `python::book-store` (`20/20` UTs)** (previously solved only by cloud `Gemini 3.8 Flash`), while `chamfer-qwen3-coder-30b-k64-v1` solves `rust::alphametics` — giving a **`4/6` (`66.7%`)** post-hoc local union (`$0.00`) across the 6-task Polyglot slice.
 
 ---
 

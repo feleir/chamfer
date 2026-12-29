@@ -3,12 +3,13 @@ use crate::pricing::PricingRegistry;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use chamfer_core::{
-    GenerateRequest, GenerateResponse, LlmProvider, MessageRole, ModelInfo, RawWireExchange,
-    StreamCallback, StreamChunk, TokenUsage,
+    GenerateRequest, GenerateResponse, LlmProvider, MessageRole, ModelInfo, NativeToolCall,
+    RawWireExchange, StreamCallback, StreamChunk, TokenUsage,
 };
 use chrono::Utc;
 use futures::StreamExt;
 use reqwest::Client;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -86,8 +87,27 @@ impl LlmProvider for OpenAiCompatProvider {
                     MessageRole::System => "system",
                     MessageRole::User => "user",
                     MessageRole::Assistant => "assistant",
+                    MessageRole::Tool => "tool",
                 };
-                serde_json::json!({ "role": role, "content": m.content })
+                let mut obj = serde_json::json!({ "role": role });
+                if m.role == MessageRole::Assistant
+                    && m.tool_calls.is_some()
+                    && m.content.is_empty()
+                {
+                    obj["content"] = serde_json::Value::Null;
+                } else {
+                    obj["content"] = serde_json::json!(m.content);
+                }
+                if let Some(ref tcs) = m.tool_calls {
+                    obj["tool_calls"] = serde_json::json!(tcs);
+                }
+                if let Some(ref id) = m.tool_call_id {
+                    obj["tool_call_id"] = serde_json::json!(id);
+                }
+                if let Some(ref name) = m.name {
+                    obj["name"] = serde_json::json!(name);
+                }
+                obj
             })
             .collect();
 
@@ -106,10 +126,10 @@ impl LlmProvider for OpenAiCompatProvider {
         };
         let enable_thinking = think_budget > 0;
         let code_max = req.max_output_tokens.unwrap_or(2048);
-        let total_max = if self.provider_label == "vllm" {
-            // CRITICAL: `vllm-mlx` `max_tokens` counts `thinking_tokens + code_tokens` combined.
-            // Add `think_budget` on top of `code_max` (up to 8192 code + think_budget) so large multi-file
-            // or full-webapp generations never get artificially choked at 2560 tokens!
+        let total_max = if self.provider_label == "vllm" || self.provider_label == "fermion" {
+            // CRITICAL: `vllm-mlx` and `fermion serve` count `thinking_tokens + code_tokens`
+            // combined in `max_tokens`. Add `think_budget` on top of `code_max` so large multi-file
+            // or full-webapp generations never get artificially choked!
             code_max.min(8192).saturating_add(think_budget).min(12288)
         } else {
             code_max
@@ -118,6 +138,11 @@ impl LlmProvider for OpenAiCompatProvider {
 
         if let Some(ref rf) = req.response_format {
             payload["response_format"] = rf.clone();
+        }
+        if let Some(ref tools) = req.tools
+            && !tools.is_empty()
+        {
+            payload["tools"] = serde_json::json!(tools);
         }
         if self.provider_label == "vllm" {
             // CRITICAL FIX: Set BOTH top-level `enable_thinking` AND `chat_template_kwargs.enable_thinking`.
@@ -129,6 +154,26 @@ impl LlmProvider for OpenAiCompatProvider {
                 serde_json::json!({ "enable_thinking": enable_thinking });
             if enable_thinking {
                 payload["thinking_token_budget"] = serde_json::json!(think_budget);
+            }
+        } else if self.provider_label == "fermion" {
+            // Fermion Neutrino-2 continuous reasoning-effort control:
+            // `ThinkingMode::Off` -> `reasoning_effort="none"` + `enable_thinking=false` (0 think tokens),
+            // while bounded repair/hard turns map cleanly to `"minimal" | "low" | "medium" | "high"`.
+            payload["enable_thinking"] = serde_json::json!(enable_thinking);
+            if enable_thinking {
+                let effort = if think_budget <= 256 {
+                    "minimal"
+                } else if think_budget <= 512 {
+                    "low"
+                } else if think_budget <= 1024 {
+                    "medium"
+                } else {
+                    "high"
+                };
+                payload["reasoning_effort"] = serde_json::json!(effort);
+                payload["thinking_budget"] = serde_json::json!(think_budget);
+            } else {
+                payload["reasoning_effort"] = serde_json::json!("none");
             }
         }
 
@@ -160,9 +205,11 @@ impl LlmProvider for OpenAiCompatProvider {
         let mut raw_wire = String::new();
         let mut content_acc = String::new();
         let mut thinking_acc = String::new();
+        let mut tool_calls_acc: BTreeMap<u64, (String, String, String)> = BTreeMap::new();
         let mut input_tokens = 0u32;
         let mut cached_input_tokens = 0u32;
         let mut output_tokens = 0u32;
+        let mut reported_reasoning_tokens: Option<u32> = None;
         let mut prefill_duration_ms = 0u64;
         let mut eval_duration_ms = 0u64;
         let mut first_token_at: Option<Instant> = None;
@@ -206,14 +253,65 @@ impl LlmProvider for OpenAiCompatProvider {
                         content_acc.push_str(c_delta);
                         on_chunk(StreamChunk::ContentDelta(c_delta.to_string()));
                     }
+                    if let Some(tc_arr) = frame["choices"][0]["delta"]["tool_calls"].as_array() {
+                        if first_token_at.is_none() {
+                            first_token_at = Some(Instant::now());
+                        }
+                        for (pos, tc) in tc_arr.iter().enumerate() {
+                            let idx = tc["index"].as_u64().unwrap_or(pos as u64);
+                            let entry = tool_calls_acc
+                                .entry(idx)
+                                .or_insert_with(|| (String::new(), String::new(), String::new()));
+                            if let Some(id) = tc["id"].as_str()
+                                && !id.is_empty()
+                            {
+                                entry.0 = id.to_string();
+                            }
+                            if let Some(fn_obj) = tc.get("function") {
+                                if let Some(name) = fn_obj["name"].as_str()
+                                    && !name.is_empty()
+                                {
+                                    entry.1.push_str(name);
+                                }
+                                if let Some(args) = fn_obj["arguments"].as_str() {
+                                    entry.2.push_str(args);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(fs) = frame.get("fermion_stats")
+                        && !fs.is_null()
+                    {
+                        if let Some(ps) = fs["prefill_s"].as_f64() {
+                            prefill_duration_ms = (ps * 1000.0).round().max(0.0) as u64;
+                        }
+                        if let Some(tps) = fs["decode_tok_s"].as_f64()
+                            && let Some(ct) = fs["completion_tokens"].as_u64()
+                            && tps > 0.0
+                            && ct > 0
+                        {
+                            eval_duration_ms = ((ct as f64 / tps) * 1000.0).round().max(1.0) as u64;
+                        }
+                        if cached_input_tokens == 0
+                            && let Some(cc) = fs["cached_tokens"].as_u64()
+                        {
+                            cached_input_tokens = cc as u32;
+                        }
+                    }
                     if let Some(u) = frame.get("usage")
                         && !u.is_null()
                     {
                         input_tokens = u["prompt_tokens"].as_u64().unwrap_or(0) as u32;
                         cached_input_tokens = u["prompt_tokens_details"]["cached_tokens"]
                             .as_u64()
-                            .unwrap_or(0) as u32;
+                            .unwrap_or(cached_input_tokens as u64)
+                            as u32;
                         output_tokens = u["completion_tokens"].as_u64().unwrap_or(0) as u32;
+                        if let Some(rt) =
+                            u["completion_tokens_details"]["reasoning_tokens"].as_u64()
+                        {
+                            reported_reasoning_tokens = Some(rt as u32);
+                        }
                         if let Some(pm) = u["prefill_duration_ms"].as_u64() {
                             prefill_duration_ms = pm;
                         }
@@ -226,8 +324,12 @@ impl LlmProvider for OpenAiCompatProvider {
         }
 
         let (final_thinking, final_content) = split_inline_think_tags(thinking_acc, content_acc);
-        let (reasoning_tokens, code_output_tokens) =
-            partition_output_tokens(output_tokens, &final_thinking, &final_content);
+        let (reasoning_tokens, code_output_tokens) = if let Some(rt) = reported_reasoning_tokens {
+            let clamped_rt = rt.min(output_tokens);
+            (clamped_rt, output_tokens.saturating_sub(clamped_rt))
+        } else {
+            partition_output_tokens(output_tokens, &final_thinking, &final_content)
+        };
         let spec = format!("{}/{model_name}", self.provider_label);
         let (cost_usd, cloud_equiv_usd) =
             self.pricing
@@ -244,9 +346,32 @@ impl LlmProvider for OpenAiCompatProvider {
                 eval_duration_ms = total_elapsed_ms;
             }
         }
+        let parsed_tool_calls: Vec<NativeToolCall> = tool_calls_acc
+            .into_iter()
+            .filter(|(_, (_, name, _))| !name.is_empty())
+            .map(|(idx, (id, name, args_raw))| {
+                let call_id = if id.is_empty() {
+                    format!("call_{idx}")
+                } else {
+                    id
+                };
+                let arguments = if args_raw.trim().is_empty() {
+                    serde_json::json!({})
+                } else {
+                    serde_json::from_str(&args_raw).unwrap_or_else(|_| serde_json::json!({}))
+                };
+                NativeToolCall {
+                    id: call_id,
+                    name,
+                    arguments,
+                }
+            })
+            .collect();
+
         let response = GenerateResponse {
             content: final_content,
             thinking: final_thinking,
+            tool_calls: parsed_tool_calls,
             usage: TokenUsage {
                 input_tokens,
                 cached_input_tokens,
@@ -331,11 +456,11 @@ impl LlmProvider for AnthropicProvider {
                         "cache_control": { "type": "ephemeral" }
                     }));
                 }
-                MessageRole::User | MessageRole::Assistant => {
-                    let role = if m.role == MessageRole::User {
-                        "user"
-                    } else {
+                MessageRole::User | MessageRole::Assistant | MessageRole::Tool => {
+                    let role = if m.role == MessageRole::Assistant {
                         "assistant"
+                    } else {
+                        "user"
                     };
                     let mut block = serde_json::json!({ "type": "text", "text": m.content });
                     if m.cacheable {
@@ -443,6 +568,7 @@ impl LlmProvider for AnthropicProvider {
         let response = GenerateResponse {
             content: content_acc,
             thinking: thinking_acc,
+            tool_calls: Vec::new(),
             usage: TokenUsage {
                 input_tokens,
                 cached_input_tokens,
@@ -576,11 +702,11 @@ impl LlmProvider for GeminiProvider {
                     }
                     system_text.push_str(&m.content);
                 }
-                MessageRole::User | MessageRole::Assistant => {
-                    let role = if m.role == MessageRole::User {
-                        "user"
-                    } else {
+                MessageRole::User | MessageRole::Assistant | MessageRole::Tool => {
+                    let role = if m.role == MessageRole::Assistant {
                         "model"
+                    } else {
+                        "user"
                     };
                     contents.push(serde_json::json!({
                         "role": role,
@@ -756,6 +882,7 @@ impl LlmProvider for GeminiProvider {
         let response = GenerateResponse {
             content: content_acc,
             thinking: thinking_acc,
+            tool_calls: Vec::new(),
             usage: TokenUsage {
                 input_tokens,
                 cached_input_tokens,
@@ -781,17 +908,34 @@ impl LlmProvider for GeminiProvider {
     }
 }
 
+type ScriptedTurn = (String, Vec<NativeToolCall>);
+
 /// Deterministic Mock Provider for fast unit tests and CI simulations.
 #[derive(Clone)]
 pub struct MockLlmProvider {
-    scripted_outputs: Arc<Mutex<Vec<String>>>,
+    scripted_outputs: Arc<Mutex<Vec<ScriptedTurn>>>,
+    recorded_requests: Arc<Mutex<Vec<GenerateRequest>>>,
 }
 
 impl MockLlmProvider {
     pub fn with_outputs(outputs: Vec<String>) -> Self {
         Self {
-            scripted_outputs: Arc::new(Mutex::new(outputs)),
+            scripted_outputs: Arc::new(Mutex::new(
+                outputs.into_iter().map(|s| (s, Vec::new())).collect(),
+            )),
+            recorded_requests: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    pub fn with_scripted_turns(turns: Vec<(String, Vec<NativeToolCall>)>) -> Self {
+        Self {
+            scripted_outputs: Arc::new(Mutex::new(turns)),
+            recorded_requests: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn recorded_requests(&self) -> Vec<GenerateRequest> {
+        self.recorded_requests.lock().unwrap().clone()
     }
 }
 
@@ -817,19 +961,23 @@ impl LlmProvider for MockLlmProvider {
         req: GenerateRequest,
         mut on_chunk: StreamCallback,
     ) -> Result<GenerateResponse> {
-        let content = {
+        self.recorded_requests.lock().unwrap().push(req.clone());
+        let (content, tool_calls) = {
             let mut guard = self.scripted_outputs.lock().unwrap();
             if guard.is_empty() {
-                String::new()
+                (String::new(), Vec::new())
             } else {
                 guard.remove(0)
             }
         };
-        on_chunk(StreamChunk::ContentDelta(content.clone()));
+        if !content.is_empty() {
+            on_chunk(StreamChunk::ContentDelta(content.clone()));
+        }
         let req_str = serde_json::to_string(&req)?;
         let resp = GenerateResponse {
             content: content.clone(),
             thinking: String::new(),
+            tool_calls,
             usage: TokenUsage {
                 input_tokens: (req_str.len() / 4) as u32,
                 cached_input_tokens: 0,

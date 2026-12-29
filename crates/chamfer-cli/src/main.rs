@@ -17,11 +17,12 @@ use chamfer_dream::{
     run_mlx_lora_post_training_pass,
 };
 use chamfer_llm::{
-    DEFAULT_VLLM_EMBEDDING_MODEL, DEFAULT_VLLM_MLX_MODEL, HardwareTier, OllamaProvider,
-    PricingRegistry, ProviderRouter, RoutingPolicy, UserChamferConfig, VllmMlxManager,
-    discover_mlx_models, find_vllm_mlx_binary, infer_default_speculative_drafter,
-    is_offline_mode_configured, normalize_hf_model_id, probe_hardware, recommend_local_config,
-    resolve_local_fused_or_textonly_dir, should_enable_vllm_embedding,
+    DEFAULT_FERMION_MODEL, DEFAULT_VLLM_EMBEDDING_MODEL, DEFAULT_VLLM_MLX_MODEL, FermionManager,
+    HardwareTier, OllamaProvider, PricingRegistry, ProviderRouter, RoutingPolicy,
+    UserChamferConfig, VllmMlxManager, discover_mlx_models, find_fermion_binary,
+    find_vllm_mlx_binary, infer_default_speculative_drafter, is_fermion_model_cached,
+    is_offline_mode_configured, normalize_fermion_model_id, normalize_hf_model_id, probe_hardware,
+    recommend_local_config, resolve_local_fused_or_textonly_dir, should_enable_vllm_embedding,
 };
 use chamfer_sandbox::{ContainerSandbox, NativeOsSandbox};
 use chamfer_swarm::{
@@ -892,6 +893,23 @@ async fn main() -> Result<()> {
                 } else {
                     None
                 };
+                let fermion_specs: Vec<String> = model
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| is_fermion_model_spec(s))
+                    .map(str::to_string)
+                    .collect();
+                let bench_fermion_mgr = if !fermion_specs.is_empty() {
+                    let pricing = PricingRegistry::load_with_repo_overrides(Some(&cli.repo))?;
+                    let fm = FermionManager::default();
+                    fm.ensure_serving_with_progress(&fermion_specs[0], false, &pricing, |msg| {
+                        eprintln!("[Fermion] {msg}")
+                    })
+                    .await?;
+                    Some(fm)
+                } else {
+                    None
+                };
                 let ds = dataset_dir
                     .unwrap_or_else(|| cli.repo.join("eval/datasets/polyglot-benchmark"));
                 let scorecard_res = run_polyglot_benchmark(&PolyglotBenchConfig {
@@ -909,6 +927,9 @@ async fn main() -> Result<()> {
                 .await;
                 if let Some(ref vm) = bench_vllm_mgr {
                     vm.stop_session_child_on_exit();
+                }
+                if let Some(ref fm) = bench_fermion_mgr {
+                    fm.stop_session_child_on_exit();
                 }
                 let scorecard = scorecard_res?;
                 let json_str = serde_json::to_string_pretty(&scorecard)?;
@@ -963,6 +984,23 @@ async fn main() -> Result<()> {
                 } else {
                     None
                 };
+                let fermion_specs: Vec<String> = model
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| is_fermion_model_spec(s))
+                    .map(str::to_string)
+                    .collect();
+                let bench_fermion_mgr = if !fermion_specs.is_empty() {
+                    let pricing = PricingRegistry::load_with_repo_overrides(Some(&cli.repo))?;
+                    let fm = FermionManager::default();
+                    fm.ensure_serving_with_progress(&fermion_specs[0], false, &pricing, |msg| {
+                        eprintln!("[Fermion] {msg}")
+                    })
+                    .await?;
+                    Some(fm)
+                } else {
+                    None
+                };
                 let ds = dataset_dir.unwrap_or_else(|| cli.repo.join("eval/datasets/CRUST-bench"));
                 let scorecard_res = run_crust_benchmark(&CrustBenchConfig {
                     chamfer_repo_root: cli.repo.clone(),
@@ -975,6 +1013,9 @@ async fn main() -> Result<()> {
                 .await;
                 if let Some(ref vm) = bench_vllm_mgr {
                     vm.stop_session_child_on_exit();
+                }
+                if let Some(ref fm) = bench_fermion_mgr {
+                    fm.stop_session_child_on_exit();
                 }
                 let scorecard = scorecard_res?;
                 let json_str = serde_json::to_string_pretty(&scorecard)?;
@@ -1315,7 +1356,9 @@ async fn cmd_interactive_workspace(
         });
     }
 
-    // If launched with `--vllm <model>` (or `--model vllm/<model>` / hardware default), boot MLX asynchronously right away!
+    // If launched with `--vllm <model>`, `--model vllm/<model>`, or `--model fermion/neutrino-2`, boot asynchronously right away!
+    let fermion_mgr = FermionManager::default();
+    let fermion_sup = fermion_mgr.clone();
     if is_vllm_model_spec(initial_model) {
         let vm = vllm_mgr.clone();
         let pr = pricing.clone();
@@ -1325,6 +1368,42 @@ async fn cmd_interactive_workspace(
         tokio::spawn(async move {
             let hf_id = normalize_hf_model_id(&init_m);
             boot_interactive_vllm_model(&vm, &pr, &bus_boot, &hf_id, boot_boost).await;
+        });
+    } else if is_fermion_model_spec(initial_model) {
+        let fm = fermion_mgr.clone();
+        let pr = pricing.clone();
+        let bus_boot = bus.clone();
+        let init_m = initial_model.to_string();
+        tokio::spawn(async move {
+            let model_id = normalize_fermion_model_id(&init_m);
+            bus_boot.publish(SessionEvent::StatusMessage {
+                message: format!(
+                    "Starting Fermion Metal server on :{} with '{model_id}'...",
+                    fm.port()
+                ),
+            });
+            match fm
+                .ensure_serving_with_progress(&model_id, false, &pr, |prog| {
+                    bus_boot.publish(SessionEvent::StatusMessage {
+                        message: prog.to_string(),
+                    });
+                })
+                .await
+            {
+                Ok(st) => {
+                    bus_boot.publish(SessionEvent::StatusMessage {
+                        message: format!(
+                            "Fermion Metal ready on {} serving 'fermion/{model_id}'",
+                            st.endpoint
+                        ),
+                    });
+                }
+                Err(e) => {
+                    bus_boot.publish(SessionEvent::StatusMessage {
+                        message: format!("Fermion startup failed for '{model_id}': {e}"),
+                    });
+                }
+            }
         });
     }
 
@@ -1700,9 +1779,13 @@ async fn cmd_interactive_workspace(
                         match resolve_model_or_cascade(&router_sup, candidate, &[]) {
                             Ok(_) => {
                                 let prev_was_vllm = is_vllm_model_spec(&active_model);
+                                let prev_was_fermion = is_fermion_model_spec(&active_model);
                                 let next_is_vllm = is_vllm_model_spec(candidate);
+                                let next_is_fermion = is_fermion_model_spec(candidate);
                                 active_model = if next_is_vllm && !candidate.contains(',') {
                                     format!("vllm/{}", normalize_hf_model_id(candidate))
+                                } else if next_is_fermion && !candidate.contains(',') {
+                                    format!("fermion/{}", normalize_fermion_model_id(candidate))
                                 } else {
                                     candidate.to_string()
                                 };
@@ -1718,6 +1801,9 @@ async fn cmd_interactive_workspace(
                                         .to_string();
                                     let hf_id = normalize_hf_model_id(&primary_vllm);
                                     persist_interactive_model_selection(&active_model);
+                                    if prev_was_fermion {
+                                        fermion_sup.stop_session_child_on_exit();
+                                    }
                                     let vm_c = vllm_sup.clone();
                                     let pr_c = deps_sup.pricing.clone();
                                     let bus_c = deps_sup.bus.clone();
@@ -1728,10 +1814,59 @@ async fn cmd_interactive_workspace(
                                         )
                                         .await;
                                     });
+                                } else if next_is_fermion {
+                                    let model_id = normalize_fermion_model_id(&active_model);
+                                    persist_interactive_model_selection(&active_model);
+                                    if prev_was_vllm {
+                                        vllm_sup.stop_session_child_on_exit();
+                                    }
+                                    let fm_c = fermion_sup.clone();
+                                    let pr_c = deps_sup.pricing.clone();
+                                    let bus_c = deps_sup.bus.clone();
+                                    tokio::spawn(async move {
+                                        bus_c.publish(SessionEvent::StatusMessage {
+                                            message: format!(
+                                                "Starting Fermion Metal server on :{} with '{model_id}'...",
+                                                fm_c.port()
+                                            ),
+                                        });
+                                        match fm_c
+                                            .ensure_serving_with_progress(
+                                                &model_id,
+                                                false,
+                                                &pr_c,
+                                                |prog| {
+                                                    bus_c.publish(SessionEvent::StatusMessage {
+                                                        message: prog.to_string(),
+                                                    });
+                                                },
+                                            )
+                                            .await
+                                        {
+                                            Ok(st) => {
+                                                bus_c.publish(SessionEvent::StatusMessage {
+                                                    message: format!(
+                                                        "Fermion Metal ready on {} serving 'fermion/{model_id}'",
+                                                        st.endpoint
+                                                    ),
+                                                });
+                                            }
+                                            Err(e) => {
+                                                bus_c.publish(SessionEvent::StatusMessage {
+                                                    message: format!(
+                                                        "Fermion startup failed for '{model_id}': {e}"
+                                                    ),
+                                                });
+                                            }
+                                        }
+                                    });
                                 } else {
                                     persist_interactive_model_selection(&active_model);
                                     if prev_was_vllm {
                                         vllm_sup.stop_session_child_on_exit();
+                                    }
+                                    if prev_was_fermion {
+                                        fermion_sup.stop_session_child_on_exit();
                                     }
                                     deps_sup.bus.publish(SessionEvent::StatusMessage {
                                         message: format!(
@@ -2028,6 +2163,7 @@ async fn cmd_interactive_workspace(
                         let model_p = active_model.clone();
                         let conv_p = window_conversations.clone();
                         let vm_p = vllm_sup.clone();
+                        let fm_p = fermion_sup.clone();
                         deps_sup.bus.publish(SessionEvent::StatusMessage {
                             message: format!(
                                 "Architect designing modular file & wave plan ({model_p})..."
@@ -2052,6 +2188,24 @@ async fn cmd_interactive_workspace(
                             {
                                 deps_p.bus.publish(SessionEvent::StatusMessage {
                                     message: format!("vLLM-MLX server error: {e}"),
+                                });
+                                return;
+                            } else if is_fermion_model_spec(&primary_p)
+                                && let Err(e) = fm_p
+                                    .ensure_serving_with_progress(
+                                        &primary_p,
+                                        false,
+                                        &deps_p.pricing,
+                                        |prog| {
+                                            deps_p.bus.publish(SessionEvent::StatusMessage {
+                                                message: prog.to_string(),
+                                            });
+                                        },
+                                    )
+                                    .await
+                            {
+                                deps_p.bus.publish(SessionEvent::StatusMessage {
+                                    message: format!("Fermion server error: {e}"),
                                 });
                                 return;
                             }
@@ -2242,6 +2396,7 @@ async fn cmd_interactive_workspace(
                     });
 
                     let boost_t = if boost_enabled { 3u8 } else { 1u8 };
+                    let fm_t = fermion_sup.clone();
                     let jh = tokio::spawn(async move {
                         if is_vllm_model_spec(&primary_model)
                             && let Err(e) = ensure_vllm_serving_with_active_lora(
@@ -2262,6 +2417,25 @@ async fn cmd_interactive_workspace(
                             running_t.lock().unwrap().remove(&exec_agent_id);
                             deps_t.bus.publish(SessionEvent::StatusMessage {
                                 message: format!("vLLM-MLX server error: {e}"),
+                            });
+                            return;
+                        } else if is_fermion_model_spec(&primary_model)
+                            && let Err(e) = fm_t
+                                .ensure_serving_with_progress(
+                                    &primary_model,
+                                    false,
+                                    &deps_t.pricing,
+                                    |prog| {
+                                        deps_t.bus.publish(SessionEvent::StatusMessage {
+                                            message: prog.to_string(),
+                                        });
+                                    },
+                                )
+                                .await
+                        {
+                            running_t.lock().unwrap().remove(&exec_agent_id);
+                            deps_t.bus.publish(SessionEvent::StatusMessage {
+                                message: format!("Fermion server error: {e}"),
                             });
                             return;
                         }
@@ -2509,6 +2683,7 @@ async fn cmd_interactive_workspace(
     bus.apply_control(ControlCommand::AbortSession);
     supervisor.abort();
     vllm_mgr.stop_session_child_on_exit();
+    fermion_mgr.stop_session_child_on_exit();
     let _ = std::fs::remove_file(&sock);
     tui_res
 }
@@ -2564,6 +2739,10 @@ fn collect_workspace_relative_files(root: &Path, max_files: usize) -> Vec<String
 fn is_vllm_model_spec(spec: &str) -> bool {
     let trimmed = spec.trim();
     trimmed.starts_with("vllm/") || trimmed.starts_with("vllm-mlx/") || trimmed.starts_with("mlx/")
+}
+
+fn is_fermion_model_spec(spec: &str) -> bool {
+    spec.trim().starts_with("fermion/")
 }
 
 async fn cmd_vllm(repo_dir: &Path, action: VllmAction, emb_override: Option<bool>) -> Result<()> {
@@ -3014,6 +3193,25 @@ async fn discover_interactive_model_catalog(
         }
     }
 
+    // 1b. Local Apple Silicon Fermion Metal model (`fermion/neutrino-2`)
+    let fermion_mgr = FermionManager::default();
+    let fst = fermion_mgr.status().await;
+    if fst.binary_path.is_some() || find_fermion_binary().is_some() || fst.running {
+        let state_tag = if fst.running {
+            format!("[RUNNING :{}]", fst.port)
+        } else if is_fermion_model_cached(DEFAULT_FERMION_MODEL) {
+            "[Cached · 4.84 GB · $0]".to_string()
+        } else {
+            "[Auto-Download HF · 4.84 GB · $0]".to_string()
+        };
+        items.push(ModelPickerItem {
+            spec: format!("fermion/{DEFAULT_FERMION_MODEL}"),
+            detail: format!(
+                "Fermion Neutrino-2 (26.4B Sub-2-Bit Looped Reasoner · 5.9 GB RAM · 32K ctx) {state_tag}"
+            ),
+        });
+    }
+
     // 2. Installed Local Ollama models & cascades
     let ollama = OllamaProvider::new(None, pricing.clone());
     if let Ok(mut local_models) = ollama.list_models().await {
@@ -3191,6 +3389,7 @@ async fn run_repo_command(
                 bus: bus.clone(),
             });
             let vllm_mgr = VllmMlxManager::default().with_embedding_override(emb_override);
+            let fermion_mgr = FermionManager::default();
             let router = router.with_offline(offline_active);
             let (primary_model, llm, cascade_chain) =
                 resolve_model_or_cascade(&router, &model, &cascade)?;
@@ -3205,6 +3404,10 @@ async fn run_repo_command(
                     |_| {},
                 )
                 .await?;
+            } else if is_fermion_model_spec(&primary_model) {
+                fermion_mgr
+                    .ensure_serving_with_progress(&primary_model, false, &pricing, |_| {})
+                    .await?;
             }
             let req = AgentRunRequest {
                 session_id: session_id.clone(),
@@ -3252,6 +3455,7 @@ async fn run_repo_command(
                 }
                 print_human_receipt(&res.receipt);
                 vllm_mgr.stop_session_child_on_exit();
+                fermion_mgr.stop_session_child_on_exit();
             } else {
                 let ticker_handle = if std::io::stderr().is_terminal() {
                     let (_, mut ev_rx) = bus.subscribe();
@@ -3313,6 +3517,7 @@ async fn run_repo_command(
                     th.abort();
                 }
                 vllm_mgr.stop_session_child_on_exit();
+                fermion_mgr.stop_session_child_on_exit();
                 let res = res?;
                 if let Some(ref answer) = res.response_text {
                     println!("{answer}\n");
@@ -3396,6 +3601,7 @@ async fn run_repo_command(
                 bus,
             };
             let vllm_mgr = VllmMlxManager::default().with_embedding_override(emb_override);
+            let fermion_mgr = FermionManager::default();
             let router = router.with_offline(offline_active);
             let (primary_model, llm, cascade_chain) =
                 resolve_model_or_cascade(&router, &model, &cascade)?;
@@ -3410,6 +3616,10 @@ async fn run_repo_command(
                     |_| {},
                 )
                 .await?;
+            } else if is_fermion_model_spec(&primary_model) {
+                fermion_mgr
+                    .ensure_serving_with_progress(&primary_model, false, &deps.pricing, |_| {})
+                    .await?;
             }
             let run_req = AgentRunRequest {
                 session_id,
@@ -3443,6 +3653,7 @@ async fn run_repo_command(
                 let auto_out =
                     run_autonomous_agent_or_subagents(&deps, llm, run_req, None, false).await;
                 vllm_mgr.stop_session_child_on_exit();
+                fermion_mgr.stop_session_child_on_exit();
                 let auto_out = auto_out?;
                 match output {
                     OutputFormat::Json => {
@@ -3457,6 +3668,7 @@ async fn run_repo_command(
             } else {
                 let res = run_single_agent_pipeline(&deps, llm, run_req).await;
                 vllm_mgr.stop_session_child_on_exit();
+                fermion_mgr.stop_session_child_on_exit();
                 let res = res?;
                 match output {
                     OutputFormat::Json => {
@@ -4658,6 +4870,7 @@ async fn cmd_review(
             max_output_tokens: Some(384),
             thinking: ThinkingMode::Off,
             response_format: None,
+            tools: None,
         })
         .await;
     vllm_mgr.stop_session_child_on_exit();

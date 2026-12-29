@@ -1,6 +1,6 @@
 use anyhow::Result;
 use chamfer_agentd::{AgentConfig, build_router, build_runtime_state};
-use chamfer_llm::{PricingRegistry, VllmMlxManager, probe_hardware};
+use chamfer_llm::{FermionManager, PricingRegistry, VllmMlxManager, probe_hardware};
 use chamfer_memory::AgentMemoryStore;
 use chamfer_tools::write_secret;
 use clap::{Parser, Subcommand};
@@ -157,6 +157,19 @@ async fn main() -> Result<()> {
                 if !st.running {
                     tracing::info!("Auto-starting Apple Silicon MLX server for `{model_id}`...");
                     let _ = mgr
+                        .ensure_serving_with_progress(&model_id, true, &pricing, |msg| {
+                            tracing::info!("{msg}");
+                        })
+                        .await;
+                }
+            } else if should_auto_mlx && cfg.model.starts_with("fermion/") {
+                let (_, model_id) = PricingRegistry::split_model_spec(&cfg.model);
+                let pricing = PricingRegistry::load_builtin()?;
+                let fmgr = FermionManager::default();
+                let st = fmgr.status().await;
+                if !st.running {
+                    tracing::info!("Auto-starting Fermion Metal server for `{model_id}`...");
+                    let _ = fmgr
                         .ensure_serving_with_progress(&model_id, true, &pricing, |msg| {
                             tracing::info!("{msg}");
                         })

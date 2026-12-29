@@ -96,6 +96,20 @@ input_cost_per_1m_usd = 0.0
 cached_input_cost_per_1m_usd = 0.0
 output_cost_per_1m_usd = 0.0
 
+# --- Local Apple Silicon Fermion Metal Profiles (16 GB Unified Memory Tier — Sub-2-Bit Neutrino-2) ---
+
+[models."fermion/neutrino-2"]
+provider = "fermion"
+model_name = "neutrino-2"
+preferred_edit_format = "search_replace"
+default_num_ctx = 32768
+temperature = 0.05
+supports_thinking = true
+default_thinking = false
+input_cost_per_1m_usd = 0.0
+cached_input_cost_per_1m_usd = 0.0
+output_cost_per_1m_usd = 0.0
+
 # --- Local Apple Silicon vLLM-MLX Profiles (16 GB Unified Memory Tier — Chamfer Specialists) ---
 
 [models."vllm/chamfer-assistant-30b-k64-v1"]

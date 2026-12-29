@@ -1,0 +1,454 @@
+{
+  "spec_balanced_32k": {
+    "load_sec": 1.02,
+    "initial_phys_gb": 1.135,
+    "initial_kv_mb": 303.3,
+    "ctx_short": {
+      "prompt_tokens": 74,
+      "completion_tokens": 160,
+      "ttft_sec": 1.188,
+      "total_sec": 10.025,
+      "wall_decode_tok_s": 18.11,
+      "server_decode_tok_s": 17.99,
+      "spec_tau": 5.27,
+      "spec_k_eff": 8.47,
+      "phys_gb": 5.937,
+      "res_gb": 5.47,
+      "kv_mb": 303.3,
+      "usage_raw": {
+        "prompt_tokens": 74,
+        "completion_tokens": 160,
+        "total_tokens": 234,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0
+        }
+      },
+      "reasoning_chars": 0,
+      "content_chars": 504,
+      "content_preview": "Here's a concise implementation:\n\n```python\nfrom collections import OrderedDict\nfrom threading import RLock\nfrom time import time\nfrom typing import Hashable, T"
+    },
+    "ctx_1500": {
+      "prompt_tokens": 1504,
+      "completion_tokens": 160,
+      "ttft_sec": 12.728,
+      "total_sec": 20.362,
+      "wall_decode_tok_s": 20.96,
+      "server_decode_tok_s": 20.83,
+      "spec_tau": 4.65,
+      "spec_k_eff": 5.18,
+      "phys_gb": 5.953,
+      "res_gb": 5.47,
+      "kv_mb": 303.3,
+      "usage_raw": {
+        "prompt_tokens": 1504,
+        "completion_tokens": 160,
+        "total_tokens": 1664,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0
+        }
+      },
+      "reasoning_chars": 0,
+      "content_chars": 522,
+      "content_preview": "I can help with the Python implementation, but I don\u2019t have access to your actual messages, deadlines, invoices, or code reviews, so I can\u2019t inspect those direc"
+    },
+    "ctx_4096": {
+      "prompt_tokens": 4029,
+      "completion_tokens": 160,
+      "ttft_sec": 34.691,
+      "total_sec": 43.764,
+      "wall_decode_tok_s": 17.63,
+      "server_decode_tok_s": 17.52,
+      "spec_tau": 3.17,
+      "spec_k_eff": 3.41,
+      "phys_gb": 5.996,
+      "res_gb": 5.47,
+      "kv_mb": 303.3,
+      "usage_raw": {
+        "prompt_tokens": 4029,
+        "completion_tokens": 160,
+        "total_tokens": 4189,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0
+        }
+      },
+      "reasoning_chars": 0,
+      "content_chars": 506,
+      "content_preview": "I can help with the Rust function, but I can\u2019t actually check your messages, deadlines, invoices, or code reviews\u2014I don\u2019t have access to your systems. Here\u2019s a "
+    },
+    "ctx4096_turn2_cached": {
+      "prompt_tokens": 4055,
+      "completion_tokens": 28,
+      "ttft_sec": 0.738,
+      "total_sec": 2.496,
+      "wall_decode_tok_s": 15.93,
+      "server_decode_tok_s": 18.27,
+      "spec_tau": 3.0,
+      "spec_k_eff": 2.44,
+      "phys_gb": 5.997,
+      "res_gb": 5.47,
+      "kv_mb": 303.3,
+      "usage_raw": {
+        "prompt_tokens": 4055,
+        "completion_tokens": 28,
+        "total_tokens": 4083,
+        "prompt_tokens_details": {
+          "cached_tokens": 4027
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0
+        }
+      },
+      "reasoning_chars": 0,
+      "content_chars": 68,
+      "content_preview": "```rust\nfn is_full(&self) -> bool {\n    self.head == self.tail\n}\n```"
+    },
+    "effort_minimal": {
+      "prompt_tokens": 51,
+      "completion_tokens": 159,
+      "ttft_sec": 0.968,
+      "total_sec": 8.932,
+      "wall_decode_tok_s": 19.96,
+      "server_decode_tok_s": 19.46,
+      "spec_tau": 2.68,
+      "spec_k_eff": 2.57,
+      "phys_gb": 5.995,
+      "res_gb": 5.47,
+      "kv_mb": 303.3,
+      "usage_raw": {
+        "prompt_tokens": 51,
+        "completion_tokens": 159,
+        "total_tokens": 210,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 96
+        }
+      },
+      "reasoning_chars": 319,
+      "content_chars": 148,
+      "content_preview": "24 trailing zeros.\n\nReason: count factors of 5 in 100!: \u230a100/5\u230b + \u230a100/25\u230b = 20 + 4 = 24. Factors of 2 are more abundant, so 5s determine the zeros."
+    },
+    "effort_low": {
+      "prompt_tokens": 51,
+      "completion_tokens": 162,
+      "ttft_sec": 0.97,
+      "total_sec": 8.914,
+      "wall_decode_tok_s": 20.39,
+      "server_decode_tok_s": 19.87,
+      "spec_tau": 2.74,
+      "spec_k_eff": 2.5,
+      "phys_gb": 5.995,
+      "res_gb": 5.47,
+      "kv_mb": 303.3,
+      "usage_raw": {
+        "prompt_tokens": 51,
+        "completion_tokens": 162,
+        "total_tokens": 213,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 97
+        }
+      },
+      "reasoning_chars": 320,
+      "content_chars": 152,
+      "content_preview": "24 trailing zeros.\n\nReason: count factors of 5 in 100!:  \n\u230a100/5\u230b + \u230a100/25\u230b = 20 + 4 = 24.  \nFactors of 2 are more abundant, so 5s determine the zeros."
+    },
+    "effort_medium": {
+      "prompt_tokens": 51,
+      "completion_tokens": 183,
+      "ttft_sec": 0.974,
+      "total_sec": 9.809,
+      "wall_decode_tok_s": 20.71,
+      "server_decode_tok_s": 20.24,
+      "spec_tau": 3.2,
+      "spec_k_eff": 3.2,
+      "phys_gb": 5.996,
+      "res_gb": 5.47,
+      "kv_mb": 303.3,
+      "usage_raw": {
+        "prompt_tokens": 51,
+        "completion_tokens": 183,
+        "total_tokens": 234,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 96
+        }
+      },
+      "reasoning_chars": 319,
+      "content_chars": 206,
+      "content_preview": "24 trailing zeros.\n\nReason: trailing zeros come from factors of 10 = 2\u00d75. In 100!, factors of 2 are more abundant than factors of 5, so count factors of 5:\n\n\u230a10"
+    }
+  },
+  "spec_compact_32k": {
+    "load_sec": 1.01,
+    "initial_phys_gb": 1.105,
+    "initial_kv_mb": 261.7,
+    "ctx_short": {
+      "prompt_tokens": 74,
+      "completion_tokens": 160,
+      "ttft_sec": 1.152,
+      "total_sec": 11.062,
+      "wall_decode_tok_s": 16.14,
+      "server_decode_tok_s": 16.04,
+      "spec_tau": 4.68,
+      "spec_k_eff": 8.76,
+      "phys_gb": 5.875,
+      "res_gb": 5.427,
+      "kv_mb": 261.7,
+      "usage_raw": {
+        "prompt_tokens": 74,
+        "completion_tokens": 160,
+        "total_tokens": 234,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0
+        }
+      },
+      "reasoning_chars": 0,
+      "content_chars": 521,
+      "content_preview": "Here's a concise thread-safe LRU cache with TTL expiration:\n\n```python\nfrom collections import OrderedDict\nfrom datetime import datetime, timedelta\nfrom threadi"
+    },
+    "ctx_1500": {
+      "prompt_tokens": 1504,
+      "completion_tokens": 160,
+      "ttft_sec": 12.753,
+      "total_sec": 19.554,
+      "wall_decode_tok_s": 23.53,
+      "server_decode_tok_s": 23.38,
+      "spec_tau": 4.24,
+      "spec_k_eff": 4.11,
+      "phys_gb": 5.892,
+      "res_gb": 5.427,
+      "kv_mb": 261.7,
+      "usage_raw": {
+        "prompt_tokens": 1504,
+        "completion_tokens": 160,
+        "total_tokens": 1664,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0
+        }
+      },
+      "reasoning_chars": 0,
+      "content_chars": 522,
+      "content_preview": "I can help with the Python implementation, but I can\u2019t actually check your live messages, deadlines, invoices, or code reviews unless you provide the data or to"
+    },
+    "ctx_4096": {
+      "prompt_tokens": 4029,
+      "completion_tokens": 160,
+      "ttft_sec": 34.675,
+      "total_sec": 43.818,
+      "wall_decode_tok_s": 17.5,
+      "server_decode_tok_s": 17.39,
+      "spec_tau": 2.3,
+      "spec_k_eff": 2.33,
+      "phys_gb": 5.931,
+      "res_gb": 5.427,
+      "kv_mb": 261.7,
+      "usage_raw": {
+        "prompt_tokens": 4029,
+        "completion_tokens": 160,
+        "total_tokens": 4189,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0
+        }
+      },
+      "reasoning_chars": 0,
+      "content_chars": 510,
+      "content_preview": "I can help with the Rust ring buffer, but I can\u2019t actually check your unread messages, deadlines, invoices, or code reviews\u2014I don\u2019t have access to your systems."
+    }
+  },
+  "spec_fp16_32k": {
+    "load_sec": 1.01,
+    "initial_phys_gb": 1.091,
+    "initial_kv_mb": 1204.0,
+    "ctx_short": {
+      "prompt_tokens": 74,
+      "completion_tokens": 160,
+      "ttft_sec": 1.186,
+      "total_sec": 10.84,
+      "wall_decode_tok_s": 16.57,
+      "server_decode_tok_s": 16.47,
+      "spec_tau": 4.97,
+      "spec_k_eff": 9.38,
+      "phys_gb": 7.259,
+      "res_gb": 6.415,
+      "kv_mb": 1204.0,
+      "usage_raw": {
+        "prompt_tokens": 74,
+        "completion_tokens": 160,
+        "total_tokens": 234,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0
+        }
+      },
+      "reasoning_chars": 0,
+      "content_chars": 521,
+      "content_preview": "Here's a concise thread-safe LRU cache with TTL expiration:\n\n```python\nfrom collections import OrderedDict\nfrom datetime import datetime, timedelta\nfrom threadi"
+    },
+    "ctx_1500": {
+      "prompt_tokens": 1504,
+      "completion_tokens": 160,
+      "ttft_sec": 12.732,
+      "total_sec": 19.712,
+      "wall_decode_tok_s": 22.92,
+      "server_decode_tok_s": 22.78,
+      "spec_tau": 4.42,
+      "spec_k_eff": 4.44,
+      "phys_gb": 7.282,
+      "res_gb": 6.415,
+      "kv_mb": 1204.0,
+      "usage_raw": {
+        "prompt_tokens": 1504,
+        "completion_tokens": 160,
+        "total_tokens": 1664,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0
+        }
+      },
+      "reasoning_chars": 0,
+      "content_chars": 516,
+      "content_preview": "I can help with the Python implementation, but I can\u2019t actually check your live messages, deadlines, invoices, or code reviews\u2014I don\u2019t have access to your syste"
+    },
+    "ctx_4096": {
+      "prompt_tokens": 4029,
+      "completion_tokens": 160,
+      "ttft_sec": 33.76,
+      "total_sec": 42.927,
+      "wall_decode_tok_s": 17.45,
+      "server_decode_tok_s": 17.34,
+      "spec_tau": 3.61,
+      "spec_k_eff": 4.43,
+      "phys_gb": 7.42,
+      "res_gb": 6.415,
+      "kv_mb": 1204.0,
+      "usage_raw": {
+        "prompt_tokens": 4029,
+        "completion_tokens": 160,
+        "total_tokens": 4189,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0
+        }
+      },
+      "reasoning_chars": 0,
+      "content_chars": 504,
+      "content_preview": "I can help with the Rust function, but I can\u2019t actually check your unread messages, deadlines, invoices, or code reviews\u2014I don\u2019t have access to your systems.\n\nH"
+    }
+  },
+  "nospec_balanced_32k": {
+    "load_sec": 1.02,
+    "initial_phys_gb": 0.781,
+    "initial_kv_mb": 303.3,
+    "ctx_short": {
+      "prompt_tokens": 74,
+      "completion_tokens": 160,
+      "ttft_sec": 1.185,
+      "total_sec": 9.781,
+      "wall_decode_tok_s": 18.61,
+      "server_decode_tok_s": 18.5,
+      "spec_tau": null,
+      "spec_k_eff": null,
+      "phys_gb": 5.635,
+      "res_gb": 5.172,
+      "kv_mb": 303.3,
+      "usage_raw": {
+        "prompt_tokens": 74,
+        "completion_tokens": 160,
+        "total_tokens": 234,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0
+        }
+      },
+      "reasoning_chars": 0,
+      "content_chars": 515,
+      "content_preview": "Here's a concise implementation:\n\n```python\nfrom collections import OrderedDict\nfrom datetime import datetime, timedelta\nfrom threading import RLock\nfrom typing"
+    },
+    "ctx_1500": {
+      "prompt_tokens": 1504,
+      "completion_tokens": 160,
+      "ttft_sec": 12.723,
+      "total_sec": 21.386,
+      "wall_decode_tok_s": 18.47,
+      "server_decode_tok_s": 18.35,
+      "spec_tau": null,
+      "spec_k_eff": null,
+      "phys_gb": 5.638,
+      "res_gb": 5.172,
+      "kv_mb": 303.3,
+      "usage_raw": {
+        "prompt_tokens": 1504,
+        "completion_tokens": 160,
+        "total_tokens": 1664,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0
+        }
+      },
+      "reasoning_chars": 0,
+      "content_chars": 519,
+      "content_preview": "I can help with the Python implementation, but I don\u2019t have access to your actual messages, deadlines, invoices, or code reviews, so I can\u2019t inspect those direc"
+    },
+    "ctx_4096": {
+      "prompt_tokens": 4029,
+      "completion_tokens": 160,
+      "ttft_sec": 34.396,
+      "total_sec": 43.145,
+      "wall_decode_tok_s": 18.29,
+      "server_decode_tok_s": 18.17,
+      "spec_tau": null,
+      "spec_k_eff": null,
+      "phys_gb": 5.666,
+      "res_gb": 5.172,
+      "kv_mb": 303.3,
+      "usage_raw": {
+        "prompt_tokens": 4029,
+        "completion_tokens": 160,
+        "total_tokens": 4189,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0
+        }
+      },
+      "reasoning_chars": 0,
+      "content_chars": 506,
+      "content_preview": "I can help with the Rust function, but I can\u2019t actually check your messages, deadlines, invoices, or code reviews\u2014I don\u2019t have access to your systems. Here\u2019s a "
+    }
+  }
+}

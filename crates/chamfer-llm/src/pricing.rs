@@ -138,7 +138,7 @@ impl PricingRegistry {
             let normalized = match prov {
                 "vllm-mlx" | "mlx" => Some("vllm"),
                 "ollama" | "openai" | "anthropic" | "gemini" | "openrouter" | "deepseek"
-                | "vllm" | "llamacpp" | "mock" => Some(prov),
+                | "vllm" | "fermion" | "llamacpp" | "mock" => Some(prov),
                 _ => None,
             };
             if let Some(canon_prov) = normalized {
@@ -157,10 +157,14 @@ impl PricingRegistry {
         if let Some(p) = self.models.get(spec) {
             return p.clone();
         }
-        let is_local = matches!(provider.as_str(), "ollama" | "vllm" | "llamacpp" | "mock");
+        let is_local = matches!(
+            provider.as_str(),
+            "ollama" | "vllm" | "fermion" | "llamacpp" | "mock"
+        );
         let lower = model_name.to_ascii_lowercase();
         let supports_thinking = lower.contains("qwen3")
             || lower.contains("qwen4")
+            || lower.contains("neutrino")
             || lower.contains("gemma-4")
             || lower.contains("gemma4")
             || lower.contains("deepseek-r1")
@@ -169,7 +173,9 @@ impl PricingRegistry {
             provider: provider.clone(),
             model_name,
             preferred_edit_format: EditFormatKind::SearchReplace,
-            default_num_ctx: if provider == "vllm" {
+            default_num_ctx: if provider == "fermion" {
+                32768
+            } else if provider == "vllm" {
                 16384
             } else {
                 self.defaults.default_num_ctx

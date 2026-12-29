@@ -460,4 +460,63 @@ mod tests {
                 .contains("return a + b")
         );
     }
+
+    #[tokio::test]
+    async fn fermion_neutrino2_uses_native_openai_tools_and_tool_role_observations() {
+        use chamfer_core::{MessageRole, NativeToolCall};
+
+        let dir = tempdir().unwrap();
+        let mem = AgentMemoryStore::open(dir.path().join("mem.sqlite")).unwrap();
+        let tools = ToolRegistry::new();
+        tools.register(Arc::new(GmailConnector::new(true)));
+
+        let llm = Arc::new(MockLlmProvider::with_scripted_turns(vec![
+            (
+                String::new(),
+                vec![NativeToolCall {
+                    id: "call_n2_1".into(),
+                    name: "gmail_search".into(),
+                    arguments: json!({"query": "CloudHost"}),
+                }],
+            ),
+            (
+                "Found invoice #INV-88412 for $4,210.00.".to_string(),
+                Vec::new(),
+            ),
+        ]));
+        let agent = AgentOrchestrator::new(
+            "fermion/neutrino-2",
+            llm.clone(),
+            tools,
+            mem,
+            PolicyEngine::default(),
+        );
+        let goal = agent
+            .run_goal("Find the CloudHost invoice in Gmail.")
+            .await
+            .unwrap();
+        assert_eq!(goal.status, GoalStatus::Completed);
+        assert!(
+            goal.final_response
+                .as_deref()
+                .unwrap_or("")
+                .contains("INV-88412")
+        );
+
+        let reqs = llm.recorded_requests();
+        assert_eq!(reqs.len(), 2);
+        // Turn 0 must pass native OpenAI `tools` schema and omit `<tools>` XML tags from system prompt
+        assert!(reqs[0].tools.as_ref().is_some_and(|t| !t.is_empty()));
+        assert!(!reqs[0].messages[0].content.contains("<tools>"));
+        // Turn 1 must pass back assistant `tool_calls` + `role: "tool"` with matching `tool_call_id`
+        assert!(
+            reqs[1]
+                .messages
+                .iter()
+                .any(|m| m.role == MessageRole::Assistant && m.tool_calls.is_some())
+        );
+        assert!(reqs[1].messages.iter().any(|m| {
+            m.role == MessageRole::Tool && m.tool_call_id.as_deref() == Some("call_n2_1")
+        }));
+    }
 }

@@ -196,6 +196,7 @@ public final class AgentAppState {
     public var recommendedModels: [String] = [
         "vllm/chamfer-assistant-30b-k64-v1",
         "vllm/chamfer-qwen3-coder-30b-k64-v1",
+        "fermion/neutrino-2",
         "vllm/chamfer-qwen2.5-coder-14b-v2",
         "vllm/chamfer-qwen3.5-4b-reasoner-v1",
         "ollama/qwen3.5:9b",
@@ -290,13 +291,17 @@ public final class AgentAppState {
         case "runtime_updated":
             if let st = event.state, let msg = event.message {
                 let prev = runtimeStatus
+                let tgt = event.targetModel ?? prev?.targetModel ?? activeModelSlug
+                let missingCmd = tgt.hasPrefix("fermion/")
+                    ? "uv tool install --python /opt/homebrew/bin/python3 --upgrade fermion-research"
+                    : "uv tool install vllm-mlx"
                 runtimeStatus = RuntimeStatus(
                     state: st,
-                    targetModel: event.targetModel ?? prev?.targetModel ?? activeModelSlug,
+                    targetModel: tgt,
                     message: msg,
                     vllmMlxInstalled: st != "missing_runtime" && (prev?.vllmMlxInstalled ?? true),
                     modelCachedLocally: prev?.modelCachedLocally ?? true,
-                    installCommand: st == "missing_runtime" ? "uv tool install vllm-mlx" : prev?.installCommand
+                    installCommand: st == "missing_runtime" ? missingCmd : prev?.installCommand
                 )
             }
             if event.state == "ready" {

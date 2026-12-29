@@ -18,8 +18,8 @@ pub use traits::{
 };
 pub use types::{
     AgentStage, ChatMessage, EditFormatKind, ExecutionReceipt, GenerateRequest, GenerateResponse,
-    HeadlessExitCode, MessageRole, RawWireExchange, StreamChunk, ThinkingMode, TokenBreakdown,
-    TokenUsage, VerificationSummary,
+    HeadlessExitCode, MessageRole, NativeToolCall, RawWireExchange, StreamChunk, ThinkingMode,
+    TokenBreakdown, TokenUsage, VerificationSummary,
 };
 
 #[cfg(test)]

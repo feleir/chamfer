@@ -49,6 +49,7 @@ public enum ChamferTheme {
         let lower = raw.lowercased()
         if lower.contains("chamfer-assistant-30b") { return "Assistant 30B" }
         if lower.contains("chamfer-qwen3-coder-30b") { return "Coder 30B" }
+        if lower.contains("neutrino-2") { return "Neutrino-2 26B" }
         if lower.contains("chamfer-qwen2.5-coder-14b") { return "Coder 14B" }
         if lower.contains("chamfer-qwen3.5-4b") { return "Reasoner 4B" }
         if lower.hasPrefix("ollama/") {

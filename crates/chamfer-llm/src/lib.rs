@@ -1,4 +1,5 @@
 pub mod cloud;
+pub mod fermion;
 pub mod hardware;
 pub mod ollama;
 pub mod pricing;
@@ -6,6 +7,11 @@ pub mod smart_router;
 pub mod vllm_mlx;
 
 pub use cloud::{AnthropicProvider, GeminiProvider, MockLlmProvider, OpenAiCompatProvider};
+pub use fermion::{
+    DEFAULT_FERMION_MODEL, DEFAULT_FERMION_PORT, FERMION_INSTALL_COMMAND, FermionManager,
+    FermionServeOptions, FermionServerStatus, build_fermion_serve_args, find_fermion_binary,
+    is_fermion_model_cached, normalize_fermion_model_id,
+};
 pub use hardware::{
     HardwareProfile, HardwareTier, RecommendedLocalConfig, UserChamferConfig,
     is_offline_mode_configured, probe_hardware, recommend_local_config,
@@ -136,6 +142,18 @@ impl ProviderRouter {
                     "deepseek",
                     "https://api.deepseek.com/v1",
                     Some(key),
+                    self.pricing.clone(),
+                )))
+            }
+            "fermion" => {
+                let base = std::env::var("FERMION_BASE_URL")
+                    .or_else(|_| std::env::var("LOCAL_OPENAI_URL"))
+                    .unwrap_or_else(|_| "http://127.0.0.1:8000/v1".into());
+                self.ensure_loopback_if_offline("fermion", &base)?;
+                Ok(Arc::new(OpenAiCompatProvider::new(
+                    "fermion",
+                    base,
+                    Self::resolve_api_key(&["FERMION_API_KEY"], "fermion_api_key"),
                     self.pricing.clone(),
                 )))
             }
@@ -450,5 +468,45 @@ mod tests {
         assert!(!detect_midstream_repetition_loop(
             "pub fn ok() -> i32 {\n    42\n}\n"
         ));
+    }
+
+    #[test]
+    fn fermion_neutrino2_profile_router_and_serve_args_work_in_offline_mode() {
+        let reg = PricingRegistry::load_builtin().unwrap();
+        let (prov, name) = PricingRegistry::split_model_spec("fermion/neutrino-2");
+        assert_eq!(prov, "fermion");
+        assert_eq!(name, "neutrino-2");
+
+        let prof = reg.profile_for("fermion/neutrino-2");
+        assert_eq!(prof.provider, "fermion");
+        assert!(prof.supports_thinking);
+        assert!(!prof.default_thinking);
+        assert_eq!(prof.default_num_ctx, 32768);
+        assert_eq!(prof.input_cost_per_1m_usd, 0.0);
+        assert!(is_local_provider_spec("fermion/neutrino-2"));
+
+        let offline_router = ProviderRouter::new(reg, None).with_offline(true);
+        assert!(offline_router.resolve("fermion/neutrino-2").is_ok());
+
+        assert_eq!(
+            normalize_fermion_model_id("fermion/FermionResearch/Neutrino-2"),
+            "neutrino-2"
+        );
+        let opts = FermionServeOptions {
+            kv_mode: "compact".into(),
+            ctx: "32k".into(),
+            effort: "none".into(),
+            no_spec: false,
+            max_new_ceiling: 12288,
+        };
+        let args = build_fermion_serve_args("fermion/neutrino-2", "127.0.0.1", 8000, &opts);
+        assert_eq!(args[0], "serve");
+        assert_eq!(args[1], "neutrino-2");
+        assert!(args.contains(&"--kv".to_string()));
+        assert!(args.contains(&"compact".to_string()));
+        assert!(args.contains(&"--effort".to_string()));
+        assert!(args.contains(&"none".to_string()));
+        assert!(args.contains(&"--max-new-ceiling".to_string()));
+        assert!(args.contains(&"12288".to_string()));
     }
 }

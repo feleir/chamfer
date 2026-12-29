@@ -155,16 +155,28 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                LabeledContent("MLX Server Log") {
-                    Button("Open Log") {
-                        let url = URL(fileURLWithPath: "/tmp/chamfer-vllm-mlx-8000.log")
-                        if FileManager.default.fileExists(atPath: url.path) {
-                            NSWorkspace.shared.open(url)
-                        } else {
-                            state.showToast("No MLX log file found yet.")
+                LabeledContent("Local Engine Logs") {
+                    HStack(spacing: 8) {
+                        Button("MLX Log") {
+                            let url = URL(fileURLWithPath: "/tmp/chamfer-vllm-mlx-8000.log")
+                            if FileManager.default.fileExists(atPath: url.path) {
+                                NSWorkspace.shared.open(url)
+                            } else {
+                                state.showToast("No MLX log file found yet.")
+                            }
                         }
+                        .controlSize(.small)
+
+                        Button("Fermion Log") {
+                            let url = URL(fileURLWithPath: "/tmp/chamfer-fermion-8000.log")
+                            if FileManager.default.fileExists(atPath: url.path) {
+                                NSWorkspace.shared.open(url)
+                            } else {
+                                state.showToast("No Fermion log file found yet.")
+                            }
+                        }
+                        .controlSize(.small)
                     }
-                    .controlSize(.small)
                 }
 
                 LabeledContent("Secrets") {

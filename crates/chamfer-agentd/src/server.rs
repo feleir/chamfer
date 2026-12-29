@@ -13,8 +13,9 @@ use axum::{
     routing::{delete, get, post},
 };
 use chamfer_llm::{
-    PricingRegistry, ProviderRouter, VllmMlxManager, find_vllm_mlx_binary, normalize_hf_model_id,
-    resolve_local_fused_or_textonly_dir,
+    FERMION_INSTALL_COMMAND, FermionManager, PricingRegistry, ProviderRouter, VllmMlxManager,
+    find_fermion_binary, find_vllm_mlx_binary, is_fermion_model_cached, normalize_fermion_model_id,
+    normalize_hf_model_id, resolve_local_fused_or_textonly_dir,
 };
 use chamfer_memory::AgentMemoryStore;
 use chamfer_policy::ApprovalDecision;
@@ -48,9 +49,42 @@ pub struct RuntimeStatus {
 impl RuntimeStatus {
     pub fn probe_initial(target_model: &str) -> Self {
         let vllm_installed = is_vllm_mlx_installed();
+        let fermion_installed = find_fermion_binary().is_some();
         let (_, model_id) = PricingRegistry::split_model_spec(target_model);
-        let cached = is_model_cached_locally(&model_id);
-        if target_model.starts_with("vllm/") && !vllm_installed {
+        let cached = if target_model.starts_with("fermion/") {
+            is_fermion_model_cached(&model_id)
+        } else {
+            is_model_cached_locally(&model_id)
+        };
+        if target_model.starts_with("fermion/") {
+            if !fermion_installed {
+                Self {
+                    state: "missing_runtime".into(),
+                    target_model: target_model.to_string(),
+                    message: format!(
+                        "Fermion Metal runtime (`fermion`) is not installed. Run `{FERMION_INSTALL_COMMAND}` in Terminal, or switch models in Settings."
+                    ),
+                    vllm_mlx_installed: false,
+                    model_cached_locally: cached,
+                    install_command: Some(FERMION_INSTALL_COMMAND.into()),
+                }
+            } else {
+                Self {
+                    state: "idle".into(),
+                    target_model: target_model.to_string(),
+                    message: if cached {
+                        "Fermion Neutrino-2 cached on disk (4.84 GB) — loads into Metal in ~1s."
+                            .into()
+                    } else {
+                        "Ready — first launch downloads Neutrino-2 (~4.84 GB) and loads into Metal."
+                            .into()
+                    },
+                    vllm_mlx_installed: true,
+                    model_cached_locally: cached,
+                    install_command: None,
+                }
+            }
+        } else if target_model.starts_with("vllm/") && !vllm_installed {
             Self {
                 state: "missing_runtime".into(),
                 target_model: target_model.to_string(),
@@ -152,20 +186,32 @@ impl AppState {
     }
 
     pub fn update_runtime(&self, state: &str, target_model: &str, message: String) {
-        let vllm_installed = is_vllm_mlx_installed();
+        let is_fermion = target_model.starts_with("fermion/");
+        let runtime_installed = if is_fermion {
+            find_fermion_binary().is_some()
+        } else {
+            is_vllm_mlx_installed()
+        };
         let (_, model_id) = PricingRegistry::split_model_spec(target_model);
-        let cached = is_model_cached_locally(&model_id);
+        let cached = if is_fermion {
+            is_fermion_model_cached(&model_id)
+        } else {
+            is_model_cached_locally(&model_id)
+        };
+        let install_command = if runtime_installed {
+            None
+        } else if is_fermion {
+            Some(FERMION_INSTALL_COMMAND.into())
+        } else {
+            Some("uv tool install vllm-mlx".into())
+        };
         let status = RuntimeStatus {
             state: state.to_string(),
             target_model: target_model.to_string(),
             message: message.clone(),
-            vllm_mlx_installed: vllm_installed,
+            vllm_mlx_installed: runtime_installed,
             model_cached_locally: cached,
-            install_command: if vllm_installed {
-                None
-            } else {
-                Some("uv tool install vllm-mlx".into())
-            },
+            install_command,
         };
         *self.runtime.write().expect("runtime lock poisoned") = status;
         let _ = self
@@ -183,10 +229,12 @@ impl AppState {
     }
 }
 
-/// Spawns a tracked background MLX startup / single-slot model swap and streams live progress
-/// updates to `AppState.runtime` + SSE `/v1/events`.
+/// Spawns a tracked background local-runtime startup / single-slot model swap (`vllm-mlx` or
+/// `fermion serve`) and streams live progress updates to `AppState.runtime` + SSE `/v1/events`.
 pub fn spawn_mlx_warmup(st: AppState, target_model: String) -> bool {
-    if !target_model.starts_with("vllm/") {
+    let is_fermion = target_model.starts_with("fermion/");
+    let is_vllm = target_model.starts_with("vllm/");
+    if !is_vllm && !is_fermion {
         st.update_runtime(
             "ready",
             &target_model,
@@ -194,7 +242,17 @@ pub fn spawn_mlx_warmup(st: AppState, target_model: String) -> bool {
         );
         return false;
     }
-    if !is_vllm_mlx_installed() {
+    if is_fermion && find_fermion_binary().is_none() {
+        st.update_runtime(
+            "missing_runtime",
+            &target_model,
+            format!(
+                "Fermion Metal runtime (`fermion`) is not installed. Run `{FERMION_INSTALL_COMMAND}` in Terminal, or switch models in Settings."
+            ),
+        );
+        return false;
+    }
+    if is_vllm && !is_vllm_mlx_installed() {
         st.update_runtime(
             "missing_runtime",
             &target_model,
@@ -212,8 +270,15 @@ pub fn spawn_mlx_warmup(st: AppState, target_model: String) -> bool {
     }
 
     let (_, model_id) = PricingRegistry::split_model_spec(&target_model);
-    let cached = is_model_cached_locally(&model_id);
-    let initial_msg = if cached {
+    let initial_msg = if is_fermion {
+        if is_fermion_model_cached(&model_id) {
+            format!("Loading Fermion `{model_id}` into Apple Silicon Metal (~1s)...")
+        } else {
+            format!(
+                "First launch: downloading Fermion `{model_id}` (~4.84 GB) & loading into Metal..."
+            )
+        }
+    } else if is_model_cached_locally(&model_id) {
         format!("Loading `{model_id}` into Apple Silicon Metal (~6–10s)...")
     } else {
         format!(
@@ -232,6 +297,62 @@ pub fn spawn_mlx_warmup(st: AppState, target_model: String) -> bool {
             );
             return;
         };
+        if is_fermion {
+            let norm_id = normalize_fermion_model_id(&model_id);
+            let fmgr = FermionManager::default();
+            let cur = fmgr.status().await;
+            if cur.running
+                && cur
+                    .active_models
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(&norm_id))
+            {
+                st.update_runtime(
+                    "ready",
+                    &target_model,
+                    format!("Fermion Metal ready: {norm_id}"),
+                );
+                return;
+            }
+            let st_cb = st.clone();
+            let target_cb = target_model.clone();
+            match fmgr
+                .ensure_serving_with_progress(&norm_id, true, &pricing, |msg| {
+                    st_cb.update_runtime("starting", &target_cb, msg.to_string());
+                })
+                .await
+            {
+                Ok(_) => {
+                    st.update_runtime(
+                        "ready",
+                        &target_model,
+                        format!("Fermion Metal ready: {norm_id}"),
+                    );
+                }
+                Err(err) => {
+                    let after = fmgr.status().await;
+                    if after.running
+                        && after
+                            .active_models
+                            .iter()
+                            .any(|m| m.eq_ignore_ascii_case(&norm_id))
+                    {
+                        st.update_runtime(
+                            "ready",
+                            &target_model,
+                            format!("Fermion Metal ready: {norm_id}"),
+                        );
+                    } else {
+                        st.update_runtime(
+                            "error",
+                            &target_model,
+                            format!("Failed to start Fermion model `{norm_id}`: {err}"),
+                        );
+                    }
+                }
+            }
+            return;
+        }
         let mgr = VllmMlxManager::default();
         let cur = mgr.status().await;
         if cur.running && cur.active_models.iter().any(|m| m == &model_id) {
@@ -275,11 +396,83 @@ pub fn spawn_mlx_warmup(st: AppState, target_model: String) -> bool {
     true
 }
 
-/// Waits smoothly if a local `vllm/*` model is currently warming up, or fails fast with an
-/// actionable install hint if `vllm-mlx` is missing.
+/// Waits smoothly if a local `vllm/*` or `fermion/*` model is currently warming up, or fails fast
+/// with an actionable install hint if its runtime binary is missing.
 async fn wait_for_local_model_ready(st: &AppState, target_model: &str) -> Result<(), String> {
-    if !target_model.starts_with("vllm/") {
+    let is_fermion = target_model.starts_with("fermion/");
+    let is_vllm = target_model.starts_with("vllm/");
+    if !is_vllm && !is_fermion {
         return Ok(());
+    }
+    if is_fermion {
+        if find_fermion_binary().is_none() {
+            let msg = format!(
+                "Fermion Metal runtime (`fermion`) is not installed. Install it with `{FERMION_INSTALL_COMMAND}` in Terminal, or pick another model in Settings."
+            );
+            st.update_runtime("missing_runtime", target_model, msg.clone());
+            return Err(msg);
+        }
+        let (_, model_id) = PricingRegistry::split_model_spec(target_model);
+        let norm_id = normalize_fermion_model_id(&model_id);
+        let fmgr = FermionManager::default();
+        let cur = fmgr.status().await;
+        if cur.running
+            && cur
+                .active_models
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(&norm_id))
+        {
+            st.update_runtime(
+                "ready",
+                target_model,
+                format!("Fermion Metal ready: {norm_id}"),
+            );
+            return Ok(());
+        }
+        let cur_state = st
+            .runtime
+            .read()
+            .expect("runtime lock poisoned")
+            .state
+            .clone();
+        if cur_state != "starting" {
+            let auto_start = st
+                .config
+                .read()
+                .expect("config lock poisoned")
+                .auto_start_mlx;
+            if auto_start {
+                spawn_mlx_warmup(st.clone(), target_model.to_string());
+            } else {
+                return Err(format!(
+                    "Fermion server is not running for `{norm_id}` (auto_start_mlx is disabled). Start it via `fermion serve {norm_id} --kv compact --ctx 32k --effort none`."
+                ));
+            }
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+        while tokio::time::Instant::now() < deadline {
+            let rt = st.runtime.read().expect("runtime lock poisoned").clone();
+            if rt.state == "error" || rt.state == "missing_runtime" {
+                return Err(rt.message);
+            }
+            let s = fmgr.status().await;
+            if s.running
+                && s.active_models
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(&norm_id))
+            {
+                st.update_runtime(
+                    "ready",
+                    target_model,
+                    format!("Fermion Metal ready: {norm_id}"),
+                );
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        }
+        return Err(format!(
+            "Timed out waiting for Fermion model `{norm_id}` to finish loading (check /tmp/chamfer-fermion-8000.log)."
+        ));
     }
     if !is_vllm_mlx_installed() {
         st.update_runtime(
@@ -481,10 +674,23 @@ async fn health(State(st): State<AppState>) -> Json<Value> {
         .expect("experience lock poisoned")
         .clone();
     let mlx_status = VllmMlxManager::default().status().await;
+    let fermion_status = FermionManager::default().status().await;
     let mut rt = st.runtime.read().expect("runtime lock poisoned").clone();
-    if mlx_status.running && rt.state != "ready" {
+    if rt.state != "ready" {
         let (_, target_id) = PricingRegistry::split_model_spec(&rt.target_model);
-        if mlx_status.active_models.iter().any(|m| m == &target_id) {
+        if rt.target_model.starts_with("fermion/") {
+            let norm = normalize_fermion_model_id(&target_id);
+            if fermion_status.running
+                && fermion_status
+                    .active_models
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(&norm))
+            {
+                rt.state = "ready".into();
+                rt.message = format!("Fermion Metal ready: {norm}");
+                *st.runtime.write().expect("runtime lock poisoned") = rt.clone();
+            }
+        } else if mlx_status.running && mlx_status.active_models.iter().any(|m| m == &target_id) {
             rt.state = "ready".into();
             rt.message = format!("Local MLX model ready: {target_id}");
             *st.runtime.write().expect("runtime lock poisoned") = rt.clone();
@@ -738,6 +944,7 @@ async fn get_config(State(st): State<AppState>) -> Json<Value> {
         "recommended_models": [
             "vllm/chamfer-assistant-30b-k64-v1",
             "vllm/chamfer-qwen3-coder-30b-k64-v1",
+            "fermion/neutrino-2",
             "vllm/chamfer-qwen2.5-coder-14b-v2",
             "vllm/chamfer-qwen3.5-4b-reasoner-v1",
             "ollama/qwen3.5:9b",
@@ -786,6 +993,23 @@ async fn update_config(
         )
     })?;
     *st.config.write().expect("config lock poisoned") = new_cfg.clone();
+
+    // If the user switched models for the currently active workspace, swap the local Metal slot cleanly.
+    let active_exp = st
+        .active_experience
+        .read()
+        .expect("experience lock poisoned")
+        .clone();
+    let active_changed = (active_exp == "coder" && new_cfg.coder_model != prev.coder_model)
+        || (active_exp != "coder" && new_cfg.model != prev.model);
+    if active_changed && new_cfg.auto_start_mlx && !st.is_testing_mode() {
+        let next_target = if active_exp == "coder" {
+            new_cfg.coder_model.clone()
+        } else {
+            new_cfg.model.clone()
+        };
+        spawn_mlx_warmup(st.clone(), next_target);
+    }
 
     let _ = st.agent.memory.record_audit(
         None,
@@ -1427,7 +1651,9 @@ async fn recheck_runtime(State(st): State<AppState>) -> Json<Value> {
     };
     let fresh = RuntimeStatus::probe_initial(&target_model);
     *st.runtime.write().expect("runtime lock poisoned") = fresh.clone();
-    if fresh.vllm_mlx_installed && target_model.starts_with("vllm/") {
+    if fresh.vllm_mlx_installed
+        && (target_model.starts_with("vllm/") || target_model.starts_with("fermion/"))
+    {
         spawn_mlx_warmup(st.clone(), target_model);
     }
     let current = st.runtime.read().expect("runtime lock poisoned").clone();

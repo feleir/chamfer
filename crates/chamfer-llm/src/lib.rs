@@ -10,7 +10,7 @@ pub use cloud::{AnthropicProvider, GeminiProvider, MockLlmProvider, OpenAiCompat
 pub use fermion::{
     DEFAULT_FERMION_MODEL, DEFAULT_FERMION_PORT, FERMION_INSTALL_COMMAND, FermionManager,
     FermionServeOptions, FermionServerStatus, build_fermion_serve_args, find_fermion_binary,
-    is_fermion_model_cached, normalize_fermion_model_id,
+    is_fermion_model_cached, normalize_fermion_model_id, should_enable_fermion_spec_calibrate,
 };
 pub use hardware::{
     HardwareProfile, HardwareTier, RecommendedLocalConfig, UserChamferConfig,
@@ -497,6 +497,7 @@ mod tests {
             ctx: "32k".into(),
             effort: "none".into(),
             no_spec: false,
+            spec_calibrate: true,
             max_new_ceiling: 12288,
         };
         let args = build_fermion_serve_args("fermion/neutrino-2", "127.0.0.1", 8000, &opts);
@@ -508,5 +509,24 @@ mod tests {
         assert!(args.contains(&"none".to_string()));
         assert!(args.contains(&"--max-new-ceiling".to_string()));
         assert!(args.contains(&"12288".to_string()));
+
+        // Speculative verify-cost calibration defaults ON for M1-M3, OFF for M4/M5+
+        let m2_hw = HardwareProfile {
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            cpu_brand: "Apple M2".into(),
+            physical_cores: 8,
+            total_ram_gb: 16.0,
+            gpu_backend: "apple-metal-mlx".into(),
+            vram_or_metal_budget_gb: 12.0,
+            tier: HardwareTier::Balanced16Gb,
+            has_vllm_mlx: true,
+            has_ollama: true,
+            has_llama_server: false,
+        };
+        let mut m4_hw = m2_hw.clone();
+        m4_hw.cpu_brand = "Apple M4 Max".into();
+        assert!(should_enable_fermion_spec_calibrate(&m2_hw));
+        assert!(!should_enable_fermion_spec_calibrate(&m4_hw));
     }
 }

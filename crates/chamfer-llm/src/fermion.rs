@@ -1,4 +1,4 @@
-use crate::hardware::probe_hardware;
+use crate::hardware::{HardwareProfile, probe_hardware};
 use crate::pricing::PricingRegistry;
 use crate::vllm_mlx::{
     VllmMlxManager, is_pid_alive, latest_boot_progress_line, read_log_tail,
@@ -23,7 +23,28 @@ pub struct FermionServeOptions {
     pub ctx: String,
     pub effort: String,
     pub no_spec: bool,
+    pub spec_calibrate: bool,
     pub max_new_ceiling: u32,
+}
+
+/// Enables Fermion's startup draft-head GPU verify-cost calibrator (`FERMION_SPEC_CALIBRATE=1`)
+/// by default on Apple M1–M3 chips where verify ratios (`M=2: 2.21×, M=4: 3.18×, M=8: 4.84×` on M2)
+/// diverge from Fermion's M4/M5 priors (`+13.7%` decode at 1.5k ctx: `21.24 -> 24.14 tok/s`).
+pub fn should_enable_fermion_spec_calibrate(hw: &HardwareProfile) -> bool {
+    if let Ok(raw) = std::env::var("FERMION_SPEC_CALIBRATE") {
+        let low = raw.trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "0" | "false" | "no" | "off") {
+            return false;
+        }
+        if matches!(low.as_str(), "1" | "true" | "yes" | "on") {
+            return true;
+        }
+    }
+    if hw.os != "macos" || hw.arch != "aarch64" {
+        return false;
+    }
+    let brand = hw.cpu_brand.to_ascii_lowercase();
+    brand.contains("apple m1") || brand.contains("apple m2") || brand.contains("apple m3")
 }
 
 impl Default for FermionServeOptions {
@@ -52,11 +73,13 @@ impl Default for FermionServeOptions {
         let no_spec = std::env::var("CHAMFER_FERMION_NO_SPEC")
             .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
             .unwrap_or(false);
+        let spec_calibrate = !no_spec && should_enable_fermion_spec_calibrate(&hw);
         Self {
             kv_mode,
             ctx,
             effort: "none".to_string(),
             no_spec,
+            spec_calibrate,
             max_new_ceiling: 12288,
         }
     }
@@ -209,6 +232,9 @@ impl FermionManager {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(log_err));
+        if opts.spec_calibrate {
+            cmd.env("FERMION_SPEC_CALIBRATE", "1");
+        }
         #[cfg(unix)]
         if detach_daemon {
             use std::os::unix::process::CommandExt;

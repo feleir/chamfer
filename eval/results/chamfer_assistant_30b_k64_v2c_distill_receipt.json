@@ -1,0 +1,1 @@
+{"status": "ok", "chunked_gated_delta": true, "steps": 85, "train_samples": 82, "mean_train_loss": 1.3966, "initial_20_loss": 1.7662, "final_20_loss": 1.337, "anchor_kl_nats": 0.00087, "max_rel_frobenius_norm": 0.00764, "peak_metal_gb": 9.677, "adapter_dir": "~/.cache/chamfer/adapters/chamfer-assistant-30b-k64-v2c-lora", "elapsed_sec": 535.66}

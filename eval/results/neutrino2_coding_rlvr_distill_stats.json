@@ -1,0 +1,17 @@
+{
+  "student_model": "chamfer-qwen3-coder-30b-k64-v1",
+  "teacher_model": "fermion/neutrino-2 (adaptive effort)",
+  "total_executable_tasks": 36,
+  "student_passed": 5,
+  "student_failed": 31,
+  "student_by_lang": {
+    "rust": "2/18",
+    "python": "3/18"
+  },
+  "teacher_orpo_rescued": 23,
+  "teacher_missed_on_fail": 8,
+  "verified_sft_anchors": 5,
+  "open_coding_retention_anchors": 24,
+  "total_dataset_rows": 75,
+  "dataset_path": "~/.cache/chamfer/neutrino2_distill_coding_orpo.jsonl"
+}

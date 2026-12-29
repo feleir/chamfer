@@ -1,0 +1,1 @@
+{"status": "ok", "chunked_gated_delta": true, "steps": 93, "train_samples": 75, "mean_train_loss": 0.3025, "initial_20_loss": 0.4003, "final_20_loss": 0.2382, "anchor_kl_nats": 0.0, "max_rel_frobenius_norm": 0.01007, "peak_metal_gb": 11.102, "adapter_dir": "~/.cache/chamfer/adapters/chamfer-qwen3-coder-30b-k64-v2-lora", "elapsed_sec": 713.42}

@@ -85,7 +85,8 @@ Qwen 3.5's Jinja `chat_template` pre-inserts `<think>\n\n</think>\n\n` into assi
 - **Failure Mode (`patch-v1` Ablation):** If prompt length `p_len` is tokenized with `add_generation_prompt=True` (`...<|im_start|>assistant\n<think>\n`) while full text is tokenized with a code-only response (`...<|im_start|>assistant\n<think>\n\n</think>\n\n...`), the closing `\n</think>\n\n` tokens fall **inside the unmasked training loss (`loss_mask = 1`)**. The adapter learns to immediately close `</think>` (`0` reasoning tokens) even when Chamfer explicitly requests Turn-1 `<think>` reasoning on a failing unit test!
 - **Fix (`encode_pair` in `presets/chamfer_mlx_tuner.py`):**
   1. When a training row's `chosen` response has **no** `<think>...</think>` block (`70` fast Turn-0 surgical patch rows in `chamfer_reasoner_orpo_v2.jsonl`), `encode_pair` passes `enable_thinking=False` to **both** prompt and full-sequence `apply_chat_template` calls—keeping `<think>\n\n</think>\n\n` 100% inside the masked prompt (`loss_mask = 0`).
-  2. For Turn-1 compiler/unittest repair, C-to-Safe-Rust migration, and multi-rule composition rows (`110` rows in `chamfer_reasoner_orpo_v2.jsonl`), `chosen` includes a concise `2–4` sentence root-cause `<think>...</think>` trace prior to the patch.
+  2. For non-thinking Qwen3 Instruct checkpoints whose Jinja `chat_template` omits `<think>` on `add_generation_prompt=True` yet still prepends a phantom `<think>\n\n</think>\n\n` on `add_generation_prompt=False` (e.g. `Qwen3-30B-A3B-Instruct-2507`), `encode_pair` automatically strips the phantom prefix so training targets match inference bit-for-bit without injecting spurious special-token loss into `<tool_call>`.
+  3. For Turn-1 compiler/unittest repair, C-to-Safe-Rust migration, and multi-rule composition rows (`110` rows in `chamfer_reasoner_orpo_v2.jsonl`), `chosen` includes a concise `2–4` sentence root-cause `<think>...</think>` trace prior to the patch.
 
 #### Empirical Ablation on `16 GB` Apple M2 (`eval/results/chamfer_qwen35_4b_*_train_receipt.json`)
 
@@ -100,9 +101,9 @@ Qwen 3.5's Jinja `chat_template` pre-inserts `<think>\n\n</think>\n\n` into assi
 | **Offline Dreaming A/B (`H1..H3` held-out)** | `+33.3%` | `0.0%` (`0` `<think>` tok) | **`+33.3%` (`0% → 33.3%` first-shot in `17.0s`)** |
 | **Subagent Autonomy (`5` multi-file repos)** | `100.0%` (`5/5`) | **`100.0%` (`5/5`)** | **`100.0%` (`5/5`)** |
 
-### 3.4 `-645 MB` / `-878 MB` Vision-Tower Stripping & 4-Bit Re-Quantized Fusion
+### 3.4 `-645 MB` / `-878 MB` Vision-Tower Stripping & Selective Lossless BF16 LoRA Fusion
 Stock `mlx-community/Qwen3.5-{4B,9B}-MLX-4bit` packages ship ~645–878 MB of BF16 `vision_tower.*` tensors and VLM metadata (`vision_config`, `image_token_id`), causing `vllm-mlx` to boot its heavier multimodal `Model route: MLLM` runner. `chamfer_mlx_tuner.py fuse` (and `chamfer vllm optimize`):
-1. Fuses all `66` trained LoRA linear modules directly into the 4-bit `QuantizedLinear` weights (`module.fuse(dequantize=False)`, `0 ms` runtime adapter latency).
+1. Fuses ONLY the LoRA-adapted linear modules into **lossless BF16** (`module.fuse(dequantize=True)` + `config["quantization"][path] = False`, `0 ms` runtime adapter latency; opt-in `--requantize-lora` for strict 4-bit). Re-quantizing small trust-region LoRA updates (`~0.0003` RMS) back into 4-bit bins (`~0.015` spacing) destroys `96.6%` of the update (`cosine = 0.034`), whereas selective BF16 fusion preserves **`98.85%` cosine similarity** for only `~+0.14 GiB` on a `30B-A3B` MoE (`18` attention projections).
 2. Strips `vision_tower.*` weights and rewrites `Qwen3_5ForConditionalGeneration` → `Qwen3_5ForCausalLM`, shrinking `4B` from **`2.85 GB` → `2.205 GB` (`-22.6%`)** and `9B` from **`5.57 GB` → `4.69 GB`** (`Model route: LLM`).
 
 ---

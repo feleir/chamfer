@@ -1,0 +1,1 @@
+{"status": "ok", "chunked_gated_delta": true, "steps": 100, "train_samples": 82, "mean_train_loss": 1.9464, "initial_20_loss": 2.8724, "final_20_loss": 1.6227, "anchor_kl_nats": 0.0, "max_rel_frobenius_norm": 0.01323, "peak_metal_gb": 9.663, "adapter_dir": "~/.cache/chamfer/adapters/chamfer-assistant-30b-k64-v2-distill-lora", "elapsed_sec": 739.23}

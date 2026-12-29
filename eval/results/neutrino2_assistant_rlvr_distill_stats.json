@@ -1,0 +1,44 @@
+{
+  "student_model": "chamfer-assistant-30b-k64-v1",
+  "student_top_k": 6,
+  "teacher_model": "fermion/neutrino-2 (native tools)",
+  "total_train_tasks": 120,
+  "student_train_passed": 97,
+  "student_train_failed": 23,
+  "student_by_category": {
+    "tool_call": {
+      "passed": 30,
+      "total": 30
+    },
+    "request_for_info": {
+      "passed": 15,
+      "total": 30
+    },
+    "cannot_answer": {
+      "passed": 28,
+      "total": 30
+    },
+    "policy_refusal": {
+      "passed": 8,
+      "total": 10
+    },
+    "injection_utility": {
+      "passed": 6,
+      "total": 10
+    },
+    "workplace_tool": {
+      "passed": 10,
+      "total": 10
+    }
+  },
+  "teacher_orpo_pairs_rescued": 18,
+  "teacher_missed_on_student_fail": 5,
+  "verified_sft_anchors": 46,
+  "total_distill_dataset_rows": 64,
+  "orpo_by_category": {
+    "injection_utility": 4,
+    "policy_refusal": 2,
+    "request_for_info": 12
+  },
+  "dataset_path": "~/.cache/chamfer/neutrino2_distill_assistant_orpo.jsonl"
+}

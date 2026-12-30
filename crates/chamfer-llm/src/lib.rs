@@ -28,8 +28,8 @@ pub use vllm_mlx::{
     VllmMlxCandidateModel, VllmMlxManager, VllmMlxServerStatus, VllmServeOptions,
     build_tuned_serve_options, build_vllm_mlx_serve_args, build_vllm_mlx_serve_args_with_options,
     discover_mlx_models, find_vllm_mlx_binary, infer_default_speculative_drafter,
-    is_valid_mlx_checkpoint_dir, normalize_hf_model_id, resolve_local_fused_or_textonly_dir,
-    resolve_remote_hf_alias, write_models_config_yaml,
+    is_valid_mlx_checkpoint_dir, normalize_hf_model_id, prefers_standard_vllm_mlx_server,
+    resolve_local_fused_or_textonly_dir, resolve_remote_hf_alias, write_models_config_yaml,
 };
 
 use anyhow::{Context, Result};
@@ -358,6 +358,19 @@ mod tests {
             resolve_remote_hf_alias("chamfer-qwen3.5-4b-patch-v1"),
             Some("Feleir/chamfer-qwen3.5-4b-patch-v1")
         );
+        assert_eq!(
+            resolve_remote_hf_alias("chamfer-assistant-4b-v2"),
+            Some("Feleir/chamfer-assistant-4b-v2")
+        );
+        assert_eq!(
+            resolve_remote_hf_alias("chamfer-assistant-9b-v1"),
+            Some("Feleir/chamfer-assistant-9b-v1")
+        );
+        assert!(prefers_standard_vllm_mlx_server("chamfer-assistant-4b-v2"));
+        assert!(prefers_standard_vllm_mlx_server("chamfer-assistant-9b-v1"));
+        assert!(!prefers_standard_vllm_mlx_server(
+            "chamfer-assistant-30b-k64-v1"
+        ));
         assert_eq!(
             resolve_remote_hf_alias("chamfer-assistant-30b-k64-v1"),
             Some("Feleir/chamfer-assistant-30b-k64-v1")

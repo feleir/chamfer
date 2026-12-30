@@ -15,7 +15,7 @@ use axum::{
 use chamfer_llm::{
     FERMION_INSTALL_COMMAND, FermionManager, PricingRegistry, ProviderRouter, VllmMlxManager,
     find_fermion_binary, find_vllm_mlx_binary, is_fermion_model_cached, normalize_fermion_model_id,
-    normalize_hf_model_id, resolve_local_fused_or_textonly_dir,
+    normalize_hf_model_id, prefers_standard_vllm_mlx_server, resolve_local_fused_or_textonly_dir,
 };
 use chamfer_memory::AgentMemoryStore;
 use chamfer_policy::ApprovalDecision;
@@ -279,10 +279,20 @@ pub fn spawn_mlx_warmup(st: AppState, target_model: String) -> bool {
             )
         }
     } else if is_model_cached_locally(&model_id) {
-        format!("Loading `{model_id}` into Apple Silicon Metal (~6–10s)...")
+        format!("Loading `{model_id}` into Apple Silicon Metal (~4–10s)...")
     } else {
+        let low = model_id.to_ascii_lowercase();
+        let approx_size = if low.contains("4b") {
+            "~2.21 GiB"
+        } else if low.contains("9b") {
+            "~4.69 GiB"
+        } else if low.contains("14b") {
+            "~6.41 GiB"
+        } else {
+            "~7.46 GiB"
+        };
         format!(
-            "First launch: downloading `{model_id}` (~7.46 GiB) from Hugging Face Hub & loading into Metal..."
+            "First launch: downloading `{model_id}` ({approx_size}) from Hugging Face Hub & loading into Metal..."
         )
     };
     st.update_runtime("starting", &target_model, initial_msg);
@@ -361,12 +371,18 @@ pub fn spawn_mlx_warmup(st: AppState, target_model: String) -> bool {
         }
         let st_cb = st.clone();
         let target_cb = target_model.clone();
-        match mgr
-            .ensure_speculative_serving_with_progress(&model_id, None, true, &pricing, |msg| {
+        let start_res = if prefers_standard_vllm_mlx_server(&model_id) {
+            mgr.ensure_serving_with_progress(&model_id, true, &pricing, |msg| {
                 st_cb.update_runtime("starting", &target_cb, msg.to_string());
             })
             .await
-        {
+        } else {
+            mgr.ensure_speculative_serving_with_progress(&model_id, None, true, &pricing, |msg| {
+                st_cb.update_runtime("starting", &target_cb, msg.to_string());
+            })
+            .await
+        };
+        match start_res {
             Ok(_) => {
                 st.update_runtime(
                     "ready",
@@ -942,9 +958,11 @@ async fn get_config(State(st): State<AppState>) -> Json<Value> {
         "config": cfg,
         "config_path": st.config_path.display().to_string(),
         "recommended_models": [
+            "vllm/chamfer-assistant-4b-v2",
+            "vllm/chamfer-assistant-9b-v1",
+            "fermion/neutrino-2",
             "vllm/chamfer-assistant-30b-k64-v1",
             "vllm/chamfer-qwen3-coder-30b-k64-v1",
-            "fermion/neutrino-2",
             "vllm/chamfer-qwen2.5-coder-14b-v2",
             "vllm/chamfer-qwen3.5-4b-reasoner-v1",
             "ollama/qwen3.5:9b",

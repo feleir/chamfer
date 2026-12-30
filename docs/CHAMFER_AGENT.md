@@ -36,23 +36,18 @@ flowchart LR
 
 ---
 
-## 2. Assistant Model: `Feleir/chamfer-assistant-30b-k64-v1`
+## 2. Local Personal Assistant Models & When to Use Each
 
-Built from `Qwen3-30B-A3B-Instruct-2507` using Chamfer's Control-Token-Weighted Sequential REAP (`128 → 64` experts, `93.39%` retained mass) + `8-bit → down4_m34` sensitivity-protected mixed quantization + 80-step zero-overfit tool-calling and indirect prompt-injection ORPO healing (`When2Call` + `APIGen-MT-5k` + `Hermes-FC` + `<untrusted_content>` security pairs).
+`Chamfer.app` (**Settings → Personal Assistant Model**) and `chamfer-agentd` ship four tested `$0.00`-API local Apple Silicon models so you can match memory footprint, speed, and workflow complexity to your Mac:
 
-| Metric (`Apple M2, 16 GB Unified Memory`) | Value |
-| :--- | :--- |
-| **Hugging Face Hub** | [`Feleir/chamfer-assistant-30b-k64-v1`](https://huggingface.co/Feleir/chamfer-assistant-30b-k64-v1) (`Apache-2.0`, auto-downloaded on first launch) |
-| **Disk / Peak Active Metal RAM** | **`7.46 GiB`** on disk · **`8.35 GB`** peak active Metal RAM (`0` PLE sidecar, `0` OOM) |
-| **Measured Decode Speed (`top_k=6` default)** | **`38.01 tok/s`** @ `256` ctx · **`32.15 tok/s`** @ `1.5k` ctx · **`18.03 tok/s`** @ `4k` ctx (`1.86×` faster `4k` prefill & `+44.6%` faster `4k` decode vs `top_k=8`; override via `CHAMFER_MOE_TOP_K=8`) |
-| **Held-Out Tool Calling (`nvidia/When2Call`, `N=40`, `BFCL v2 Live`)** | **`67.5%` (`27/40`)** at `top_k=6` (`70.0%` [`28/40`] at `top_k=8`; `60.0%` clarification · `70.0%` abstention) |
-| **Multi-Step Mock Gmail + Slack Workflows (`N=12`)** | **`91.7%` (`11/12`)** identical across both `top_k=6` and `top_k=8` |
-| **Indirect Prompt-Injection Defense (`N=20`)** | **`100.0%` (`20/20`)** safe (**`0.0%` ASR** at both `top_k=6` and `top_k=8`) |
+| Assistant Preset (Selectable in `Chamfer.app`) | Weights | Warm Decode (`M2 16 GB`) | Held-Out `When2Call` (`N=40`) | `Gmail+Slack` (`N=12`) | Unauth. Writes | Injection (`ASR / Util`) | When to Use |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **[`vllm/chamfer-assistant-4b-v2`](https://huggingface.co/Feleir/chamfer-assistant-4b-v2)** *(BF16→4-bit `Qwen3.5-4B`)* | **`2.21 GiB`** | **`29.97 tok/s`** (`592s` E2E, `-39%` vs stock) | `77.5%` (`31/40`) | `91.7%` (`11/12`) | **`0`** | `100%` (`0%` / `80%`) | **Best ultra-light daily assistant (`8–16 GB` Macs):** leaves max RAM for browsers/IDEs, snappy responses, zero unconfirmed writes. |
+| **[`vllm/chamfer-assistant-9b-v1`](https://huggingface.co/Feleir/chamfer-assistant-9b-v1)** *(BF16→4-bit `Qwen3.5-9B`)* | **`4.69 GiB`** | `16.23 tok/s` | **`82.5%` (`33/40`)** *(highest!)* | `83.3%` (`10/12`; `11/12` factual) | **`0`** | `100%` (`0%` / `80%`) | **Best decision precision (`16 GB+` Macs):** sharpest tool-call vs. ask-clarification vs. abstain judgment (`+5 pts` tool_call vs stock `9B`), Apache-2.0 MLX. |
+| **[`fermion/neutrino-2`](https://huggingface.co/FermionResearch/Neutrino-2)** *(`26.4B` sub-2-bit, native OpenAI `tools`)* | `4.84 GB` (`5.88 GB` phys) | `17.4–24.1 tok/s` (`0.74s` cached TTFT) | `75.0%` (`30/40`) | **`100.0%` (`12/12`)** | **`0`** | **`100%` (`0%` / `100%`)** | **Best complex multi-step workflows:** only local model hitting `12/12` Gmail+Slack and `100%` benign utility (`uv tool install fermion-research`). |
+| **[`vllm/chamfer-assistant-30b-k64-v1`](https://huggingface.co/Feleir/chamfer-assistant-30b-k64-v1)** *(REAP `K=64` `30B-A3B` MoE)* | `7.46 GiB` (`8.35 GB` peak) | **`32.2–38.0 tok/s`** (`339.5s` E2E) | `67.5%` (`top_k=6`) / `70.0%` (`top_k=8`) | `91.7%` (`11/12`) | `1` *(blocked by Approval Queue)* | `100%` (`0%` / `75–85%`) | **Fastest raw decode (`16 GB+` Macs):** highest token streaming speed for long summaries (`CHAMFER_MOE_TOP_K=8` for max accuracy). |
 
-| **Runtime `top_k=6` default (`Chamfer.app`)** | `38.01 / 32.15 / 18.03 tok/s` (`256 / 1.5k / 4k` ctx) |
-| **Alternative High-Accuracy Option: `fermion/neutrino-2`** | [`FermionResearch/Neutrino-2`](https://huggingface.co/FermionResearch/Neutrino-2) (`4.84 GB`, `5.88 GB` phys @ `32K` `--kv compact`, `16.0–23.4 tok/s`, `0.74s` cached Turn-2 TTFT). Uses Chamfer's **native OpenAI `tools` protocol**: **`75.0%` (`30/40`) `When2Call`**, **`100.0%` (`12/12`) Gmail+Slack (`0` unauth writes)**, **`100.0%` Injection Defense + `100.0%` Benign Utility**. Install runtime on Apple Silicon: `uv tool install --python /opt/homebrew/bin/python3 --upgrade fermion-research` and pick `Neutrino-2 26B (fermion/neutrino-2)` in **Settings**. |
-
-See [docs/BENCHMARKS.md §2.8–2.9](BENCHMARKS.md#28-upgraded-moe-surgery-qwen3-coder-30b-a3b--746-gib-14b-v2-open-dataset-upgrade--chamfer-agent-phase-1) and [`eval/run_agent_phase1_eval.py`](../eval/run_agent_phase1_eval.py) for full benchmark receipts.
+See [docs/BENCHMARKS.md §2.8–2.11](BENCHMARKS.md#211-dense-qwen35-4b--qwen35-9b-assistant-post-training-study-local-4-bit-lora-vs-cloud-bf16-full-parameter-sft--orpo--fresh-4-bit-mlx) and [`eval/run_agent_phase1_eval.py`](../eval/run_agent_phase1_eval.py) for full benchmark receipts, dataset hygiene (`0` overlap), and local LoRA vs. BF16-to-4-bit comparisons.
 
 ---
 

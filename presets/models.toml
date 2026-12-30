@@ -112,6 +112,54 @@ output_cost_per_1m_usd = 0.0
 
 # --- Local Apple Silicon vLLM-MLX Profiles (16 GB Unified Memory Tier — Chamfer Specialists) ---
 
+[models."vllm/chamfer-assistant-4b-v2"]
+provider = "vllm"
+model_name = "chamfer-assistant-4b-v2"
+preferred_edit_format = "search_replace"
+default_num_ctx = 16384
+temperature = 0.1
+supports_thinking = true
+default_thinking = false
+input_cost_per_1m_usd = 0.0
+cached_input_cost_per_1m_usd = 0.0
+output_cost_per_1m_usd = 0.0
+
+[models."vllm/Feleir/chamfer-assistant-4b-v2"]
+provider = "vllm"
+model_name = "Feleir/chamfer-assistant-4b-v2"
+preferred_edit_format = "search_replace"
+default_num_ctx = 16384
+temperature = 0.1
+supports_thinking = true
+default_thinking = false
+input_cost_per_1m_usd = 0.0
+cached_input_cost_per_1m_usd = 0.0
+output_cost_per_1m_usd = 0.0
+
+[models."vllm/chamfer-assistant-9b-v1"]
+provider = "vllm"
+model_name = "chamfer-assistant-9b-v1"
+preferred_edit_format = "search_replace"
+default_num_ctx = 16384
+temperature = 0.1
+supports_thinking = true
+default_thinking = false
+input_cost_per_1m_usd = 0.0
+cached_input_cost_per_1m_usd = 0.0
+output_cost_per_1m_usd = 0.0
+
+[models."vllm/Feleir/chamfer-assistant-9b-v1"]
+provider = "vllm"
+model_name = "Feleir/chamfer-assistant-9b-v1"
+preferred_edit_format = "search_replace"
+default_num_ctx = 16384
+temperature = 0.1
+supports_thinking = true
+default_thinking = false
+input_cost_per_1m_usd = 0.0
+cached_input_cost_per_1m_usd = 0.0
+output_cost_per_1m_usd = 0.0
+
 [models."vllm/chamfer-assistant-30b-k64-v1"]
 provider = "vllm"
 model_name = "chamfer-assistant-30b-k64-v1"

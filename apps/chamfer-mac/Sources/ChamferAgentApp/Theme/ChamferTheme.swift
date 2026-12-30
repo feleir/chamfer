@@ -47,6 +47,8 @@ public enum ChamferTheme {
     /// Converts raw `provider/model-slug` strings into concise human-friendly names for pills and headers.
     public static func friendlyModelName(_ raw: String) -> String {
         let lower = raw.lowercased()
+        if lower.contains("chamfer-assistant-4b") { return "Assistant 4B v2" }
+        if lower.contains("chamfer-assistant-9b") { return "Assistant 9B v1" }
         if lower.contains("chamfer-assistant-30b") { return "Assistant 30B" }
         if lower.contains("chamfer-qwen3-coder-30b") { return "Coder 30B" }
         if lower.contains("neutrino-2") { return "Neutrino-2 26B" }

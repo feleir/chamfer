@@ -73,6 +73,9 @@ struct SettingsView: View {
                         Text(state.config.model).tag(state.config.model)
                     }
                 }
+                Text("4B v2: 2.2 GB · ~30 tok/s · ultra-light daily | 9B v1: 4.7 GB · 82.5% When2Call | Neutrino-2: 4.8 GB · 12/12 workflows | 30B MoE: 7.5 GB · fastest raw decode")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 TextField("Custom model ID", text: $state.config.model)
                     .font(.caption.monospaced())
             }

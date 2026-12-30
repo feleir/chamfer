@@ -198,6 +198,7 @@ def chat_complete(
         payload["reasoning_effort"] = reasoning_effort
         if reasoning_effort == "none":
             payload["enable_thinking"] = False
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
     req = urllib.request.Request(
         endpoint.rstrip("/") + "/chat/completions",
         data=json.dumps(payload).encode("utf-8"),

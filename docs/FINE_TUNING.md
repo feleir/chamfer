@@ -409,3 +409,32 @@ chamfer vllm start chamfer-qwen3-coder-30b-k64-v1 --speculative
 ```
 
 *(For Chamfer Agent Phase 1, swap the source to `mlx-community/Qwen3-30B-A3B-Instruct-2507-8bit`, use `agent_tool_calib_v1.jsonl` / `agent_tool_orpo_v1.jsonl` / `agent_anchor_replay.jsonl`, and evaluate via `python3 eval/run_agent_phase1_eval.py`.)*
+
+### 6.7 Full-Parameter Cloud BF16 SFT + ORPO → Fresh 4-Bit MLX Conversion (`Qwen3.5-4B` & `Qwen3.5-9B`, `~$1.60–$2.60`/Run)
+
+As shown in [docs/BENCHMARKS.md §2.11](BENCHMARKS.md#211-dense-qwen35-4b--qwen35-9b-assistant-post-training-study-local-4-bit-lora-vs-cloud-bf16-full-parameter-sft--orpo--fresh-4-bit-mlx), local 4-bit LoRA on dense `Qwen3.5` models suffers either `96.7%` weight-delta erasure on 4-bit re-quantization (`cosine = 0.0328`) or `+2.05 GiB` / `-28%` decode slowdown on selective BF16 fusion. Training **full-parameter BF16** on a single cloud `A100 80GB` (`~46 min` for `4B`, `~75 min` for `9B`) and quantizing **fresh from BF16 to 4-bit MLX** eliminates both problems while keeping exact stock size (`2.205 GiB` `4B` @ `29.97 tok/s`; `4.692 GiB` `9B` @ `16.23 tok/s`).
+
+- **Published `v1`/`v2` Benchmark-Disjoint Dataset:** [`datasets/Feleir/chamfer-assistant-4b-dataset`](https://huggingface.co/datasets/Feleir/chamfer-assistant-4b-dataset) (`3,756` SFT + `2,136` ORPO rows in `v2`, including `300` multi-hop `search_first` / `chain_without_narrating` trajectories).
+- **Published Full-Parameter BF16 Checkpoints:** [`Feleir/chamfer-assistant-4b-v2-bf16`](https://huggingface.co/Feleir/chamfer-assistant-4b-v2-bf16) (`4.21B`, `45.9 min`, `40.91 GB` VRAM, ORPO margin `+5.69`) and [`Feleir/chamfer-assistant-9b-bf16`](https://huggingface.co/Feleir/chamfer-assistant-9b-bf16) (`8.95B`, `74.5 min`, `55.57 GB` VRAM w/ `AdamW8bit`, ORPO margin `+5.89`).
+
+```bash
+# 1. Build the strictly benchmark-disjoint v2 Assistant dataset locally (0 overlap vs When2Call / Phase-1 eval)
+python3 eval/build_chamfer_assistant_4b_dataset.py --out-dir /tmp/chamfer-assistant-v2-ds
+
+# 2. On an A100/H100 80GB pod (CUDA 12.x): install flash-linear-attention (Triton chunk_gated_delta_rule, >15x faster)
+#    and run full-parameter BF16 SFT -> ORPO -> smoke test -> Hugging Face upload:
+export HF_TOKEN="<your-write-token>"
+export BASE_MODEL="Qwen/Qwen3.5-4B"          # or "Qwen/Qwen3.5-9B" (uses --micro-batch 2 --optim-8bit)
+export HF_DATASET_REPO="Feleir/chamfer-assistant-4b-dataset"
+export HF_OUTPUT_REPO="<your-org>/chamfer-assistant-4b-v2-bf16"
+bash presets/runpod_launch_4b_assistant.sh
+
+# 3. Back on Apple Silicon (16 GB+): download BF16 to /tmp (avoids orphaned HF hub blobs),
+#    quantize fresh to 4-bit MLX, strip unused vision tower, and benchmark:
+MLX_PY=~/.local/share/uv/tools/vllm-mlx/bin/python
+$MLX_PY -c "from huggingface_hub import snapshot_download; snapshot_download('Feleir/chamfer-assistant-4b-v2-bf16', local_dir='/tmp/chamfer-4b-v2-bf16')"
+$MLX_PY -m mlx_lm convert --hf-path /tmp/chamfer-4b-v2-bf16 -q --q-bits 4 --q-group-size 64 --mlx-path /tmp/chamfer-4b-v2-raw
+rm -rf /tmp/chamfer-4b-v2-bf16
+$MLX_PY presets/chamfer_mlx_tuner.py fuse --model /tmp/chamfer-4b-v2-raw --output-dir ~/.cache/chamfer/fused/chamfer-assistant-4b-v2
+rm -rf /tmp/chamfer-4b-v2-raw
+```

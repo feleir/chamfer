@@ -1,0 +1,1 @@
+{"status": "ok", "chunked_gated_delta": true, "steps": 160, "train_samples": 146, "mean_train_loss": 0.5137, "initial_20_loss": 0.6609, "final_20_loss": 0.4323, "anchor_kl_nats": 0.0, "max_rel_frobenius_norm": 0.00876, "peak_metal_gb": 11.262, "adapter_dir": "~/.cache/chamfer/adapters/chamfer-qwen35-9b-neutrino2-v1-lora", "elapsed_sec": 3600.42}

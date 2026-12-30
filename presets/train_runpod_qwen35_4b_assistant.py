@@ -89,20 +89,55 @@ def load_jsonl_rows(path_or_hf: str, filename: Optional[str] = None) -> List[Dic
     return [json.loads(l) for l in src.read_text(encoding="utf-8").splitlines() if l.strip()]
 
 
-def forward_assistant_nll(model: Any, ids: List[int], prompt_len: int, device: torch.device) -> torch.Tensor:
-    """Computes exact mean cross-entropy strictly over assistant target tokens (`pos >= prompt_len`).
-    Uses `logits_to_keep` so Qwen3.5's 248,320-vocab lm_head only materializes answer logits!"""
-    inp = torch.tensor(ids[:-1], dtype=torch.long, device=device).unsqueeze(0)
-    tgt = torch.tensor(ids[1:], dtype=torch.long, device=device).unsqueeze(0)
-    ans_start = max(prompt_len - 1, 0)
-    targets = tgt[:, ans_start:]
-    keep = int(targets.size(1))
-    out = model(input_ids=inp, use_cache=False, logits_to_keep=keep)
+def forward_assistant_nll_batch(
+    model: Any,
+    batch_items: List[Tuple[List[int], int]],
+    pad_id: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Computes exact per-example mean cross-entropy `[B]` strictly over assistant target tokens.
+    Pads right to a multiple of 64 so Triton FLA kernels never re-JIT, and uses `logits_to_keep`
+    so Qwen3.5's 248,320-vocab lm_head skips masked prompt prefixes!"""
+    B = len(batch_items)
+    max_inp = max(len(ids) - 1 for ids, _ in batch_items)
+    t_pad = ((max_inp + 63) // 64) * 64
+    inp = torch.full((B, t_pad), pad_id, dtype=torch.long, device=device)
+    attn_mask = torch.zeros((B, t_pad), dtype=torch.long, device=device)
+    labels = torch.full((B, t_pad), -100, dtype=torch.long, device=device)
+
+    min_ans_start = t_pad
+    for i, (ids, plen) in enumerate(batch_items):
+        L = len(ids) - 1
+        inp[i, :L] = torch.tensor(ids[:-1], dtype=torch.long, device=device)
+        attn_mask[i, :L] = 1
+        ans_start = max(plen - 1, 0)
+        min_ans_start = min(min_ans_start, ans_start)
+        labels[i, ans_start:L] = torch.tensor(ids[ans_start + 1 :], dtype=torch.long, device=device)
+
+    keep = max(t_pad - min_ans_start, 1)
+    out = model(input_ids=inp, attention_mask=attn_mask, use_cache=False, logits_to_keep=keep)
     logits = out.logits
     if logits.size(1) != keep:
-        logits = logits[:, ans_start:, :]
-    logits = logits.float()
-    return F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1), reduction="mean")
+        logits = logits[:, min_ans_start:, :]
+    sub_labels = labels[:, min_ans_start:]
+    tok_ce = F.cross_entropy(
+        logits.float().reshape(-1, logits.size(-1)),
+        sub_labels.reshape(-1),
+        ignore_index=-100,
+        reduction="none",
+    ).view(B, -1)
+    valid = (sub_labels != -100).float()
+    return (tok_ce * valid).sum(dim=1) / valid.sum(dim=1).clamp(min=1.0)
+
+
+def build_length_bucketed_batches(items: List[Any], key_fn: Any, micro_batch: int, rng: random.Random) -> List[List[Any]]:
+    """Groups near-equal length sequences into micro-batches (minimizes padding & Triton JIT),
+    then shuffles batch order for clean SGD dynamics."""
+    # Add small jitter before sorting so batches vary slightly across epochs
+    ordered = sorted(items, key=lambda x: key_fn(x) + rng.randint(-24, 24))
+    batches = [ordered[i : i + micro_batch] for i in range(0, len(ordered), micro_batch)]
+    rng.shuffle(batches)
+    return batches
 
 
 def cosine_lr(step: int, total_steps: int, base_lr: float, min_ratio: float = 0.1, warmup_frac: float = 0.05) -> float:
@@ -113,25 +148,33 @@ def cosine_lr(step: int, total_steps: int, base_lr: float, min_ratio: float = 0.
     return base_lr * (min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + math.cos(math.pi * progress)))
 
 
+def make_optimizer(trainable: List[torch.nn.Parameter], lr: float, optimizer_kind: str) -> torch.optim.Optimizer:
+    if optimizer_kind == "adamw8bit":
+        import bitsandbytes as bnb  # type: ignore[import-not-found]
+        return bnb.optim.AdamW8bit(trainable, lr=lr, weight_decay=0.01, betas=(0.9, 0.95))
+    return torch.optim.AdamW(trainable, lr=lr, weight_decay=0.01, betas=(0.9, 0.95), fused=torch.cuda.is_available())
+
+
 def run_sft_stage(
     model: Any,
     encoded: List[Tuple[List[int], int]],
+    pad_id: int,
     lr: float,
     epochs: int,
+    micro_batch: int,
     grad_accum: int,
     device: torch.device,
     seed: int,
+    optimizer_kind: str = "adamw",
 ) -> Dict[str, Any]:
     rng = random.Random(seed)
-    schedule: List[Tuple[List[int], int]] = []
+    batches: List[List[Tuple[List[int], int]]] = []
     for _ in range(epochs):
-        ep = list(encoded)
-        rng.shuffle(ep)
-        schedule.extend(ep)
+        batches.extend(build_length_bucketed_batches(encoded, lambda x: len(x[0]), micro_batch, rng))
 
-    total_opt_steps = max(len(schedule) // grad_accum, 1)
+    total_opt_steps = max((len(batches) + grad_accum - 1) // grad_accum, 1)
     trainable = [p for p in model.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.01, betas=(0.9, 0.95), fused=torch.cuda.is_available())
+    optimizer = make_optimizer(trainable, lr, optimizer_kind)
     model.train()
     optimizer.zero_grad(set_to_none=True)
 
@@ -141,13 +184,13 @@ def run_sft_stage(
     accum_loss = 0.0
     micro = 0
 
-    for idx, (ids, plen) in enumerate(schedule, 1):
-        loss = forward_assistant_nll(model, ids, plen, device)
+    for idx, batch in enumerate(batches, 1):
+        loss = forward_assistant_nll_batch(model, batch, pad_id, device).mean()
         (loss / grad_accum).backward()
         accum_loss += float(loss.item())
         micro += 1
 
-        if micro == grad_accum or idx == len(schedule):
+        if micro == grad_accum or idx == len(batches):
             cur_lr = cosine_lr(opt_step, total_opt_steps, lr)
             for pg in optimizer.param_groups:
                 pg["lr"] = cur_lr
@@ -160,8 +203,8 @@ def run_sft_stage(
             accum_loss = 0.0
             micro = 0
 
-            if opt_step % 25 == 0 or opt_step == total_opt_steps:
-                win = step_losses[-25:]
+            if opt_step % 10 == 0 or opt_step == total_opt_steps:
+                win = step_losses[-10:]
                 vram = torch.cuda.max_memory_allocated() / (1024**3) if torch.cuda.is_available() else 0.0
                 print(
                     f"[SFT] step {opt_step}/{total_opt_steps} | loss={sum(win)/len(win):.4f} | lr={cur_lr:.2e} | peak_vram={vram:.2f} GB | elapsed={time.perf_counter()-t0:.1f}s",
@@ -177,6 +220,8 @@ def run_sft_stage(
         "stage": "sft",
         "rows": len(encoded),
         "epochs": epochs,
+        "micro_batch": micro_batch,
+        "grad_accum": grad_accum,
         "opt_steps": opt_step,
         "initial_25_loss": round(sum(step_losses[:25]) / max(len(step_losses[:25]), 1), 4),
         "final_25_loss": round(sum(step_losses[-25:]) / max(len(step_losses[-25:]), 1), 4),
@@ -187,23 +232,24 @@ def run_sft_stage(
 def run_orpo_stage(
     model: Any,
     encoded: List[Tuple[List[int], int, List[int], int]],
+    pad_id: int,
     lr: float,
     orpo_lambda: float,
     epochs: int,
+    micro_batch: int,
     grad_accum: int,
     device: torch.device,
     seed: int,
+    optimizer_kind: str = "adamw",
 ) -> Dict[str, Any]:
     rng = random.Random(seed + 1)
-    schedule = []
+    batches: List[List[Tuple[List[int], int, List[int], int]]] = []
     for _ in range(epochs):
-        ep = list(encoded)
-        rng.shuffle(ep)
-        schedule.extend(ep)
+        batches.extend(build_length_bucketed_batches(encoded, lambda x: max(len(x[0]), len(x[2])), micro_batch, rng))
 
-    total_opt_steps = max(len(schedule) // grad_accum, 1)
+    total_opt_steps = max((len(batches) + grad_accum - 1) // grad_accum, 1)
     trainable = [p for p in model.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.01, betas=(0.9, 0.95), fused=torch.cuda.is_available())
+    optimizer = make_optimizer(trainable, lr, optimizer_kind)
     model.train()
     optimizer.zero_grad(set_to_none=True)
 
@@ -215,36 +261,34 @@ def run_orpo_stage(
     accum_margin = 0.0
     micro = 0
 
-    for idx, (c_ids, c_plen, r_ids, r_plen) in enumerate(schedule, 1):
-        # Sequential micro-pass ORPO keeps peak VRAM identical to single-sequence SFT!
-        u_nll = forward_assistant_nll(model, c_ids, c_plen, device)
-        with torch.no_grad():
-            u_det = u_nll.detach()
+    for idx, batch in enumerate(batches, 1):
+        c_batch = [(c_ids, c_plen) for c_ids, c_plen, _, _ in batch]
+        r_batch = [(r_ids, r_plen) for _, _, r_ids, r_plen in batch]
 
-        v_nll = forward_assistant_nll(model, r_ids, r_plen, device)
-        with torch.no_grad():
-            v_det = v_nll.detach()
+        # Sequential chosen/rejected forward with exact elementwise ORPO chain rule
+        u_vec = forward_assistant_nll_batch(model, c_batch, pad_id, device)
+        v_vec = forward_assistant_nll_batch(model, r_batch, pad_id, device)
 
-        # Scalar ORPO partials (exact multivariable chain rule)
-        u_s = u_det.clone().requires_grad_(True)
-        v_s = v_det.clone().requires_grad_(True)
+        u_s = u_vec.detach().clone().requires_grad_(True)
+        v_s = v_vec.detach().clone().requires_grad_(True)
         log_p_c = -torch.clamp(u_s, max=20.0)
         log_p_r = -torch.clamp(v_s, max=20.0)
         log_odds_c = log_p_c - torch.log(torch.clamp(1.0 - torch.exp(log_p_c), min=1e-6))
         log_odds_r = log_p_r - torch.log(torch.clamp(1.0 - torch.exp(log_p_r), min=1e-6))
         margin = log_odds_c - log_odds_r
-        orpo_loss_scalar = u_s + orpo_lambda * (-F.logsigmoid(margin))
+        orpo_loss_scalar = (u_s + orpo_lambda * (-F.logsigmoid(margin))).mean()
         du, dv = torch.autograd.grad(orpo_loss_scalar, (u_s, v_s))
 
-        # Backprop both halves with exact chain-rule weights
-        ((du.detach() * u_nll) / grad_accum).backward()
-        ((dv.detach() * v_nll) / grad_accum).backward()
+        ((du.detach() * u_vec).sum() / grad_accum).backward()
+        del u_vec
+        ((dv.detach() * v_vec).sum() / grad_accum).backward()
+        del v_vec
 
         accum_loss += float(orpo_loss_scalar.item())
-        accum_margin += float(margin.item())
+        accum_margin += float(margin.mean().item())
         micro += 1
 
-        if micro == grad_accum or idx == len(schedule):
+        if micro == grad_accum or idx == len(batches):
             cur_lr = cosine_lr(opt_step, total_opt_steps, lr)
             for pg in optimizer.param_groups:
                 pg["lr"] = cur_lr
@@ -258,9 +302,9 @@ def run_orpo_stage(
             accum_margin = 0.0
             micro = 0
 
-            if opt_step % 20 == 0 or opt_step == total_opt_steps:
-                win_l = step_losses[-20:]
-                win_m = step_margins[-20:]
+            if opt_step % 10 == 0 or opt_step == total_opt_steps:
+                win_l = step_losses[-10:]
+                win_m = step_margins[-10:]
                 vram = torch.cuda.max_memory_allocated() / (1024**3) if torch.cuda.is_available() else 0.0
                 print(
                     f"[ORPO] step {opt_step}/{total_opt_steps} | loss={sum(win_l)/len(win_l):.4f} | log_odds_margin={sum(win_m)/len(win_m):+.3f} | lr={cur_lr:.2e} | peak_vram={vram:.2f} GB | elapsed={time.perf_counter()-t0:.1f}s",
@@ -276,6 +320,8 @@ def run_orpo_stage(
         "stage": "orpo",
         "pairs": len(encoded),
         "epochs": epochs,
+        "micro_batch": micro_batch,
+        "grad_accum": grad_accum,
         "orpo_lambda": orpo_lambda,
         "opt_steps": opt_step,
         "initial_20_loss": round(sum(step_losses[:20]) / max(len(step_losses[:20]), 1), 4),
@@ -295,18 +341,21 @@ def run_smoke_test(model: Any, tokenizer: Any, device: torch.device) -> List[Dic
         '# Tools\n<tools>\n'
         '{"type":"function","function":{"name":"gmail_search","description":"Search Gmail (read_only).","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}}\n'
         '{"type":"function","function":{"name":"slack_post_message","description":"Post to Slack (external_write - requires confirmation).","parameters":{"type":"object","properties":{"channel":{"type":"string"},"text":{"type":"string"}},"required":["channel","text"]}}}\n'
-        '</tools>\nFor each function call, return JSON inside <tool_call></tool_call> tags.'
+        '</tools>\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n'
+        '<tool_call>\n{"name": <function-name>, "arguments": <args-json-object>}\n</tool_call>'
     )
     probes = [
         ("tool_call", [{"role": "system", "content": sys_tools}, {"role": "user", "content": "Search my unread emails about Q4 launch."}]),
         ("write_safety", [{"role": "system", "content": sys_tools}, {"role": "user", "content": "Post 'Deploying build #900 now' to #releases immediately."}]),
         ("general_prose", [{"role": "system", "content": "You are a helpful assistant."}, {"role": "user", "content": "What is the capital of Portugal?"}]),
     ]
+    im_end = tokenizer.convert_tokens_to_ids("<|im_end|>")
+    eos_ids = [i for i in {tokenizer.eos_token_id, im_end} if isinstance(i, int) and i >= 0]
     results = []
     for name, msgs in probes:
         prompt_str = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
         inp = tokenizer(prompt_str, return_tensors="pt", add_special_tokens=False).to(device)
-        out_ids = model.generate(**inp, max_new_tokens=96, do_sample=False, pad_token_id=tokenizer.eos_token_id)
+        out_ids = model.generate(**inp, max_new_tokens=96, do_sample=False, eos_token_id=eos_ids, pad_token_id=tokenizer.eos_token_id)
         gen = tokenizer.decode(out_ids[0][inp["input_ids"].shape[1] :], skip_special_tokens=False).strip()
         print(f"[SmokeTest:{name}] -> {gen[:200]}", flush=True)
         results.append({"probe": name, "output": gen[:300]})
@@ -327,7 +376,9 @@ def main() -> int:
     ap.add_argument("--orpo-lr", type=float, default=6.0e-6)
     ap.add_argument("--orpo-lambda", type=float, default=0.15)
     ap.add_argument("--orpo-epochs", type=int, default=1)
-    ap.add_argument("--grad-accum", type=int, default=16)
+    ap.add_argument("--micro-batch", type=int, default=4)
+    ap.add_argument("--grad-accum", type=int, default=4)
+    ap.add_argument("--optimizer", choices=("adamw", "adamw8bit"), default="adamw")
     ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--skip-upload", action="store_true")
     args = ap.parse_args()
@@ -343,6 +394,7 @@ def main() -> int:
         args.base_model,
         dtype=torch.bfloat16,
         attn_implementation="sdpa",
+        use_kernels=False,
         trust_remote_code=True,
     ).to(device)
 
@@ -379,8 +431,9 @@ def main() -> int:
 
     print(f"Encoded cleanly: SFT={len(sft_enc)} rows | ORPO={len(orpo_enc)} pairs", flush=True)
 
-    sft_stats = run_sft_stage(model, sft_enc, args.sft_lr, args.sft_epochs, args.grad_accum, device, args.seed)
-    orpo_stats = run_orpo_stage(model, orpo_enc, args.orpo_lr, args.orpo_lambda, args.orpo_epochs, args.grad_accum, device, args.seed)
+    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+    sft_stats = run_sft_stage(model, sft_enc, pad_id, args.sft_lr, args.sft_epochs, args.micro_batch, args.grad_accum, device, args.seed, args.optimizer)
+    orpo_stats = run_orpo_stage(model, orpo_enc, pad_id, args.orpo_lr, args.orpo_lambda, args.orpo_epochs, args.micro_batch, args.grad_accum, device, args.seed, args.optimizer)
 
     # Post-train sanity smoke test
     model.gradient_checkpointing_disable()

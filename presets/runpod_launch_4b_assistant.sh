@@ -10,7 +10,7 @@ export TOKENIZERS_PARALLELISM="false"
 
 echo "=== [1/3] Checking GPU & installing transformers>=5.0 + hf_transfer ==="
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
-python3 -m pip install -q --upgrade "transformers>=5.0.0" accelerate safetensors huggingface_hub hf_transfer
+python3 -m pip install --break-system-packages -q --upgrade "transformers>=5.0.0" accelerate safetensors huggingface_hub hf_transfer flash-linear-attention
 export HF_HUB_ENABLE_HF_TRANSFER=1
 
 echo "=== [2/3] Launching full-parameter BF16 SFT + ORPO training ==="

@@ -1,0 +1,65 @@
+{
+  "model": "vllm/qwen3.5-9b-stock",
+  "tasks": 5,
+  "pass_at_1": "4/5 (80.0%)",
+  "pass_at_2": "5/5 (100.0%)",
+  "total_tokens": 8953,
+  "total_sec": 197.46,
+  "results": [
+    {
+      "task": "py_order_ledger",
+      "passed": true,
+      "pass_at_1": true,
+      "retries": 0,
+      "files_changed": [
+        "src/order_ledger.py"
+      ],
+      "total_tokens": 1630,
+      "sec": 36.96
+    },
+    {
+      "task": "rs_telemetry_ring",
+      "passed": true,
+      "pass_at_1": false,
+      "retries": 1,
+      "files_changed": [
+        "src/lib.rs"
+      ],
+      "total_tokens": 2673,
+      "sec": 54.41
+    },
+    {
+      "task": "py_deep_quantile",
+      "passed": true,
+      "pass_at_1": true,
+      "retries": 0,
+      "files_changed": [
+        "src/analytics/aggregator.py"
+      ],
+      "total_tokens": 1569,
+      "sec": 27.54
+    },
+    {
+      "task": "bcb_oos_30_BigCodeBench/239",
+      "passed": true,
+      "pass_at_1": true,
+      "retries": 0,
+      "files_changed": [
+        "solution.py"
+      ],
+      "total_tokens": 1421,
+      "sec": 38.18
+    },
+    {
+      "task": "bcb_oos_31_BigCodeBench/241",
+      "passed": true,
+      "pass_at_1": true,
+      "retries": 0,
+      "files_changed": [
+        "solution.py"
+      ],
+      "total_tokens": 1660,
+      "sec": 40.37
+    }
+  ]
+}

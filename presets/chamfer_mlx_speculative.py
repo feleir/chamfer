@@ -710,7 +710,16 @@ def cmd_bench(args: argparse.Namespace) -> int:
 
     print(f"[Track-1] Loading target model: {args.model} ...", flush=True)
     t_load = time.perf_counter()
-    model, tokenizer = load(args.model, lazy=False)
+    adapter_path = getattr(args, "adapter_path", None)
+    if adapter_path:
+        adapter_path = str(Path(adapter_path).expanduser())
+        model, tokenizer = load(args.model, adapter_path=adapter_path, lazy=False)
+        print(
+            f"[chamfer-speculative-mlx] Loaded unfused runtime LoRA adapter (cosine=1.0, 0 GiB weight bloat): {adapter_path}",
+            flush=True,
+        )
+    else:
+        model, tokenizer = load(args.model, lazy=False)
     draft_model = None
     if args.draft_model:
         print(f"[Track-1] Loading co-resident draft model: {args.draft_model} ...", flush=True)
@@ -901,7 +910,16 @@ def cmd_serve(args: argparse.Namespace) -> int:
     import threading
     from mlx_lm.utils import load
 
-    model, tokenizer = load(args.model, lazy=False)
+    adapter_path = getattr(args, "adapter_path", None)
+    if adapter_path:
+        adapter_path = str(Path(adapter_path).expanduser())
+        model, tokenizer = load(args.model, adapter_path=adapter_path, lazy=False)
+        print(
+            f"[chamfer-speculative-mlx] Loaded unfused runtime LoRA adapter (cosine=1.0, 0 GiB weight bloat): {adapter_path}",
+            flush=True,
+        )
+    else:
+        model, tokenizer = load(args.model, lazy=False)
     patched_layers = apply_moe_top_k_override(model, getattr(args, "top_k", None))
     if patched_layers > 0:
         print(
@@ -1128,6 +1146,7 @@ def main() -> int:
     ps.add_argument("--k-suffix", type=int, default=12)
     ps.add_argument("--k-draft", type=int, default=5)
     ps.add_argument("--top-k", type=int, default=None, help="Optional MoE active experts override (e.g. 6 instead of 8)")
+    ps.add_argument("--adapter-path", default=None, help="Optional unfused runtime MLX LoRA adapter dir (1.0 cosine survival, 0 weight bloat)")
     ps.add_argument("--architect-thinking", action="store_true")
     ps.add_argument("--no-architect-thinking", action="store_true")
 

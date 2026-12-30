@@ -143,6 +143,77 @@ struct MemoryDreamView: View {
                 .padding(16)
                 .chamferCard()
 
+                // Procedural Playbooks (Zero-Hallucination User Workflows)
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Procedural Playbooks")
+                        .font(ChamferTheme.headingFont(state.ui.fontDelta))
+                    Text("Trigger deterministic multi-tool workflows by phrase (e.g., \"morning brief\" -> Gmail + Slack + Calendar in parallel).")
+                        .font(ChamferTheme.metaFont(state.ui.fontDelta))
+                        .foregroundStyle(.secondary)
+
+                    HStack(spacing: 8) {
+                        TextField("Trigger phrase (e.g. morning brief)", text: $state.newPlaybookTrigger)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(maxWidth: 210)
+                        TextField("Tools CSV (e.g. gmail_search, slack_read_channel)", text: $state.newPlaybookTools)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    HStack(spacing: 8) {
+                        TextField("Exact steps for Chamfer to follow…", text: $state.newPlaybookSteps)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit { savePlaybook() }
+                        Button("Save Playbook") { savePlaybook() }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(
+                                state.newPlaybookTrigger.trimmingCharacters(in: .whitespaces).isEmpty
+                                    || state.newPlaybookSteps.trimmingCharacters(in: .whitespaces).isEmpty
+                            )
+                    }
+
+                    if state.playbooks.isEmpty {
+                        Text("No playbooks saved yet.")
+                            .font(ChamferTheme.uiFont(state.ui.fontDelta))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        VStack(spacing: 0) {
+                            ForEach(Array(state.playbooks.enumerated()), id: \.element.id) { idx, pb in
+                                HStack(alignment: .top, spacing: 10) {
+                                    Text(pb.triggerPhrase)
+                                        .font(ChamferTheme.metaFont(state.ui.fontDelta, weight: .semibold))
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 3)
+                                        .background(Color.teal.opacity(0.15))
+                                        .foregroundStyle(.teal)
+                                        .clipShape(Capsule())
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(pb.stepsText)
+                                            .font(ChamferTheme.bodyFont(state.ui.fontDelta))
+                                        if !pb.requiredTools.isEmpty {
+                                            Text("Tools: \(pb.requiredTools.joined(separator: ", "))")
+                                                .font(ChamferTheme.metaFont(state.ui.fontDelta))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    Spacer()
+                                    Button(role: .destructive) {
+                                        Task { await state.deletePlaybook(id: pb.id) }
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
+                                .padding(.vertical, 8)
+                                if idx < state.playbooks.count - 1 {
+                                    Divider()
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(16)
+                .chamferCard()
+
                 // Recent Context Memory
                 if !state.episodes.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
@@ -205,6 +276,18 @@ struct MemoryDreamView: View {
         let dom = state.newMemoryDomain
         state.newMemoryFactText = ""
         Task { await state.addSemanticFact(domain: dom, factText: txt) }
+    }
+
+    private func savePlaybook() {
+        let trig = state.newPlaybookTrigger
+        let title = state.newPlaybookTitle
+        let steps = state.newPlaybookSteps
+        let tools = state.newPlaybookTools
+        state.newPlaybookTrigger = ""
+        state.newPlaybookTitle = ""
+        state.newPlaybookSteps = ""
+        state.newPlaybookTools = ""
+        Task { await state.addPlaybook(trigger: trig, title: title, steps: steps, toolsCSV: tools) }
     }
 }
 

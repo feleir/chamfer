@@ -695,6 +695,13 @@ impl VllmMlxManager {
             args.push("--top-k".to_string());
             args.push(tk.to_string());
         }
+        if let Ok(adapter_dir) = std::env::var("CHAMFER_MLX_ADAPTER_PATH") {
+            let trimmed = adapter_dir.trim();
+            if !trimmed.is_empty() {
+                args.push("--adapter-path".to_string());
+                args.push(trimmed.to_string());
+            }
+        }
 
         let log_path = self.log_file_path();
         let log_file = std::fs::File::create(&log_path)?;
@@ -1224,7 +1231,18 @@ pub fn write_models_config_yaml(
                 let gb = ((bytes as f64) / (1024.0_f64.powi(3)) + 0.35).max(1.2);
                 (local_dir.to_string_lossy().into_owned(), true, gb)
             } else if let Some(remote_repo) = resolve_remote_hf_alias(m) {
-                (remote_repo.to_string(), true, 2.55)
+                let alias_gb = if lower.contains("30b") {
+                    7.85
+                } else if lower.contains("14b") {
+                    6.80
+                } else if lower.contains("9b") {
+                    5.10
+                } else if lower.contains("7b") {
+                    4.40
+                } else {
+                    2.55
+                };
+                (remote_repo.to_string(), true, alias_gb)
             } else {
                 let fallback_gb = if lower.contains("optiq") {
                     7.9

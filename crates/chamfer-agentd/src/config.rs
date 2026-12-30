@@ -15,6 +15,13 @@ pub const DEFAULT_CODER_MODEL: &str = "vllm/chamfer-qwen3-coder-30b-k64-v1";
 pub struct AgentConfig {
     #[serde(default = "default_model")]
     pub model: String,
+    /// Optional smarter escalation model for automatic schema-failure escalation or 1-click
+    /// "Retry Smarter" (e.g., `vllm/chamfer-assistant-9b-v1` co-resident with `4b-v2` in `6.9 GiB`,
+    /// or `fermion/neutrino-2`, or cloud when `offline = false`).
+    #[serde(default)]
+    pub escalation_model: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_escalate_on_error: bool,
     #[serde(default = "default_coder_model")]
     pub coder_model: String,
     /// `"picker"` (show experience chooser on launch), `"assistant"`, or `"coder"`.
@@ -70,6 +77,8 @@ impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             model: default_model(),
+            escalation_model: None,
+            auto_escalate_on_error: true,
             coder_model: default_coder_model(),
             default_experience: default_experience(),
             recent_repos: Vec::new(),

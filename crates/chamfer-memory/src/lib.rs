@@ -180,6 +180,27 @@ pub struct AuditEntry {
     pub created_at: String,
 }
 
+/// User-editable procedural playbook (Lever 5A): deterministically triggers exact multi-tool
+/// personal workflows (e.g., "morning brief" -> Gmail + Slack + Calendar in parallel) with
+/// 0 hallucination and instant edit/delete.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProceduralPlaybook {
+    pub id: String,
+    pub trigger_phrase: String,
+    pub title: String,
+    pub steps_text: String,
+    #[serde(default)]
+    pub required_tools: Vec<String>,
+    #[serde(default = "default_playbook_enabled")]
+    pub enabled: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn default_playbook_enabled() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DreamStats {
     pub total_semantic_facts: usize,
@@ -837,6 +858,128 @@ impl AgentMemoryStore {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
+
+    // --- Tier 3b: Procedural Playbooks (Zero-Hallucination User Workflows) ---
+
+    pub fn upsert_playbook(
+        &self,
+        id: Option<&str>,
+        trigger_phrase: &str,
+        title: &str,
+        steps_text: &str,
+        required_tools: &[String],
+        enabled: bool,
+    ) -> Result<ProceduralPlaybook> {
+        let pb_id = id
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("pb-{}", Uuid::new_v4().simple()));
+        let now = Utc::now().to_rfc3339();
+        let tools_json = serde_json::to_string(required_tools)?;
+        let conn = self.conn.lock().expect("memory mutex poisoned");
+        conn.execute(
+            "INSERT INTO playbooks (id, trigger_phrase, title, steps_text, required_tools_json, enabled, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               trigger_phrase = excluded.trigger_phrase,
+               title = excluded.title,
+               steps_text = excluded.steps_text,
+               required_tools_json = excluded.required_tools_json,
+               enabled = excluded.enabled,
+               updated_at = excluded.updated_at",
+            params![
+                pb_id,
+                trigger_phrase.trim(),
+                title.trim(),
+                steps_text.trim(),
+                tools_json,
+                if enabled { 1 } else { 0 },
+                now,
+            ],
+        )?;
+        Ok(ProceduralPlaybook {
+            id: pb_id,
+            trigger_phrase: trigger_phrase.trim().to_string(),
+            title: title.trim().to_string(),
+            steps_text: steps_text.trim().to_string(),
+            required_tools: required_tools.to_vec(),
+            enabled,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    pub fn list_playbooks(&self, enabled_only: bool) -> Result<Vec<ProceduralPlaybook>> {
+        let conn = self.conn.lock().expect("memory mutex poisoned");
+        let sql = if enabled_only {
+            "SELECT id, trigger_phrase, title, steps_text, required_tools_json, enabled, created_at, updated_at
+             FROM playbooks WHERE enabled = 1 ORDER BY updated_at DESC"
+        } else {
+            "SELECT id, trigger_phrase, title, steps_text, required_tools_json, enabled, created_at, updated_at
+             FROM playbooks ORDER BY updated_at DESC"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt
+            .query_map([], |r| {
+                let tools_s: String = r.get(4)?;
+                Ok(ProceduralPlaybook {
+                    id: r.get(0)?,
+                    trigger_phrase: r.get(1)?,
+                    title: r.get(2)?,
+                    steps_text: r.get(3)?,
+                    required_tools: serde_json::from_str(&tools_s).unwrap_or_default(),
+                    enabled: r.get::<_, i64>(5)? != 0,
+                    created_at: r.get(6)?,
+                    updated_at: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_playbook(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("memory mutex poisoned");
+        let changed = conn.execute("DELETE FROM playbooks WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
+    }
+
+    /// Matches enabled user playbooks whose trigger phrase appears in `query` (exact substring
+    /// or >= 60% multi-word overlap).
+    pub fn match_playbooks_for_query(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<ProceduralPlaybook>> {
+        let q_low = query.to_ascii_lowercase();
+        let q_words: std::collections::HashSet<&str> = q_low
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 2)
+            .collect();
+        let mut scored: Vec<(f64, ProceduralPlaybook)> = Vec::new();
+        for pb in self.list_playbooks(true)? {
+            let trig = pb.trigger_phrase.to_ascii_lowercase();
+            if trig.is_empty() {
+                continue;
+            }
+            if q_low.contains(&trig) {
+                scored.push((1.0, pb));
+                continue;
+            }
+            let t_words: Vec<&str> = trig
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| w.len() >= 2)
+                .collect();
+            if t_words.len() >= 2 {
+                let hits = t_words.iter().filter(|w| q_words.contains(**w)).count();
+                let ratio = hits as f64 / t_words.len() as f64;
+                if ratio >= 0.6 {
+                    scored.push((ratio, pb));
+                }
+            }
+        }
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        scored.truncate(limit);
+        Ok(scored.into_iter().map(|(_, pb)| pb).collect())
+    }
 }
 
 fn init_schema(conn: &Connection) -> Result<()> {
@@ -907,6 +1050,16 @@ fn init_schema(conn: &Connection) -> Result<()> {
             tainted INTEGER NOT NULL DEFAULT 0,
             detail TEXT NOT NULL,
             created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS playbooks (
+            id TEXT PRIMARY KEY,
+            trigger_phrase TEXT NOT NULL,
+            title TEXT NOT NULL,
+            steps_text TEXT NOT NULL,
+            required_tools_json TEXT NOT NULL DEFAULT '[]',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
         );",
     )?;
     // Backward-compatible migration for existing SQLite databases created before multi-turn messages
@@ -1133,5 +1286,30 @@ mod tests {
         assert_eq!(stats.undreamed_preference_episodes, 0);
         assert_eq!(stats.total_dream_runs, 1);
         assert!(stats.total_semantic_facts >= 2);
+
+        // 5. Procedural Playbooks CRUD & query matching
+        let pb = store
+            .upsert_playbook(
+                None,
+                "morning brief",
+                "Morning Brief",
+                "Search unread Gmail, read #eng-release on Slack, and list today's Calendar events in parallel.",
+                &[
+                    "gmail_search".into(),
+                    "slack_read_channel".into(),
+                    "macos_calendar_list_events".into(),
+                ],
+                true,
+            )
+            .unwrap();
+        assert_eq!(store.list_playbooks(true).unwrap().len(), 1);
+        let matched = store
+            .match_playbooks_for_query("Please run my morning brief now", 3)
+            .unwrap();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id, pb.id);
+        assert_eq!(matched[0].required_tools.len(), 3);
+        assert!(store.delete_playbook(&pb.id).unwrap());
+        assert!(store.list_playbooks(false).unwrap().is_empty());
     }
 }

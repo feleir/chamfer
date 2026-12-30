@@ -1,0 +1,31 @@
+{
+  "model": "chamfer-assistant-4b-v2",
+  "rank": 8,
+  "num_layers": 8,
+  "adapted_lora_modules": 6,
+  "adapter_params": 1297408,
+  "adapter_size_mb": 3.115,
+  "weight_delta_cosine_survival": 1.0,
+  "base_4bit": {
+    "prefill_sec": 0.2938,
+    "decode_sec": 6.0793,
+    "tokens": 128,
+    "tok_per_sec": 21.06,
+    "active_metal_gb": 2.205
+  },
+  "unfused_runtime_lora": {
+    "prefill_sec": 0.3754,
+    "decode_sec": 6.3847,
+    "tokens": 128,
+    "tok_per_sec": 20.05,
+    "active_metal_gb": 2.206
+  },
+  "decode_speed_overhead_pct": 4.8,
+  "comparison_vs_bf16_fusion": {
+    "four_bit_requant_cosine": 0.0328,
+    "bf16_fused_9b_extra_gb": 2.05,
+    "bf16_fused_9b_speed_drop_pct": 27.9,
+    "unfused_lora_extra_gb": 0.00304,
+    "unfused_lora_speed_overhead_pct": 4.8
+  }
+}

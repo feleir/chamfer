@@ -189,6 +189,11 @@ public final class AgentAppState {
     """
     public var newMemoryDomain: String = "email"
     public var newMemoryFactText: String = ""
+    public var playbooks: [ProceduralPlaybook] = []
+    public var newPlaybookTrigger: String = ""
+    public var newPlaybookTitle: String = ""
+    public var newPlaybookSteps: String = ""
+    public var newPlaybookTools: String = ""
 
     // Persistent config (`~/.config/chamfer/agent.toml`)
     public var config: AgentConfigModel = AgentConfigModel()
@@ -394,6 +399,7 @@ public final class AgentAppState {
             async let a = client.listApprovals(pendingOnly: false)
             async let c = client.listConnectors()
             async let m = client.listMemory()
+            async let pbs = client.listPlaybooks()
             async let au = client.listAudit()
             async let cfg = client.getConfig()
             async let cs = client.coderState()
@@ -406,6 +412,7 @@ public final class AgentAppState {
             let memResp = try await m
             facts = memResp.facts
             episodes = memResp.episodes
+            playbooks = (try? await pbs) ?? []
             auditEntries = try await au
             let cfgEnv = try await cfg
             config = cfgEnv.config
@@ -743,6 +750,59 @@ public final class AgentAppState {
         do {
             try await client.deleteFact(id: id)
             showToast("Removed preference.")
+            await refreshAll()
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    public func addPlaybook(trigger: String, title: String, steps: String, toolsCSV: String) async {
+        let cleanTrigger = trigger.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSteps = steps.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTrigger.isEmpty, !cleanSteps.isEmpty else { return }
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let toolList = toolsCSV
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        do {
+            _ = try await client.upsertPlaybook(
+                triggerPhrase: cleanTrigger,
+                title: cleanTitle.isEmpty ? cleanTrigger : cleanTitle,
+                stepsText: cleanSteps,
+                requiredTools: toolList
+            )
+            showToast("Saved playbook '\(cleanTitle.isEmpty ? cleanTrigger : cleanTitle)'.")
+            await refreshAll()
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    public func deletePlaybook(id: String) async {
+        do {
+            try await client.deletePlaybook(id: id)
+            showToast("Deleted playbook.")
+            await refreshAll()
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    public func retryActiveGoalSmarter() async {
+        guard let goalId = ui.activeGoalId else { return }
+        isSubmittingGoal = true
+        ui.liveActivityLog = ["Retrying with smarter escalation model…"]
+        ui.liveActivityText = "Escalating…"
+        ui.streamingResponseText = ""
+        defer {
+            isSubmittingGoal = false
+            ui.liveActivityText = nil
+        }
+        do {
+            let updated = try await client.retryGoalSmarter(id: goalId)
+            ui.activeGoalId = updated.id
+            showToast("Retried using \(ChamferTheme.friendlyModelName(config.escalationModel ?? "smarter model")).")
             await refreshAll()
         } catch {
             showToast(error.localizedDescription, isError: true)

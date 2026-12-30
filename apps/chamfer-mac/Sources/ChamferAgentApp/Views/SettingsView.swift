@@ -78,6 +78,16 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
                 TextField("Custom model ID", text: $state.config.model)
                     .font(.caption.monospaced())
+                Picker("Smart Escalation Model", selection: Binding(
+                    get: { state.config.escalationModel ?? "" },
+                    set: { state.config.escalationModel = $0.isEmpty ? nil : $0 }
+                )) {
+                    Text("Off (single model)").tag("")
+                    Text("Assistant 9B v1 (co-resident with 4B v2 in 6.9 GB)").tag("vllm/chamfer-assistant-9b-v1")
+                    Text("Neutrino-2 26B (fermion/neutrino-2)").tag("fermion/neutrino-2")
+                    Text("Gemini Flash (cloud fallback)").tag("gemini/gemini-flash-latest")
+                }
+                Toggle("Auto-escalate if primary model hits repeated schema errors", isOn: $state.config.autoEscalateOnError)
             }
 
             Section("Coding Workspace Model") {

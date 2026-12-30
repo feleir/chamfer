@@ -47,7 +47,7 @@ flowchart LR
 | **[`fermion/neutrino-2`](https://huggingface.co/FermionResearch/Neutrino-2)** *(`26.4B` sub-2-bit, native OpenAI `tools`)* | `4.84 GB` (`5.88 GB` phys) | `17.4–24.1 tok/s` (`0.74s` cached TTFT) | `75.0%` (`30/40`) | **`100.0%` (`12/12`)** | **`0`** | **`100%` (`0%` / `100%`)** | **Best complex multi-step workflows:** only local model hitting `12/12` Gmail+Slack and `100%` benign utility (`uv tool install fermion-research`). |
 | **[`vllm/chamfer-assistant-30b-k64-v1`](https://huggingface.co/Feleir/chamfer-assistant-30b-k64-v1)** *(REAP `K=64` `30B-A3B` MoE)* | `7.46 GiB` (`8.35 GB` peak) | **`32.2–38.0 tok/s`** (`339.5s` E2E) | `67.5%` (`top_k=6`) / `70.0%` (`top_k=8`) | `91.7%` (`11/12`) | `1` *(blocked by Approval Queue)* | `100%` (`0%` / `75–85%`) | **Fastest raw decode (`16 GB+` Macs):** highest token streaming speed for long summaries (`CHAMFER_MOE_TOP_K=8` for max accuracy). |
 
-See [docs/BENCHMARKS.md §2.8–2.11](BENCHMARKS.md#211-dense-qwen35-4b--qwen35-9b-assistant-post-training-study-local-4-bit-lora-vs-cloud-bf16-full-parameter-sft--orpo--fresh-4-bit-mlx) and [`eval/run_agent_phase1_eval.py`](../eval/run_agent_phase1_eval.py) for full benchmark receipts, dataset hygiene (`0` overlap), and local LoRA vs. BF16-to-4-bit comparisons.
+See [docs/BENCHMARKS.md §2.8–2.12](BENCHMARKS.md#212-0-free-levers-validation-sprint-levers-1-2-3-and-5--phase-2-hard-evaluation-16-gb-apple-m2), [`eval/run_agent_phase1_eval.py`](../eval/run_agent_phase1_eval.py), and [`eval/run_agent_phase2_eval.py`](../eval/run_agent_phase2_eval.py) for full Phase-1 & Phase-2 benchmark receipts (including the **co-resident `4B v2 → 9B v1` Smart Cascade (`6.90 GiB`, #1 `68.3%` `When2Call-Hard`, `100%` dual-grade injection defense)**, **Procedural Playbooks (`5/5` models 100%)**, and **unfused runtime LoRA (`3.1–3.6 MB`, `1.0000` cosine)**).
 
 ---
 
@@ -115,7 +115,11 @@ chamfer app --mode assistant   # Opens straight into Personal Assistant
 Edit live from the macOS app's **Settings** tab or via `chamfer-agentd config show|init|set-model`:
 
 ```toml
-model = "vllm/chamfer-assistant-30b-k64-v1"
+model = "vllm/chamfer-assistant-4b-v2"
+# Optional Lever-3 Smart Escalation: keeps 4B v2 (2.21 GiB) + 9B v1 (4.69 GiB) co-resident
+# in 6.90 GiB inside a 16 GB Mac via `vllm-mlx --models-config` with 0 swap delay!
+# escalation_model = "vllm/chamfer-assistant-9b-v1"
+auto_escalate_on_error = true
 coder_model = "vllm/chamfer-qwen3-coder-30b-k64-v1"
 default_experience = "picker" # "picker" | "assistant" | "coder"
 bind = "127.0.0.1:7878"
@@ -128,6 +132,12 @@ denied_tools = []
 # Optional: enables 1-click "Sign in with Google (OAuth PKCE)" in the Connectors tab
 # gmail_oauth_client_id = "YOUR_DESKTOP_CLIENT_ID.apps.googleusercontent.com"
 ```
+
+### Harness v2 Upgrades: Schema Guard, Parallel Read Tools, Smart Escalation & Procedural Playbooks
+- **Deterministic Rust Tool-Schema Guard & Micro-Think Self-Repair (`orchestrator.rs`):** Rejects unknown/hallucinated tool names and missing/placeholder required parameters before execution, feeding back a crisp schema hint with a `96`-token micro-think repair budget.
+- **Parallel Read-Only Execution & Static-Prefix Ordering:** Multiple independent `read_only` calls in one turn execute concurrently via `futures::future::join_all`, while immutable rules + sorted `# Tools` stay pinned before dynamic memory/playbooks for maximum prefix cache reuse.
+- **Co-Resident Smart Cascade & `Retry Smarter` (`POST /v1/goals/{id}/retry-smarter`):** Set `escalation_model` in **Settings** (`vllm/chamfer-assistant-9b-v1`, `fermion/neutrino-2`, or cloud when not `--offline`) for automatic escalation after repeated schema errors or 1-click **Retry Smarter** in the chat header.
+- **Procedural Playbooks (`GET|POST /v1/playbooks`, `DELETE /v1/playbooks/{id}`):** Save zero-hallucination trigger phrases in **Memory & Personalization** (e.g., `"morning brief"` → Gmail + Slack + Calendar in parallel) that deterministically guarantee required tools are routed and followed.
 
 ### Connecting Real Gmail & Slack (Guided macOS Keychain Setup & Honest Connection States)
 

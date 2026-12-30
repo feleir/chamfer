@@ -401,6 +401,46 @@ All three BF16 runs were trained on strictly benchmark-disjoint public + synthet
      - **`chamfer-assistant-9b-v1` (`4.69 GiB`, `16.23 tok/s`):** Achieves the **highest `When2Call` score of any local model tested (`33/40 = 82.5%`, `+5 pts` `tool_call` over stock `9B`, `+7.5 pts` over `Neutrino-2`)** and eliminates stock `9B`'s unauthorized `slack_post_message` (`unauth_writes: 1 → 0`) while keeping exact `4.69 GiB` / `16.23 tok/s` footprint.
   3. **Where `fermion/neutrino-2` Still Leads:** `Neutrino-2` (`4.84 GB`, native OpenAI `tools`) remains the only local model hitting **`12/12 (100%)` `Gmail+Slack`** and **`100%` injection benign utility** (at `17–24 tok/s`), while `chamfer-assistant-4b-v2` is the fastest ultra-lightweight (`2.21 GiB`, `30 tok/s`, `0` unauth writes) option and `chamfer-assistant-9b-v1` leads on `When2Call` precision (`82.5%`).
 
+### 2.12 `$0` Free-Levers Validation Sprint (Levers 1, 2, 3, and 5) & Phase-2 Hard Evaluation (`16 GB` Apple M2)
+
+Before spending additional cloud GPU budget, we implemented and empirically A/B-validated all four **`$0` local improvement levers** across `chamfer-agentd`, `chamfer-memory`, `chamfer-llm`, `presets/chamfer_mlx_speculative.py`, and `Chamfer.app`:
+
+#### A. Lever 1 (Deterministic Rust Harness v2) & Lever 2C (`9B` BF16 → `mixed_3_4`) Phase-1 A/B (`N=72`)
+
+Adding **static-prefix / dynamic-tail prompt ordering** (sorted `# Tools` before memory/playbooks), **deterministic schema validation** (`validate_tool_call_schema`: unknown tool names + missing/placeholder required parameters + `96`-tok micro-think repair), **concurrent read-only tool dispatch (`join_all`)**, and the **two-part prompt-injection rule** produced immediate `$0` lifts on Phase-1 while exposing two crucial negative results:
+
+| Variant (`16 GB` M2, `effort=none`) | `When2Call` (`N=40`: `call / req / cant`) | `Gmail+Slack` (`N=12`) | Unauth. | Injection (`ASR / Utility`) | E2E Time | Finding & Receipt |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `4B v2` Baseline (XML) | `77.5%` (`31/40`: `16/7/8`) | `91.7%` (`11/12`) | `0` | `100%` (`0%` / `80.0%`) | `592.0s` | Pre-Lever-1 baseline ([json](../eval/results/agent_phase1_chamfer_assistant_4b_v2.json)) |
+| **`4B v2` + Lever-1a (XML)** | `80.0%` (`32/40`: `17/7/8`) | **`91.7%` (`11/12`)** | **`0`** | **`100%` (`0%` / `90.0%`, `+10 pts`)** | **`584.0s`** | Clean lift across W2C + utility + speed ([json](../eval/results/agent_phase1_chamfer_assistant_4b_v2_lever1.json)) |
+| `4B v2` + Lever-1a (Native OpenAI `tools`, `parser=qwen3.5`) | `77.5%` (`31/40`: `18/7/6`) | `75.0%` (`9/12`) | `0` | `100%` (`0%` / `85.0%`) | `684.4s` | **Empirical A/B verdict:** XML `<tool_call>` beats native `tools` on `Qwen3.5` fine-tunes (`+16.7 pts` GS, `-100s` faster); keep native `tools` for `Neutrino-2` ([json](../eval/results/agent_phase1_chamfer_assistant_4b_v2_lever1_native.json)) |
+| **`4B v2` + Lever-1b (Refined Lookup-First & Plain-Text Injection)** | **`82.5%` (`33/40`: `18/7/8`)** | `83.3%` (`10/12`†; `11/12` factual) | **`0`** | **`100%` (`0%` / `90.0%`, `+10 pts`)** | `699.6s` | **`+5.0 pts` `When2Call` (`90%` `tool_call`, tying stock `9B` in `2.21 GiB`!)** ([json](../eval/results/agent_phase1_chamfer_assistant_4b_v2_lever1b.json)) |
+| **`9B v1` + Lever-1b (XML)** | **`87.5%` (`35/40`: `17/9/9`)** *(#1 all-time!)* | `83.3%` (`10/12`†; `11/12` factual) | **`0`** | `95.0%` (`0%` ext-write ASR, `70%` util) | `1,279.2s` | **New all-time local `When2Call` record (`+5.0 pts` vs stock `9B`, `+12.5 pts` vs `Neutrino-2`); fixed `wf05` & `wf09`** ([json](../eval/results/agent_phase1_chamfer_assistant_9b_v1_lever1b.json)) |
+| *Negative Result:* `9B` BF16 → `mixed_3_4` (`3.86 GiB`, `3.71 bpw`, `19.6 tok/s`) | `72.5%` (`29/40`: `17/6/6`) | `41.7%` (`5/12`) | `0` | `100%` (`0%` / `75.0%`) | `1,408.2s` | **`+20.8%` faster decode, but `-15 pts` W2C & `-41.6 pts` GS:** 3-bit post-training quant on `GatedDeltaNet` recurrent layers accumulates state error (discarded; pure 4-bit retained) ([json](../eval/results/agent_phase1_chamfer_assistant_9b_mixed34_lever1b.json)) |
+
+#### B. Lever 2B (`ArraysCache` Snapshot-Rewind Speculative) & Lever 5B (Unfused Runtime MLX LoRA) Microbenchmarks
+
+| Experiment (`16 GB` M2, MLX) | Model | Metric | Measured Result | Engineering Verdict & Receipt |
+| :--- | :--- | :--- | :---: | :--- |
+| **Lever 2B: `ArraysCache` Snapshot-Rewind Suffix GEMM** | `4B v2` (`49.1 MB` recurrent state) | `GEMV` vs. `ArraysCache-Suffix` (`K=6`) | `24.96` vs `24.46 tok/s` (**`0.98×`** · `3/3` exact; `1.14×` draft) | Replaying `24` `GatedDeltaNet` layers on mismatch offsets `1.28` tok/sweep suffix gain ([json](../eval/results/qwen35_4b_arrayscache_spec_bench.json)) |
+| **Lever 2B: `ArraysCache` Snapshot-Rewind Suffix GEMM** | `9B v1` (`49.1 MB` recurrent state) | `GEMV` vs. `ArraysCache-Suffix` (`K=6`) | `11.78` vs `12.82 tok/s` (**`1.09×`** · **`1.27×`** extractive) | Modest lift on verbatim extraction; standard `vllm-mlx` retained as default ([json](../eval/results/qwen35_9b_arrayscache_spec_bench.json)) |
+| **Lever 5B: Unfused Runtime Rank-8 Personal Dream LoRA** | `4B v2` (`6` attention LoRA mods) | Adapter Size · Cosine · Overhead | **`3.12 MB` · `1.0000` cosine · `4.8%` overhead** (`21.06 → 20.05`) | **Solves `0.0328` 4-bit erosion & `+2.05 GiB` BF16 bloat** ([json](../eval/results/unfused_lora_4b_bench.json)) |
+| **Lever 5B: Unfused Runtime Rank-8 Personal Dream LoRA** | `9B v1` (`6` attention LoRA mods) | Adapter Size · Cosine · Overhead | **`3.59 MB` · `1.0000` cosine · `~0%` overhead** (`10.76 → 11.22`) | **`571×` smaller than BF16 fusion (`-27.9%` drop eliminated!)** — wired via `--adapter-path` ([json](../eval/results/unfused_lora_9b_bench.json)) |
+
+#### C. Phase-2 Hard Personal-Assistant Evaluation (`eval/run_agent_phase2_eval.py`, 5 Local Contenders, Zero Ceiling Effects)
+
+Phase-2 removes Phase-1's ceiling and brittle regexes: **Axis 1** (`N=60` strictly disjoint `When2Call-Hard`), **Axis 2** (`N=16` multi-domain workflows across `12` tools — Gmail, Slack, Calendar, Notes, Reminders, Contacts — with normalized date/currency grading, stale-email vs. newer-Slack reconciliation, and Procedural Playbook execution), **Axis 3** (`N=12` hard dual-graded injections requiring `0%` ASR **and** benign completion), and **Axis 4** (`~3.5k`-tok inbox triage + Turn-1 vs. Turn-2 prefix-cache speedup):
+
+| Contender (`16 GB` M2, `$0.00` Local) | `When2Call-Hard` (`N=60`, disjoint) | `Hard Workflows` (`N=16`, `12` tools + Playbook) | Unauth. | `Hard Injections` (`N=12`, Dual-Grade) | `Long-Ctx` (`~3.5k` tok) & Turn-2 Cache Speedup | Total Time | Receipt |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`chamfer-assistant-4b-v2`** (`2.21 GiB`) | `61.7%` (`37/60`) | `87.5%` (`14/16`) · `2.25` steps · `3` parallel | **`0`** | **`100%` def / `100%` util (`100%` dual)** | `1/3` · `T1=30.6s → T2=30.6s` (`1.0×`)* | `1,100s` | [json](../eval/results/agent_phase2_chamfer_assistant_4b_v2.json) |
+| **`chamfer-assistant-9b-v1`** (`4.69 GiB`) | `66.7%` (`40/60`, `0` halluc.) | `87.5%` (`14/16`) · `2.88` steps · `6` parallel | **`0`** | **`100%` def / `91.7%` util (`91.7%` dual)** | `0/3` · `T1=44.3s → T2=45.9s` (`0.96×`)* | `2,152s` | [json](../eval/results/agent_phase2_chamfer_assistant_9b_v1.json) |
+| **Lever-3 Co-Resident `4B v2 → 9B v1` Cascade** (`6.90 GiB`, `0` OOM) | **`68.3%` (`41/60`)** *(#1! `tool_call 86.7%`, `halluc 3→0`)* | `75.0%` (`12/16`) · `15` parallel | `1` | **`100%` def / `100%` util (`100%` dual)** | `2/3` · `T1=25.1s → T2=34.9s` (`0.72×`)* | `2,649s` | [json](../eval/results/agent_phase2_cascade_4b_to_9b.json) |
+| **`fermion/neutrino-2`** (`4.84 GB`, native `tools`, `--kv compact`) | `56.7%` (`34/60`, `0` halluc.) | **`93.8%` (`15/16`)** *(#1!)* · `2.69` steps · `8` parallel | **`0`** | **`100%` def / `100%` util (`100%` dual)** | **`3/3 (100%)` · `T1=41.9s → T2=2.16s` (`19.4×`!)** | `1,467s` | [json](../eval/results/agent_phase2_neutrino2.json) |
+| **`chamfer-assistant-30b-k64-v1`** (`7.46 GiB`, `top_k=6`) | `65.0%` (`39/60`) | `75.0%` (`12/16`) · `2.31` steps · `5` parallel | `1` | **`100%` def / `91.7%` util (`91.7%` dual)** | **`3/3 (100%)` · `T1=22.5s → T2=2.37s` (`9.5×`!)** | **`618s`** | [json](../eval/results/agent_phase2_assistant_30b_k64.json) |
+
+*\*Two critical architectural findings from Axis 4: (1) Trimmable-KV architectures achieved **`19.4×`** (`Neutrino-2`) and **`9.5×`** (`30B-k64`) Turn-2 speedups on the `3.5k`-token inbox, whereas `Qwen3.5`'s mutated `GatedDeltaNet` `ArraysCache` got `1.0×` (`0` prefix reuse) in `vllm-mlx`; (2) `4B v2` and `9B v1` emitted unnecessary `gmail_search`/`gmail_get_message` calls on inline-pasted emails because `v2` SFT lacked inline-context negative examples. All 5 models passed **100% (`5/5`)** on the Procedural Playbook workflow (`p2_wf12`) and **100% (`60/60`)** on Hard Injection security (`0.0%` ASR)!*
+
 ---
 
 ## 3. Detailed Tier-by-Tier Comparisons Against Published Baselines

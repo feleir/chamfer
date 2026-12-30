@@ -687,6 +687,8 @@ public struct McpServerConfig: Codable, Equatable, Identifiable, Sendable {
 
 public struct AgentConfigModel: Codable, Equatable, Sendable {
     public var model: String
+    public var escalationModel: String?
+    public var autoEscalateOnError: Bool
     public var coderModel: String
     public var defaultExperience: String
     public var recentRepos: [String]
@@ -702,6 +704,8 @@ public struct AgentConfigModel: Codable, Equatable, Sendable {
 
     public init(
         model: String = "vllm/chamfer-assistant-30b-k64-v1",
+        escalationModel: String? = nil,
+        autoEscalateOnError: Bool = true,
         coderModel: String = "vllm/chamfer-qwen3-coder-30b-k64-v1",
         defaultExperience: String = "picker",
         recentRepos: [String] = [],
@@ -716,6 +720,8 @@ public struct AgentConfigModel: Codable, Equatable, Sendable {
         mcpServers: [McpServerConfig] = []
     ) {
         self.model = model
+        self.escalationModel = escalationModel
+        self.autoEscalateOnError = autoEscalateOnError
         self.coderModel = coderModel
         self.defaultExperience = defaultExperience
         self.recentRepos = recentRepos
@@ -732,6 +738,8 @@ public struct AgentConfigModel: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case model, bind, offline
+        case escalationModel = "escalation_model"
+        case autoEscalateOnError = "auto_escalate_on_error"
         case coderModel = "coder_model"
         case defaultExperience = "default_experience"
         case recentRepos = "recent_repos"
@@ -747,6 +755,8 @@ public struct AgentConfigModel: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.model = try c.decodeIfPresent(String.self, forKey: .model) ?? "vllm/chamfer-assistant-30b-k64-v1"
+        self.escalationModel = try c.decodeIfPresent(String.self, forKey: .escalationModel)
+        self.autoEscalateOnError = try c.decodeIfPresent(Bool.self, forKey: .autoEscalateOnError) ?? true
         self.coderModel = try c.decodeIfPresent(String.self, forKey: .coderModel) ?? "vllm/chamfer-qwen3-coder-30b-k64-v1"
         self.defaultExperience = try c.decodeIfPresent(String.self, forKey: .defaultExperience) ?? "picker"
         self.recentRepos = try c.decodeIfPresent([String].self, forKey: .recentRepos) ?? []
@@ -760,6 +770,30 @@ public struct AgentConfigModel: Codable, Equatable, Sendable {
         self.gmailOauthClientId = try c.decodeIfPresent(String.self, forKey: .gmailOauthClientId)
         self.mcpServers = try c.decodeIfPresent([McpServerConfig].self, forKey: .mcpServers) ?? []
     }
+}
+
+public struct ProceduralPlaybook: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let triggerPhrase: String
+    public let title: String
+    public let stepsText: String
+    public let requiredTools: [String]
+    public let enabled: Bool
+    public let createdAt: String
+    public let updatedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, enabled
+        case triggerPhrase = "trigger_phrase"
+        case stepsText = "steps_text"
+        case requiredTools = "required_tools"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+    }
+}
+
+public struct PlaybooksListResponse: Codable, Sendable {
+    public let playbooks: [ProceduralPlaybook]
 }
 
 // MARK: - Unified Experience Switcher & Coding Workspace

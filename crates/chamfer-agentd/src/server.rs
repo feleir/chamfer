@@ -364,14 +364,56 @@ pub fn spawn_mlx_warmup(st: AppState, target_model: String) -> bool {
             return;
         }
         let mgr = VllmMlxManager::default();
+        // Lever 3 Co-Resident 4B + 9B Cascade: when both primary and escalation models are compact
+        // Qwen3.5 `vllm/*` models (e.g. `4b-v2` [2.21 GiB] + `9b-v1` [4.69 GiB] = 6.90 GiB total,
+        // well inside a 16 GB Mac's ~11 GB Metal cap), boot `vllm-mlx --models-config` so both stay
+        // co-resident with `--prefix-trie-cache` and zero swap latency!
+        let co_resident_esc_id: Option<String> = {
+            let cfg = st.config.read().expect("config lock poisoned");
+            if cfg.model == target_model {
+                cfg.escalation_model.as_deref().and_then(|esc| {
+                    if esc.starts_with("vllm/") && esc != target_model {
+                        let (_, esc_id) = PricingRegistry::split_model_spec(esc);
+                        if prefers_standard_vllm_mlx_server(&model_id)
+                            && prefers_standard_vllm_mlx_server(&esc_id)
+                        {
+                            Some(esc_id)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            }
+        };
         let cur = mgr.status().await;
-        if cur.running && cur.active_models.iter().any(|m| m == &model_id) {
+        let already_ready = if let Some(ref esc_id) = co_resident_esc_id {
+            cur.running
+                && cur.active_models.iter().any(|m| m == &model_id)
+                && cur.active_models.iter().any(|m| m == esc_id)
+        } else {
+            cur.running && cur.active_models.iter().any(|m| m == &model_id)
+        };
+        if already_ready {
             st.update_runtime("ready", &target_model, format!("Model ready: {model_id}"));
             return;
         }
         let st_cb = st.clone();
         let target_cb = target_model.clone();
-        let start_res = if prefers_standard_vllm_mlx_server(&model_id) {
+        let start_res = if let Some(esc_id) = co_resident_esc_id {
+            mgr.ensure_cascade_serving_with_progress(
+                &[model_id.clone(), esc_id],
+                true,
+                &pricing,
+                |msg| {
+                    st_cb.update_runtime("starting", &target_cb, msg.to_string());
+                },
+            )
+            .await
+        } else if prefers_standard_vllm_mlx_server(&model_id) {
             mgr.ensure_serving_with_progress(&model_id, true, &pricing, |msg| {
                 st_cb.update_runtime("starting", &target_cb, msg.to_string());
             })
@@ -611,6 +653,22 @@ pub async fn build_runtime_state(
     let agent = Arc::new(AgentOrchestrator::new(
         &cfg.model, llm, tools, memory, policy,
     ));
+    if let Some(ref esc_spec) = cfg.escalation_model
+        && !esc_spec.trim().is_empty()
+    {
+        match router.resolve(esc_spec) {
+            Ok(esc_llm) => {
+                agent.set_escalation_model(
+                    Some(esc_spec.clone()),
+                    Some(esc_llm),
+                    cfg.auto_escalate_on_error,
+                );
+            }
+            Err(err) => {
+                tracing::warn!(escalation = %esc_spec, "skipping unresolved escalation_model: {err}");
+            }
+        }
+    }
 
     let initial_exp = if cfg.default_experience == "coder" {
         "coder".to_string()
@@ -655,6 +713,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/goals", get(list_goals).post(submit_goal))
         .route("/v1/goals/{id}", get(get_goal).delete(delete_goal))
         .route("/v1/goals/{id}/reply", post(reply_goal))
+        .route("/v1/goals/{id}/retry-smarter", post(retry_goal_smarter))
         .route("/v1/approvals", get(list_approvals))
         .route("/v1/approvals/{id}/decide", post(decide_approval))
         .route("/v1/connectors", get(list_connectors))
@@ -673,6 +732,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/oauth/gmail/callback", get(gmail_oauth_callback))
         .route("/v1/memory", get(list_memory).post(upsert_memory))
         .route("/v1/memory/{id}", delete(delete_memory))
+        .route("/v1/playbooks", get(list_playbooks).post(upsert_playbook))
+        .route("/v1/playbooks/{id}", delete(delete_playbook))
         .route("/v1/dream/stats", get(dream_stats))
         .route("/v1/dream/run", post(run_dream))
         .route("/v1/audit", get(list_audit))
@@ -976,7 +1037,11 @@ async fn update_config(
     Json(new_cfg): Json<AgentConfig>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let prev = st.config.read().expect("config lock poisoned").clone();
-    if new_cfg.model != prev.model || new_cfg.offline != prev.offline {
+    if new_cfg.model != prev.model
+        || new_cfg.escalation_model != prev.escalation_model
+        || new_cfg.auto_escalate_on_error != prev.auto_escalate_on_error
+        || new_cfg.offline != prev.offline
+    {
         let pricing = PricingRegistry::load_builtin().map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -984,13 +1049,34 @@ async fn update_config(
             )
         })?;
         let router = ProviderRouter::new(pricing, None).with_offline(new_cfg.offline);
-        let llm = router.resolve(&new_cfg.model).map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": e.to_string()})),
-            )
-        })?;
-        st.agent.set_model_and_llm(new_cfg.model.clone(), llm);
+        if new_cfg.model != prev.model || new_cfg.offline != prev.offline {
+            let llm = router.resolve(&new_cfg.model).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": e.to_string()})),
+                )
+            })?;
+            st.agent.set_model_and_llm(new_cfg.model.clone(), llm);
+        }
+        match new_cfg.escalation_model.as_deref().map(str::trim) {
+            Some(esc) if !esc.is_empty() => {
+                let esc_llm = router.resolve(esc).map_err(|e| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": format!("escalation_model `{esc}`: {e}")})),
+                    )
+                })?;
+                st.agent.set_escalation_model(
+                    Some(esc.to_string()),
+                    Some(esc_llm),
+                    new_cfg.auto_escalate_on_error,
+                );
+            }
+            _ => {
+                st.agent
+                    .set_escalation_model(None, None, new_cfg.auto_escalate_on_error);
+            }
+        }
     }
 
     st.agent.set_policy(new_cfg.build_policy());
@@ -1019,7 +1105,8 @@ async fn update_config(
         .expect("experience lock poisoned")
         .clone();
     let active_changed = (active_exp == "coder" && new_cfg.coder_model != prev.coder_model)
-        || (active_exp != "coder" && new_cfg.model != prev.model);
+        || (active_exp != "coder"
+            && (new_cfg.model != prev.model || new_cfg.escalation_model != prev.escalation_model));
     if active_changed && new_cfg.auto_start_mlx && !st.is_testing_mode() {
         let next_target = if active_exp == "coder" {
             new_cfg.coder_model.clone()
@@ -1393,6 +1480,67 @@ async fn reply_goal(
         return Err((StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": msg}))));
     }
     match st.agent.reply_to_goal(&id, body.message).await {
+        Ok(goal) => Ok(Json(serde_json::to_value(goal).unwrap_or_default())),
+        Err(err) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": err.to_string()})),
+        )),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct RetrySmarterBody {
+    #[serde(default)]
+    model: Option<String>,
+}
+
+async fn retry_goal_smarter(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<RetrySmarterBody>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let explicit_model = body
+        .and_then(|b| b.0.model)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let cfg = st.config.read().expect("config lock poisoned").clone();
+    let target_spec = explicit_model
+        .clone()
+        .or_else(|| st.agent.escalation_model_spec())
+        .or_else(|| cfg.escalation_model.clone())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "No escalation_model configured. Set one in Settings -> Escalation Model (e.g., vllm/chamfer-assistant-9b-v1 or fermion/neutrino-2)."})),
+            )
+        })?;
+
+    if !st.is_testing_mode()
+        && let Err(msg) = wait_for_local_model_ready(&st, &target_spec).await
+    {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": msg}))));
+    }
+
+    let explicit_override = if let Some(spec) = explicit_model {
+        let pricing = PricingRegistry::load_builtin().map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+        })?;
+        let router = ProviderRouter::new(pricing, None).with_offline(cfg.offline);
+        let llm = router.resolve(&spec).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": e.to_string()})),
+            )
+        })?;
+        Some((spec, llm))
+    } else {
+        None
+    };
+
+    match st.agent.retry_goal_smarter(&id, explicit_override).await {
         Ok(goal) => Ok(Json(serde_json::to_value(goal).unwrap_or_default())),
         Err(err) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1799,6 +1947,86 @@ async fn delete_memory(
     st.agent
         .memory
         .delete_fact(&id)
+        .map(|deleted| Json(json!({ "deleted": deleted, "id": id })))
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+        })
+}
+
+async fn list_playbooks(
+    State(st): State<AppState>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    st.agent
+        .memory
+        .list_playbooks(false)
+        .map(|playbooks| Json(json!({ "playbooks": playbooks })))
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+        })
+}
+
+#[derive(Deserialize)]
+struct UpsertPlaybookBody {
+    id: Option<String>,
+    trigger_phrase: String,
+    title: String,
+    steps_text: String,
+    #[serde(default)]
+    required_tools: Vec<String>,
+    #[serde(default = "default_playbook_enabled_true")]
+    enabled: bool,
+}
+
+fn default_playbook_enabled_true() -> bool {
+    true
+}
+
+async fn upsert_playbook(
+    State(st): State<AppState>,
+    Json(body): Json<UpsertPlaybookBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if body.trigger_phrase.trim().is_empty() || body.steps_text.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "trigger_phrase and steps_text must not be empty"})),
+        ));
+    }
+    st.agent
+        .memory
+        .upsert_playbook(
+            body.id.as_deref(),
+            &body.trigger_phrase,
+            if body.title.trim().is_empty() {
+                body.trigger_phrase.trim()
+            } else {
+                body.title.trim()
+            },
+            &body.steps_text,
+            &body.required_tools,
+            body.enabled,
+        )
+        .map(|pb| Json(serde_json::to_value(pb).unwrap_or_default()))
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": e.to_string()})),
+            )
+        })
+}
+
+async fn delete_playbook(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    st.agent
+        .memory
+        .delete_playbook(&id)
         .map(|deleted| Json(json!({ "deleted": deleted, "id": id })))
         .map_err(|e| {
             (

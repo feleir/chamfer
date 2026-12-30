@@ -442,3 +442,9 @@ rm -rf /tmp/chamfer-4b-v2-bf16
 $MLX_PY presets/chamfer_mlx_tuner.py fuse --model /tmp/chamfer-4b-v2-raw --output-dir ~/.cache/chamfer/fused/chamfer-assistant-4b-v2
 rm -rf /tmp/chamfer-4b-v2-raw
 ```
+
+### 6.8 Zero-Bloat Unfused Runtime Personal Dream LoRA (`--adapter-path`) & M2 Architecture Spec
+
+For **on-device Personal Dreaming** on `16 GB` Macs, fusing a small rank-8 adapter into 4-bit weights destroys `96.7%` of the update (`cosine = 0.0328`), while selective BF16 fusion bloats `Qwen3.5-9B` by `+2.05 GiB` (`-27.9%` speed). Serving the rank-8 attention adapter **unfused at runtime** (`presets/chamfer_mlx_speculative.py serve --adapter-path <dir>` or `CHAMFER_MLX_ADAPTER_PATH=<dir>`) achieves **`1.0000` weight-delta cosine survival**, **`3.12–3.59 MB` footprint** (`571×` smaller than BF16 fusion), **`0%–4.8%` decode overhead**, and instant 1-click toggle/revert ([`eval/bench_unfused_lora_mlx.py`](../eval/bench_unfused_lora_mlx.py), [docs/BENCHMARKS.md §2.12](BENCHMARKS.md#212-0-free-levers-validation-sprint-levers-1-2-3-and-5--phase-2-hard-evaluation-16-gb-apple-m2)).
+
+For the full blueprint of an **M2/MLX-native small foundational model** derived from all of our empirical laws (including `EAGLE-3`/`MTP`, `MLA` trimmable KV, `48k` vocab pruning, and QAT), see [docs/M2_FOUNDATIONAL_SLM_ARCHITECTURE.md](M2_FOUNDATIONAL_SLM_ARCHITECTURE.md).

@@ -292,7 +292,8 @@ Because Chamfer averages `~4.8k–12k` tokens (up to `~38k` on harder SWE-bench 
 
 ## Documentation & Community
 
-- **[docs/CHAMFER_AGENT.md](docs/CHAMFER_AGENT.md):** Chamfer Agent local macOS personal assistant guide — `Feleir/chamfer-assistant-30b-k64-v1`, Gmail & Slack Keychain setup, 15-line declarative `connector.toml` & Seatbelt MCP connectors, Approval Queue, Personal Dreaming, and SwiftUI `.app` build.
+- **[docs/CHAMFER_AGENT.md](docs/CHAMFER_AGENT.md):** Chamfer Agent local macOS personal assistant guide — `4B v2`, `9B v1`, `Neutrino-2`, and `30B-A3B` presets, co-resident `4B → 9B` Smart Escalation, Procedural Playbooks, Gmail & Slack Keychain setup, declarative TOML/MCP connectors, Approval Queue, Personal Dreaming, and SwiftUI `.app` build.
+- **[docs/M2_FOUNDATIONAL_SLM_ARCHITECTURE.md](docs/M2_FOUNDATIONAL_SLM_ARCHITECTURE.md):** Hardware-grounded blueprint for an M2/MLX-native small foundational model derived from all empirical Apple Silicon measurements (`MLA` trimmable KV, `EAGLE-3`/`MTP`, `48k` vocab, QAT, unfused runtime LoRA, and realistic compute paths).
 - **[docs/BENCHMARKS.md](docs/BENCHMARKS.md):** Evaluation methodology, tested model registry, `v0.1 → v0.7` ablations, static code quality scoring, CPU packed NEON matmul microbenchmark, and harness token comparisons.
 - **[docs/FINE_TUNING.md](docs/FINE_TUNING.md):** Generalizable local model-creation guide (`chamfer vllm quantize-mixed`, multi-architecture QLoRA + ORPO `chamfer dream train-lora`, speculative `GEMM` serving, and published `Feleir/*` artifacts).
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md):** 16-crate Rust workspace architecture (Chamfer Coder + Chamfer Agent), BSP TUI + OS pop-out windows, Tree-sitter PageRank RepoMap, OS kernel sandboxing, and `chamfer-dreamd` design.

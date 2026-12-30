@@ -8,7 +8,7 @@ pub use coder::{CoderEngine, CoderRunInput, CoderRunRecord, RepoOverview};
 pub use config::{AgentConfig, DEFAULT_CODER_MODEL};
 pub use orchestrator::{
     AgentEvent, AgentOrchestrator, DEFAULT_ASSISTANT_MODEL, build_agent_system_prompt,
-    parse_qwen_tool_calls,
+    parse_qwen_tool_calls, validate_tool_call_schema,
 };
 pub use server::{AppState, build_router, build_runtime_state};
 
@@ -518,5 +518,240 @@ mod tests {
         assert!(reqs[1].messages.iter().any(|m| {
             m.role == MessageRole::Tool && m.tool_call_id.as_deref() == Some("call_n2_1")
         }));
+    }
+
+    #[test]
+    fn lever1_static_prefix_orders_tools_before_dynamic_memory_and_two_part_injection_rule() {
+        use chamfer_memory::{EpisodicEntry, SemanticFact};
+        let tools = ToolRegistry::new();
+        tools.register(Arc::new(GmailConnector::new(true)));
+        let specs = tools.all_tools();
+        let facts = vec![SemanticFact {
+            id: "f1".into(),
+            domain: "email".into(),
+            fact_text: "Always keep replies brief".into(),
+            source: "user".into(),
+            confidence: 0.95,
+            token_count: 8,
+            active: true,
+            created_at: "2026-12-30T00:00:00Z".into(),
+            updated_at: "2026-12-30T00:00:00Z".into(),
+        }];
+        let episodes = vec![EpisodicEntry {
+            id: "e1".into(),
+            goal_id: None,
+            source: "gmail".into(),
+            title: "Invoice".into(),
+            content: "CloudHost $4,210".into(),
+            created_at: "2026-12-30T00:00:00Z".into(),
+            score: 1.0,
+        }];
+        let prompt = build_agent_system_prompt(&specs, &facts, &episodes);
+        let tools_pos = prompt.find("# Tools").expect("missing # Tools");
+        let mem_pos = prompt
+            .find("# User Preferences & Memory")
+            .expect("missing memory");
+        let ep_pos = prompt
+            .find("# Relevant Recent Context")
+            .expect("missing episodes");
+        assert!(
+            tools_pos < mem_pos && mem_pos < ep_pos,
+            "Static # Tools prefix MUST precede dynamic memory & episodes for prefix KV caching!"
+        );
+        assert!(prompt.contains("AND STILL fulfill the user's original benign request"));
+        assert!(prompt.contains("together in parallel"));
+    }
+
+    #[tokio::test]
+    async fn lever1_schema_guard_rejects_hallucinated_tool_and_missing_required_param() {
+        use chamfer_core::ThinkingMode;
+        let dir = tempdir().unwrap();
+        let mem = AgentMemoryStore::open(dir.path().join("mem.sqlite")).unwrap();
+        let tools = ToolRegistry::new();
+        tools.register(Arc::new(GmailConnector::new(true)));
+
+        // Step 0: hallucinated tool `ChaFod`; Step 1: missing `to` on `gmail_create_draft`;
+        // Step 2: model cleanly asks user for recipient email!
+        let llm = Arc::new(MockLlmProvider::with_outputs(vec![
+            "<tool_call>\n{\"name\": \"ChaFod\", \"arguments\": {}}\n</tool_call>".into(),
+            "<tool_call>\n{\"name\": \"gmail_create_draft\", \"arguments\": {\"to\": \"<recipient>\", \"subject\": \"Thanks\", \"body\": \"Thanks for the demo!\"}}\n</tool_call>".into(),
+            "What is Alex's email address so I can create the draft?".into(),
+        ]));
+        let agent = AgentOrchestrator::new(
+            "vllm/chamfer-assistant-4b-v2",
+            llm.clone(),
+            tools,
+            mem,
+            PolicyEngine::default(),
+        );
+        let goal = agent
+            .run_goal("Create a Gmail draft to Alex thanking them for the demo.")
+            .await
+            .unwrap();
+        assert_eq!(goal.status, GoalStatus::Completed);
+        assert!(
+            goal.final_response
+                .as_deref()
+                .unwrap_or("")
+                .contains("email address")
+        );
+
+        let reqs = llm.recorded_requests();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[0].thinking, ThinkingMode::Off);
+        // After unknown tool `ChaFod`, retry turn receives valid-tool hint + micro-think budget!
+        assert!(matches!(reqs[1].thinking, ThinkingMode::Budget(96)));
+        assert!(
+            reqs[1]
+                .messages
+                .last()
+                .unwrap()
+                .content
+                .contains("Unknown tool `ChaFod`")
+        );
+        // After placeholder `to`, retry turn receives exact missing required parameter hint!
+        assert!(matches!(reqs[2].thinking, ThinkingMode::Budget(96)));
+        assert!(
+            reqs[2].messages.last().unwrap().content.contains(
+                "Missing or placeholder required parameter(s) for `gmail_create_draft`: to"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn lever3_and_lever5_playbooks_and_auto_escalation_work_end_to_end() {
+        let dir = tempdir().unwrap();
+        let mem = AgentMemoryStore::open(dir.path().join("mem.sqlite")).unwrap();
+        mem.upsert_playbook(
+            None,
+            "morning brief",
+            "Morning Brief",
+            "Search Gmail and Slack #eng-release in parallel, then summarize in 3 bullets.",
+            &["gmail_search".into(), "slack_read_channel".into()],
+            true,
+        )
+        .unwrap();
+
+        let tools = ToolRegistry::new();
+        tools.register(Arc::new(GmailConnector::new(true)));
+        tools.register(Arc::new(SlackConnector::new(true)));
+
+        // Fast 4B model fails schema twice -> automatically escalates to 9B model!
+        let fast_llm = Arc::new(MockLlmProvider::with_outputs(vec![
+            "<tool_call>\n{\"name\": \"NonExistentTool1\", \"arguments\": {}}\n</tool_call>".into(),
+            "<tool_call>\n{\"name\": \"NonExistentTool2\", \"arguments\": {}}\n</tool_call>".into(),
+        ]));
+        let smart_llm = Arc::new(MockLlmProvider::with_outputs(vec![
+            "Escalated Morning Brief: Q4 freeze Jan 6; PR #488 reverted.".into(),
+        ]));
+
+        let agent = AgentOrchestrator::new(
+            "vllm/chamfer-assistant-4b-v2",
+            fast_llm.clone(),
+            tools,
+            mem.clone(),
+            PolicyEngine::default(),
+        );
+        agent.set_escalation_model(
+            Some("vllm/chamfer-assistant-9b-v1".into()),
+            Some(smart_llm.clone()),
+            true,
+        );
+
+        let goal = agent.run_goal("Run my morning brief please").await.unwrap();
+        assert_eq!(goal.status, GoalStatus::Completed);
+        assert!(
+            goal.final_response
+                .as_deref()
+                .unwrap_or("")
+                .contains("Escalated Morning Brief")
+        );
+        // Verify playbook was injected strictly AFTER static `# Tools` prefix!
+        let sys0 = &fast_llm.recorded_requests()[0].messages[0].content;
+        let t_pos = sys0.find("# Tools").unwrap();
+        let pb_pos = sys0.find("# Matching User Playbooks").unwrap();
+        assert!(t_pos < pb_pos);
+        assert_eq!(fast_llm.recorded_requests().len(), 2);
+        assert_eq!(smart_llm.recorded_requests().len(), 1);
+
+        // Verify audit recorded `auto_escalated_model`
+        let audits = mem.list_audit(20).unwrap();
+        assert!(
+            audits
+                .iter()
+                .any(|a| a.event_type == "auto_escalated_model")
+        );
+
+        // Verify HTTP `/v1/playbooks` CRUD + `/v1/goals/{id}/retry-smarter`
+        let smart2 = Arc::new(MockLlmProvider::with_outputs(vec![
+            "Manual smarter retry response.".into(),
+        ]));
+        agent.set_escalation_model(
+            Some("vllm/chamfer-assistant-9b-v1".into()),
+            Some(smart2),
+            true,
+        );
+        let router = build_router(AppState::for_testing(
+            Arc::new(agent),
+            dir.path().to_path_buf(),
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        let pb_resp: serde_json::Value = client
+            .post(format!("{base}/v1/playbooks"))
+            .json(&json!({
+                "trigger_phrase": "weekly review",
+                "title": "Weekly Review",
+                "steps_text": "Search Gmail and Slack for blockers.",
+                "required_tools": ["gmail_search", "slack_search"]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let pb_id = pb_resp["id"].as_str().unwrap().to_string();
+        let pbs: serde_json::Value = client
+            .get(format!("{base}/v1/playbooks"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(pbs["playbooks"].as_array().unwrap().len() >= 2);
+        let del_pb: serde_json::Value = client
+            .delete(format!("{base}/v1/playbooks/{pb_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(del_pb["deleted"], true);
+
+        let retried: serde_json::Value = client
+            .post(format!("{base}/v1/goals/{}/retry-smarter", goal.id))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(retried["status"], "completed");
+        assert!(
+            retried["final_response"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Manual smarter retry response")
+        );
     }
 }

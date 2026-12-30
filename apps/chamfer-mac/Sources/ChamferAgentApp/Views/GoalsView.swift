@@ -112,6 +112,18 @@ struct GoalsView: View {
                         }
                     }
                     Spacer()
+                    if let esc = state.config.escalationModel, !esc.isEmpty {
+                        Button {
+                            Task { await state.retryActiveGoalSmarter() }
+                        } label: {
+                            Label("Retry Smarter", systemImage: "sparkles")
+                                .font(ChamferTheme.metaFont(state.ui.fontDelta, weight: .medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(state.isSubmittingGoal)
+                        .help("Re-run the last message using \(ChamferTheme.friendlyModelName(esc))")
+                    }
                     Menu {
                         Button("New Chat") {
                             state.startNewChat()

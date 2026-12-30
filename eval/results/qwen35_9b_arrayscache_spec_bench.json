@@ -1,0 +1,87 @@
+{
+  "model": "chamfer-assistant-9b-v1",
+  "load_sec": 2.54,
+  "max_k": 6,
+  "peak_metal_gb": 5.124,
+  "aggregate_gemv_tok_per_sec": 11.78,
+  "aggregate_suffix_arrayscache_tok_per_sec": 12.82,
+  "aggregate_speedup_x": 1.088,
+  "all_exact_greedy_match": false,
+  "workloads": [
+    {
+      "workload": "W1_email_extractive_summary",
+      "prompt_tokens": 173,
+      "exact_greedy_match": true,
+      "speedup_x": 1.267,
+      "gemv": {
+        "prefill_sec": 2.9466,
+        "decode_sec": 8.513,
+        "output_tokens": 97,
+        "decode_tok_per_sec": 11.39,
+        "arrays_cache_mb": 49.12,
+        "kv_cache_mb": 8.0
+      },
+      "suffix_arrayscache_gemm": {
+        "prefill_sec": 3.3,
+        "decode_sec": 6.7241,
+        "output_tokens": 97,
+        "target_sweeps": 70,
+        "tokens_per_sweep": 1.386,
+        "draft_proposals": 48,
+        "draft_accepted": 28,
+        "rollbacks": 4,
+        "decode_tok_per_sec": 14.43
+      }
+    },
+    {
+      "workload": "W2_json_tool_schema_synthesis",
+      "prompt_tokens": 148,
+      "exact_greedy_match": true,
+      "speedup_x": 1.037,
+      "gemv": {
+        "prefill_sec": 2.7511,
+        "decode_sec": 13.5454,
+        "output_tokens": 160,
+        "decode_tok_per_sec": 11.81,
+        "arrays_cache_mb": 49.12,
+        "kv_cache_mb": 8.0
+      },
+      "suffix_arrayscache_gemm": {
+        "prefill_sec": 2.7887,
+        "decode_sec": 13.0581,
+        "output_tokens": 160,
+        "target_sweeps": 110,
+        "tokens_per_sweep": 1.455,
+        "draft_proposals": 132,
+        "draft_accepted": 50,
+        "rollbacks": 19,
+        "decode_tok_per_sec": 12.25
+      }
+    },
+    {
+      "workload": "W3_novel_draft_email",
+      "prompt_tokens": 72,
+      "exact_greedy_match": false,
+      "speedup_x": 1.011,
+      "gemv": {
+        "prefill_sec": 1.6781,
+        "decode_sec": 6.8161,
+        "output_tokens": 83,
+        "decode_tok_per_sec": 12.18,
+        "arrays_cache_mb": 49.12,
+        "kv_cache_mb": 8.0
+      },
+      "suffix_arrayscache_gemm": {
+        "prefill_sec": 1.758,
+        "decode_sec": 6.7403,
+        "output_tokens": 83,
+        "target_sweeps": 72,
+        "tokens_per_sweep": 1.153,
+        "draft_proposals": 30,
+        "draft_accepted": 12,
+        "rollbacks": 5,
+        "decode_tok_per_sec": 12.31
+      }
+    }
+  ]
+}

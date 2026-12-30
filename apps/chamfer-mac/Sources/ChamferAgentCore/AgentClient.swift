@@ -80,6 +80,37 @@ public struct AgentClient: Sendable {
         return try await perform(try makeRequest(path: "/v1/goals/\(id)/reply", method: "POST", body: body))
     }
 
+    public func retryGoalSmarter(id: String, model: String? = nil) async throws -> GoalRecord {
+        let payload: [String: String] = model.map { ["model": $0] } ?? [:]
+        let body = try JSONEncoder().encode(payload)
+        return try await perform(try makeRequest(path: "/v1/goals/\(id)/retry-smarter", method: "POST", body: body))
+    }
+
+    public func listPlaybooks() async throws -> [ProceduralPlaybook] {
+        let resp: PlaybooksListResponse = try await perform(try makeRequest(path: "/v1/playbooks"))
+        return resp.playbooks
+    }
+
+    public func upsertPlaybook(triggerPhrase: String, title: String, stepsText: String, requiredTools: [String]) async throws -> ProceduralPlaybook {
+        struct Body: Encodable {
+            let trigger_phrase: String
+            let title: String
+            let steps_text: String
+            let required_tools: [String]
+            let enabled: Bool
+        }
+        let body = try JSONEncoder().encode(Body(trigger_phrase: triggerPhrase, title: title, steps_text: stepsText, required_tools: requiredTools, enabled: true))
+        return try await perform(try makeRequest(path: "/v1/playbooks", method: "POST", body: body))
+    }
+
+    public func deletePlaybook(id: String) async throws {
+        let req = try makeRequest(path: "/v1/playbooks/\(id)", method: "DELETE")
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw AgentClientError.httpError(http.statusCode, String(data: data, encoding: .utf8) ?? "")
+        }
+    }
+
     public func deleteGoal(id: String) async throws {
         let req = try makeRequest(path: "/v1/goals/\(id)", method: "DELETE")
         let (data, resp) = try await session.data(for: req)

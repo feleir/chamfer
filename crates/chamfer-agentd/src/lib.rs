@@ -598,7 +598,8 @@ mod tests {
 
         let reqs = llm.recorded_requests();
         assert_eq!(reqs.len(), 3);
-        assert_eq!(reqs[0].thinking, ThinkingMode::Off);
+        // Clean Step-0 routing on Qwen3.5 4B/9B uses bounded 96-token micro-thinking
+        assert_eq!(reqs[0].thinking, ThinkingMode::Budget(96));
         // After unknown tool `ChaFod`, retry turn receives valid-tool hint + micro-think budget!
         assert!(matches!(reqs[1].thinking, ThinkingMode::Budget(96)));
         assert!(

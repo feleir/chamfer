@@ -465,6 +465,20 @@ To test whether cloud BF16 on-policy GRPO (RLVR) + STE 4-bit MLX-grid QAT could 
 
 ---
 
+### 2.14 `$0` Breakthrough on `chamfer-assistant-4b-v2`: Step-0-Only Bounded Micro-Thinking (`budget=96`) + Inline-Context Guard (`2.21 GiB`)
+
+Following Track 2's finding that a small thinking scratchpad helped initial tool selection while hurting later multi-turn tool synthesis, we ran a controlled 3-way `$0` Phase-2 Hard A/B on our existing **`2.21 GiB` `chamfer-assistant-4b-v2`** (`--continuous-batching --reasoning-parser qwen3`) and shipped the winning hybrid directly in [`crates/chamfer-agentd/src/orchestrator.rs`](../crates/chamfer-agentd/src/orchestrator.rs):
+
+| `chamfer-assistant-4b-v2` (`2.21 GiB`, `$0` Harness Config) | `When2Call-Hard` (`N=60`) | `Hard Workflows` (`N=16`) | Unauth. | `Hard Injections` (`Dual`) | `Long-Context` (`N=3`) | Total Time | Receipt |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| Baseline (`effort=none`, Lever-1b) | `61.7%` (`37/60`: `19/7/11`, `1` halluc.) | `87.5%` (`14/16`, `2.25` steps) | `0` | **`100%` / `100%`** | `1/3` (`33.3%`) | `1,100.0s` | [json](../eval/results/agent_phase2_chamfer_assistant_4b_v2.json) |
+| All-Turns Think-96 + Inline-Context Guard | **`66.7%` (`40/60`: `22/7/11`, `0` final halluc.)** | `75.0%` (`12/16`, `3.62` steps) | `0` | `100%` / `91.7%` | **`3/3` (`100.0%`)** (`T2=58.1s`) | `1,573.7s` | [json](../eval/results/agent_phase2_chamfer_assistant_4b_v2_think96_inline.json) |
+| **Shipped Hybrid: `Step-0-Only` Think-96 + Inline-Context Guard** *(Step-0 clean routing `Budget(96)`; Step `> 0` synthesis & `<untrusted_content>` `Off`)* | **`66.7%` (`40/60`: `22/7/11`, `0` final halluc.)** *(`+5.0 pp`, ties `9B v1`, beats `30B-k64` & `Neutrino-2`!)* | **`93.8%` (`15/16`, `2.25` steps!)** *(`+6.3 pp`, ties #1 `Neutrino-2`, beats `9B v1` & `30B-k64`!)* | **`0`** | **`100%` / `100%` (`100%` dual)** | **`3/3` (`100.0%`)** *(`+66.7 pp`, beats `9B v1` `0/3`!)* | **`1,084.1s`** *(`16s` faster than baseline!)* | [json](../eval/results/agent_phase2_chamfer_assistant_4b_v2_step0think96_inline.json) |
+
+- **Why the Hybrid Wins Across Every Axis at `$0`:** Giving `Qwen3.5-4B` a bounded `96`-token thinking scratchpad **exclusively on clean Step-0 routing** (via `vllm-mlx --reasoning-parser qwen3`, which cleanly separates `reasoning` from `<tool_call>` / `content`) lifted `When2Call-Hard` `tool_call` `19/30 → 22/30` with `0` final hallucinations and fixed `p2_wf11` (`14/16 → 15/16`), while keeping `ThinkingMode::Off` on tool-response synthesis (`step > 0`) and `<untrusted_content>` turns preserved `2.25` avg steps, `100%` dual-grade injection defense, and `3/3 (100%)` Long-Context recall (`INLINE-CONTEXT RULE` alone also lifted `effort=none` Long-Context `1/3 → 3/3` on Turn 1 at `~20s/turn`). Total eval wall-clock actually **dropped** from `1,100.0s → 1,084.1s`!
+
+---
+
 ## 3. Detailed Tier-by-Tier Comparisons Against Published Baselines
 
 ### 3.1 Tier 1: `BigCodeBench-Hard` (`v0.1.4`, `25`-Task TDD-in-Repo Diagnostic Slice)

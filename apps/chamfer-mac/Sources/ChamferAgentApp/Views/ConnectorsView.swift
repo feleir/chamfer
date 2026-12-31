@@ -225,7 +225,7 @@ private struct ConnectorCardView: View {
         case "slack":
             return ("number.square.fill", .purple, "Read channels, look up team members, and draft replies.")
         case "local_workspace":
-            return ("calendar.badge.clock", .blue, "On-device macOS Calendar, Reminders, Contacts, and Notes.")
+            return ("calendar.badge.clock", .blue, "Native Apple Calendar, Notes, Reminders, and Contacts — read & local write on-device via JXA.")
         default:
             return ("puzzlepiece.extension.fill", .teal, "Custom \(connector.kind.replacingOccurrences(of: "_", with: " ")) connector.")
         }

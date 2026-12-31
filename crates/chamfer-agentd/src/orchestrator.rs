@@ -1652,6 +1652,8 @@ fn is_inline_redundant_read_tool(tool_name: &str) -> bool {
             | "slack_search"
             | "slack_read_channel"
             | "notes_search"
+            | "local_notes_search"
+            | "macos_notes_search"
     )
 }
 
@@ -1670,6 +1672,12 @@ fn infer_active_domains(prompt: &str) -> Vec<String> {
     }
     if low.contains("calendar") || low.contains("meeting") || low.contains("schedule") {
         domains.push("calendar".to_string());
+    }
+    if low.contains("note") || low.contains("memo") {
+        domains.push("notes".to_string());
+    }
+    if low.contains("reminder") || low.contains("remind") || low.contains("todo") {
+        domains.push("reminders".to_string());
     }
     domains
 }

@@ -227,8 +227,14 @@ impl ToolRegistry {
                 }
                 if (q_low.contains("reminder")
                     || q_low.contains("todo")
-                    || q_low.contains("remind"))
+                    || q_low.contains("remind")
+                    || q_low.contains("task"))
                     && t.name.contains("reminder")
+                {
+                    score += 3.0;
+                }
+                if (q_low.contains("note") || q_low.contains("notes") || q_low.contains("memo"))
+                    && t.name.contains("note")
                 {
                     score += 3.0;
                 }
@@ -317,8 +323,8 @@ mod tests {
         assert!(s.content.contains("INV-88412"));
         assert!(s.external_untrusted);
 
-        // Verify expanded Gmail, Slack & macOS Calendar/Reminders tools
-        assert_eq!(reg.all_tools().len(), 20);
+        // Verify expanded Gmail (7), Slack (7) & native macOS Calendar/Notes/Reminders/Contacts (10) tools
+        assert_eq!(reg.all_tools().len(), 24);
         let users = reg.execute("slack_list_users", &json!({})).await.unwrap();
         assert!(users.content.contains("U01ELENA"));
         let dm = reg

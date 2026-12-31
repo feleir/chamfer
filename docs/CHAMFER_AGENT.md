@@ -100,7 +100,7 @@ chamfer app --mode assistant   # Opens straight into Personal Assistant
 
 ---
 
-## 4. Built-In Tools (`20`) & Persistent Configuration (`~/.config/chamfer/agent.toml`)
+## 4. Built-In Tools (`24`) & Persistent Configuration (`~/.config/chamfer/agent.toml`)
 
 ### Built-In Tool Inventory
 
@@ -108,7 +108,7 @@ chamfer app --mode assistant   # Opens straight into Personal Assistant
 | :--- | :--- | :--- |
 | **Gmail (`7`)** | `gmail_search`, `gmail_get_message`, `gmail_list_drafts`, `gmail_create_draft`, `gmail_archive`, `gmail_send`, `gmail_reply_thread` | `read_only` (`3`), `local_write` (`2`), `external_write` (`2` — Approval Queue) |
 | **Slack (`7`)** | `slack_list_channels`, `slack_list_users`, `slack_search`, `slack_read_channel`, `slack_post_message`, `slack_reply_thread`, `slack_send_dm` | `read_only` (`4`), `external_write` (`3` — Approval Queue) |
-| **Local & macOS (`6`)** | `contacts_lookup` (`~/.config/chamfer/contacts.toml`), `local_notes_search`, `local_notes_save`, `macos_calendar_list_events`, `macos_reminders_list`, `macos_reminder_create` | `read_only` (`4`), `local_write` (`2`) |
+| **Local & Native macOS (`10`)** | `contacts_lookup` (`contacts.toml` + Apple Contacts.app), `local_notes_search`, `local_notes_save`, `macos_notes_search`, `macos_notes_create`, `macos_calendar_list_events`, `macos_calendar_create_event`, `macos_reminders_list`, `macos_reminder_create`, `macos_reminder_complete` | `read_only` (`5`), `local_write` (`5`) *(safe env-arg JXA w/ 15s timeout & macOS Automation guidance)* |
 
 ### Persistent Configuration (`~/.config/chamfer/agent.toml`)
 
@@ -133,7 +133,8 @@ denied_tools = []
 # gmail_oauth_client_id = "YOUR_DESKTOP_CLIENT_ID.apps.googleusercontent.com"
 ```
 
-### Harness v2 Upgrades: Schema Guard, Parallel Read Tools, Smart Escalation & Procedural Playbooks
+### Harness v2 Upgrades: Step-0 Micro-Think, Inline-Context Guard, Schema Guard, Parallel Read Tools & Playbooks
+- **Step-0 Bounded Micro-Thinking (`Budget(96)`) & Inline-Context Guard (`orchestrator.rs`):** Gives `Qwen3.5` (`4B v2` / `9B v1`) a 96-token internal scratchpad exclusively on clean Step-0 tool routing (`vllm-mlx --reasoning-parser qwen3`), while keeping `ThinkingMode::Off` on tool-response synthesis and `<untrusted_content>` turns, plus Rule 5 (`INLINE-CONTEXT RULE`) and a 1-shot redundant-search guard for inline digests (lifting `4B v2` Phase-2 from `61.7% → 66.7%` `When2Call-Hard`, `87.5% → 93.8%` Hard Workflows, and `1/3 → 3/3` Long-Context at `$0`).
 - **Deterministic Rust Tool-Schema Guard & Micro-Think Self-Repair (`orchestrator.rs`):** Rejects unknown/hallucinated tool names and missing/placeholder required parameters before execution, feeding back a crisp schema hint with a `96`-token micro-think repair budget.
 - **Parallel Read-Only Execution & Static-Prefix Ordering:** Multiple independent `read_only` calls in one turn execute concurrently via `futures::future::join_all`, while immutable rules + sorted `# Tools` stay pinned before dynamic memory/playbooks for maximum prefix cache reuse.
 - **Co-Resident Smart Cascade & `Retry Smarter` (`POST /v1/goals/{id}/retry-smarter`):** Set `escalation_model` in **Settings** (`vllm/chamfer-assistant-9b-v1`, `fermion/neutrino-2`, or cloud when not `--offline`) for automatic escalation after repeated schema errors or 1-click **Retry Smarter** in the chat header.

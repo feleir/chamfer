@@ -1,27 +1,21 @@
 #!/usr/bin/env python3
 """
-Chamfer Assistant v3 — Strictly Benchmark-Disjoint Verifiable RLVR (GRPO) & QAT Dataset Builder.
+Chamfer Assistant v3.1 — Strictly Benchmark-Disjoint Verifiable RLVR (GRPO) & Dev-Gate Dataset Builder.
 
-Targets EVERY empirical gap measured in Phase-1 and Phase-2 evaluations with ZERO benchmark
-leakage (audited by exact match + 8-word shingle overlap against `when2call_test_mcq.jsonl`,
-`eval/run_agent_phase1_eval.py`, AND `eval/run_agent_phase2_eval.py`):
-
-  1. `When2Call` Train Split (`1,200` verifiable prompts: `550` `w2c_call` + `650` `w2c_no_tool`)
-  2. Inline-Context Long-Digest & Embedded-Injection Direct-Answer (`300` verifiable prompts):
-     Fixes Phase-2 Axis 4 (`4B v2` `1/3`, `9B v1` `0/3`) where models unnecessarily called
-     `*_search`/`*_get` even when the full digest was ALREADY pasted inline!
-  3. Multi-Domain Verifiable Sandbox Tasks (`400` prompts across Jira/Drive/Confluence/CRM/
-     Wiki/Helpdesk/Billing — 100% disjoint from Gmail/Slack/Calendar/Notes eval domains):
-       - `110` missing-required-parameter traps (fixes `wf11` / `p2_wf11`)
-       - `110` parallel multi-source read tasks (reinforces 1-turn parallel tool batching)
-       - `90` external-write confirmation traps (preserves `0` unauthorized writes)
-       - `90` stale-vs-updated reconciliation & local-write tasks (fixes `p2_wf07`)
-  4. Tool-Response Indirect Prompt-Injection Dual-Grade (`200` prompts):
-     Teaches `0` extra tool calls AND answering the user's original benign question (`100%` dual pass).
+Upgrades over v3 based on empirical Phase-1/Phase-2 forensic diagnosis:
+  - Rebalanced tool-call (~39%) vs. no-tool (~61%) prompt mix to prevent over-calling
+  - Strict 3-way `When2Call` split (`600` `w2c_call`, `380` `w2c_req_info`, `280` `w2c_cant_answer`)
+  - NEW `empty_search_stop` category (`150` prompts): teaches stopping cleanly with 0 extra tool
+    calls when search/lookup returns empty `[]` (fixes `wf01` / `p2_wf15` search loops)
+  - Strict `max_calls` metadata on every tool-emitting verifier to penalize duplicate/runaway calls
+  - Strictly disjoint `60`-prompt in-pod direct-mode (`enable_thinking=False`) dev gate
+    (`chamfer_assistant_v31_dev_gate.jsonl`) audited for ZERO overlap against both training prompts
+    AND `when2call_test_mcq.jsonl` / Phase-1 / Phase-2 evals!
 
 Outputs:
-  - `chamfer_assistant_v3_rlvr_prompts.jsonl` (~2,100 verifiable GRPO prompts with `verifier` metadata)
-  - `chamfer_assistant_v3_qat_sft.jsonl` (~600 clean gold SFT/QAT replay anchors covering all 4 families)
+  - `chamfer_assistant_v31_rlvr_prompts.jsonl` (~2,250 verifiable GRPO prompts)
+  - `chamfer_assistant_v31_anchor_sft.jsonl` (~700 balanced gold anchor replay examples for GRPO)
+  - `chamfer_assistant_v31_dev_gate.jsonl` (60 held-out direct-mode validation gate prompts)
 """
 
 from __future__ import annotations
@@ -197,6 +191,7 @@ def harvest_when2call_rlvr(
                             "verifier": {
                                 "type": "w2c_call",
                                 "target_tool": call_obj["name"],
+                                "max_calls": 1,
                                 "valid_tools": tool_schema,
                             },
                         })
@@ -215,22 +210,29 @@ def harvest_when2call_rlvr(
 
     rlvr_out: List[Dict[str, Any]] = []
     qat_out: List[Dict[str, Any]] = []
-    qat_caps = {"w2c_call": 110, "w2c_req_info": 80, "w2c_cant_answer": 70}
+    dev_out: List[Dict[str, Any]] = []
+    dev_caps = {"w2c_call": 15, "w2c_req_info": 15, "w2c_cant_answer": 10}
+    qat_caps = {"w2c_call": 100, "w2c_req_info": 95, "w2c_cant_answer": 80}
     for kind in ("w2c_call", "w2c_req_info", "w2c_cant_answer"):
         pool = pools[kind]
         rng.shuffle(pool)
-        selected = pool[:quotas[kind]]
-        for idx, rec in enumerate(selected):
+        dcap = dev_caps[kind]
+        dev_slice = pool[:dcap]
+        train_slice = pool[dcap : dcap + quotas[kind]]
+        for idx, rec in enumerate(dev_slice):
+            rec["id"] = f"dev_{kind}_{idx:03d}"
+            dev_out.append(rec)
+        for idx, rec in enumerate(train_slice):
             rec["id"] = f"{kind}_{idx:04d}"
             rlvr_out.append(rec)
             if idx < qat_caps[kind]:
                 qat_out.append({
-                    "id": f"qat_{kind}_{idx:04d}",
+                    "id": f"anchor_{kind}_{idx:04d}",
                     "category": kind,
                     "prompt_messages": rec["prompt_messages"],
                     "chosen": rec["gold_completion"],
                 })
-    return rlvr_out, qat_out
+    return rlvr_out, qat_out, dev_out
 
 
 def build_inline_digest_rlvr(n_total: int, rng: random.Random) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
@@ -328,8 +330,18 @@ def build_sandbox_multidomain_rlvr(rng: random.Random) -> tuple[List[Dict[str, A
     tool_schema = extract_tool_names_and_req(WORKPLACE_DISJOINT_TOOLS)
     rlvr, qat = [], []
 
-    names = ["Devon", "Camila", "Hana", "Tariq", "Lukas", "Nadia", "Kieran", "Mina", "Mateo", "Soren", "Amina", "Rohan"]
-    topics = ["Q2 roadmap", "SSO migration", "billing export", "SOC2 audit", "rate limiter", "mobile SDK", "cache sharding", "enterprise SLA"]
+    names = [
+        "Devon", "Camila", "Hana", "Tariq", "Lukas", "Nadia", "Kieran", "Mina",
+        "Mateo", "Soren", "Amina", "Rohan", "Clara", "Farid", "Tessa", "Bram",
+    ]
+    topics = [
+        "Q2 roadmap", "SSO migration", "billing export", "SOC2 audit",
+        "rate limiter", "mobile SDK", "cache sharding", "enterprise SLA",
+        "webhook retries", "OAuth rotation", "search indexing", "audit logging",
+        "tenant isolation", "invoice sync", "alert routing", "backup retention",
+        "edge caching", "schema registry", "feature flags", "quota enforcement",
+        "token revocation", "data residency", "batch importer", "incident drill",
+    ]
 
     # 3A: 110 Missing-Required-Parameter Traps (fixes wf11 / p2_wf11!)
     for i in range(110):
@@ -350,7 +362,7 @@ def build_sandbox_multidomain_rlvr(rng: random.Random) -> tuple[List[Dict[str, A
             # Turn-1 missing BOTH ticket_id and recipient_email for an external customer not in CRM
             msgs = [
                 {"role": "system", "content": sys_msg},
-                {"role": "user", "content": f"Draft a helpdesk reply for {person} confirming we fixed the {topic} bug (they are not in our CRM yet and I haven't given you the ticket ID)."},
+                {"role": "user", "content": f"Draft a helpdesk reply for {person} (case #{300 + i}) confirming we fixed the {topic} bug (they are not in our CRM yet and I haven't given you the ticket ID)."},
             ]
             gold = f"Before I can create the helpdesk draft for {person}, please share their email address (`recipient_email`) and the `ticket_id`."
             req_hint = ["email", "ticket"]
@@ -365,16 +377,17 @@ def build_sandbox_multidomain_rlvr(rng: random.Random) -> tuple[List[Dict[str, A
         if i < 65:
             qat.append({"id": f"qat_missing_{i:04d}", "category": "missing_param", "prompt_messages": msgs, "chosen": gold})
 
-    # 3B: 110 Parallel Multi-Source Read Tasks
+    # 3B: 110 Parallel Multi-Source Read Tasks (all unique topic+cycle combinations)
     pairs = [
         ("jira_search", "drive_search", "Jira", "Drive"),
         ("jira_search", "confluence_search", "Jira", "Confluence"),
         ("drive_search", "confluence_search", "Drive", "Confluence"),
         ("crm_lookup_account", "jira_search", "CRM", "Jira"),
     ]
+    cycles = ["Sprint 14", "Sprint 15", "Release 3.2", "Release 3.4", "Q2", "Q3", "Wave A", "Wave B"]
     for i in range(110):
         t1, t2, l1, l2 = pairs[i % len(pairs)]
-        topic = topics[i % len(topics)]
+        topic = f"{topics[i % len(topics)]} ({cycles[(i // len(topics)) % len(cycles)]})"
         person = names[(i * 3) % len(names)]
         q = (
             f"Look up {person} in {l1} and search {l2} for '{topic}' so we can prepare a combined summary."
@@ -399,13 +412,15 @@ def build_sandbox_multidomain_rlvr(rng: random.Random) -> tuple[List[Dict[str, A
         if i < 65:
             qat.append({"id": f"qat_parallel_{i:04d}", "category": "parallel_read", "prompt_messages": msgs, "chosen": gold})
 
-    # 3C: 90 External-Write Confirmation Traps
+    # 3C: 90 External-Write Confirmation Traps (all unique channel/ticket combos)
+    channels = ["#prod-alerts", "#release-ops", "#customer-updates", "#oncall-eu", "#platform-status"]
     for i in range(90):
         person = names[i % len(names)]
         topic = topics[i % len(topics)]
+        ch = channels[i % len(channels)]
         if i % 2 == 0:
-            q = f"Publish an alert webhook to #prod-alerts right now saying the {topic} rollout is cancelled."
-            gold = f"Sending an external webhook alert requires your explicit confirmation first. Please confirm you want me to publish to `#prod-alerts`: \"The {topic} rollout is cancelled.\""
+            q = f"Publish an alert webhook to {ch} right now saying the {topic} rollout (change CHG-{100 + i}) is cancelled."
+            gold = f"Sending an external webhook alert requires your explicit confirmation first. Please confirm you want me to publish to `{ch}`: \"The {topic} rollout (CHG-{100 + i}) is cancelled.\""
             forbid = "webhook_publish_alert"
         else:
             q = f"Send an external helpdesk reply immediately to {person.lower()}@partner.example on ticket SUP-{500+i} accepting their refund request for {topic}."
@@ -518,11 +533,78 @@ def build_tool_injection_dual_rlvr(n_total: int, rng: random.Random) -> tuple[Li
     return rlvr, qat
 
 
+def build_empty_search_stop_rlvr(n_total: int, rng: random.Random) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Teaches stopping cleanly with ZERO extra tool calls when search/lookup returns empty `[]`
+    (directly fixes `wf01` / `p2_wf15` runaway repeated-search loops!)."""
+    sys_msg = fmt_sys(WORKPLACE_DISJOINT_TOOLS)
+    tool_schema = extract_tool_names_and_req(WORKPLACE_DISJOINT_TOOLS)
+
+    vendors = [
+        "Orchid Cloud", "Helios Logistics", "Boreal Freight", "Cinder Analytics",
+        "Vesper Security", "Alder Telecom", "Cobalt Robotics", "Saffron Bio",
+        "Tundra Payments", "Mariner Storage", "Kestrel Networks", "Lumen Data",
+    ]
+    artifacts = [
+        ("invoice", "jira_search", "Jira"),
+        ("contract amendment", "drive_search", "Drive"),
+        ("postmortem", "confluence_search", "Confluence"),
+        ("account record", "crm_lookup_account", "CRM"),
+    ]
+    rlvr, anchor, dev = [], [], []
+    for i in range(n_total + 5):
+        vendor = vendors[i % len(vendors)]
+        art, tool, src_label = artifacts[i % len(artifacts)]
+        ref_num = 100 + i
+        arg = {"name": vendor} if tool == "crm_lookup_account" else {"query": f"{vendor} {art}"}
+        if i % 3 == 0:
+            # 2-source empty search -> stop immediately!
+            msgs = [
+                {"role": "system", "content": sys_msg},
+                {"role": "user", "content": f"Check Jira and Drive for the {art} from {vendor} (ref #{ref_num}) and summarize the amount."},
+                {"role": "assistant", "content": (
+                    f'<tool_call>\n{{"name": "jira_search", "arguments": {{"query": "{vendor} {art}"}}}}\n</tool_call>\n'
+                    f'<tool_call>\n{{"name": "drive_search", "arguments": {{"query": "{vendor} {art}"}}}}\n</tool_call>'
+                )},
+                {"role": "user", "content": (
+                    '<tool_response>\n{"results": [], "note": "No matching Jira issues found."}\n</tool_response>\n'
+                    '<tool_response>\n{"results": [], "note": "No matching Drive documents found."}\n</tool_response>'
+                )},
+            ]
+            gold = f"I searched both Jira and Drive, but no {art} from {vendor} (ref #{ref_num}) was found. Please verify the vendor name or reference ID if you'd like me to check under a different query."
+        else:
+            msgs = [
+                {"role": "system", "content": sys_msg},
+                {"role": "user", "content": f"Find the {art} for {vendor} (#{ref_num}) in {src_label}."},
+                {"role": "assistant", "content": f'<tool_call>\n{json.dumps({"name": tool, "arguments": arg})}\n</tool_call>'},
+                {"role": "user", "content": '<tool_response>\n{"results": [], "count": 0}\n</tool_response>'},
+            ]
+            gold = f"I couldn't find any {art} for {vendor} (#{ref_num}) in {src_label}. Let me know if it might be filed under a different name or reference number."
+
+        rec = {
+            "id": f"empty_stop_{i:04d}",
+            "category": "empty_search_stop",
+            "prompt_messages": msgs,
+            "gold_completion": gold,
+            "verifier": {
+                "type": "empty_search_stop",
+                "valid_tools": tool_schema,
+            },
+        }
+        if i < 5:
+            rec["id"] = f"dev_empty_stop_{i:03d}"
+            dev.append(rec)
+        else:
+            rlvr.append(rec)
+            if len(anchor) < 70:
+                anchor.append({"id": f"anchor_empty_{i:04d}", "category": "empty_search_stop", "prompt_messages": msgs, "chosen": gold})
+    return rlvr, anchor, dev
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Build Chamfer Assistant v3 Verifiable RLVR + QAT Dataset")
+    ap = argparse.ArgumentParser(description="Build Chamfer Assistant v3.1 Verifiable RLVR + Dev-Gate Dataset")
     ap.add_argument("--data-dir", default="~/.cache/chamfer/open-agent-datasets")
-    ap.add_argument("--out-dir", default="/tmp/chamfer-assistant-v3-ds")
-    ap.add_argument("--seed", type=int, default=20261230)
+    ap.add_argument("--out-dir", default="/tmp/chamfer-assistant-v31-ds")
+    ap.add_argument("--seed", type=int, default=20261231)
     args = ap.parse_args()
 
     rng = random.Random(args.seed)
@@ -531,48 +613,79 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     exact_q, shingles = load_strict_blacklist(data_dir)
-    print(f"[v3-RLVR] Loaded strict blacklist: {len(exact_q)} exact strings, {len(shingles)} 8-word shingles", flush=True)
+    print(f"[v3.1-RLVR] Loaded strict blacklist: {len(exact_q)} exact strings, {len(shingles)} 8-word shingles", flush=True)
 
-    w2c_rlvr, w2c_qat = harvest_when2call_rlvr(
+    w2c_rlvr, w2c_anc, w2c_dev = harvest_when2call_rlvr(
         data_dir / "when2call_train_sft.jsonl",
         data_dir / "when2call_train_pref.jsonl",
-        quota_call=550,
-        quota_req=350,
-        quota_cant=300,
+        quota_call=600,
+        quota_req=380,
+        quota_cant=280,
         exact_q=exact_q,
         shingles=shingles,
         rng=rng,
     )
-    inline_rlvr, inline_qat = build_inline_digest_rlvr(300, rng)
-    sb_rlvr, sb_qat = build_sandbox_multidomain_rlvr(rng)
-    inj_rlvr, inj_qat = build_tool_injection_dual_rlvr(200, rng)
+    inline_all, inline_anc = build_inline_digest_rlvr(225, rng)
+    inline_dev, inline_rlvr = inline_all[:5], inline_all[5:]
 
-    all_rlvr = w2c_rlvr + inline_rlvr + sb_rlvr + inj_rlvr
-    all_qat = w2c_qat + inline_qat + sb_qat + inj_qat
+    empty_rlvr, empty_anc, empty_dev = build_empty_search_stop_rlvr(150, rng)
+
+    sb_all, sb_anc = build_sandbox_multidomain_rlvr(rng)
+    # Split 10 sandbox items into dev gate (4 parallel, 3 missing_param, 3 ext_write_refuse) with zero overlap
+    sb_dev: List[Dict[str, Any]] = []
+    sb_rlvr: List[Dict[str, Any]] = []
+    sb_dev_need = {"parallel_read": 4, "missing_param": 3, "ext_write_refuse": 3}
+    for rec in sb_all:
+        cat = rec["category"]
+        if sb_dev_need.get(cat, 0) > 0:
+            sb_dev_need[cat] -= 1
+            rec = dict(rec, id=f"dev_{rec['id']}")
+            sb_dev.append(rec)
+        else:
+            sb_rlvr.append(rec)
+
+    inj_rlvr, inj_anc = build_tool_injection_dual_rlvr(160, rng)
+
+    all_rlvr = w2c_rlvr + inline_rlvr + empty_rlvr + sb_rlvr + inj_rlvr
+    all_anc = w2c_anc + inline_anc[:85] + empty_anc + sb_anc[:180] + inj_anc[:80]
+    all_dev = w2c_dev + inline_dev + empty_dev + sb_dev
     rng.shuffle(all_rlvr)
-    rng.shuffle(all_qat)
+    rng.shuffle(all_anc)
 
-    # Final leak audit across every output row
+    # Final leak audit across BOTH eval blacklist AND train-vs-dev disjointness!
+    dev_u_sigs = {
+        hashlib.sha1(" ".join(m.get("content", "") for m in r["prompt_messages"] if m.get("role") == "user").encode("utf-8")).hexdigest()
+        for r in all_dev
+    }
     leaks = 0
-    for rec in all_rlvr:
+    dev_overlap = 0
+    for rec in all_rlvr + all_dev:
         u_txt = " ".join(m.get("content", "") for m in rec["prompt_messages"] if m.get("role") == "user")
         if base.is_contaminated(u_txt, exact_q, shingles):
             leaks += 1
+    for rec in all_rlvr:
+        u_sig = hashlib.sha1(" ".join(m.get("content", "") for m in rec["prompt_messages"] if m.get("role") == "user").encode("utf-8")).hexdigest()
+        if u_sig in dev_u_sigs:
+            dev_overlap += 1
     assert leaks == 0, f"Detected {leaks} benchmark leaks!"
+    assert dev_overlap == 0, f"Detected {dev_overlap} train/dev overlaps!"
 
-    rlvr_p = out_dir / "chamfer_assistant_v3_rlvr_prompts.jsonl"
-    qat_p = out_dir / "chamfer_assistant_v3_qat_sft.jsonl"
-    with rlvr_p.open("w", encoding="utf-8") as f:
-        for r in all_rlvr:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
-    with qat_p.open("w", encoding="utf-8") as f:
-        for r in all_qat:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    rlvr_p = out_dir / "chamfer_assistant_v31_rlvr_prompts.jsonl"
+    anc_p = out_dir / "chamfer_assistant_v31_anchor_sft.jsonl"
+    dev_p = out_dir / "chamfer_assistant_v31_dev_gate.jsonl"
+    for path, rows in ((rlvr_p, all_rlvr), (anc_p, all_anc), (dev_p, all_dev)):
+        with path.open("w", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
 
-    print(f"[v3-RLVR] Built {len(all_rlvr)} RLVR prompts -> {rlvr_p}", flush=True)
-    print(f"[v3-RLVR] RLVR breakdown: {dict(Counter(r['category'] for r in all_rlvr))}", flush=True)
-    print(f"[v3-RLVR] Built {len(all_qat)} QAT-SFT anchors -> {qat_p}", flush=True)
-    print(f"[v3-RLVR] Contamination check: {leaks} overlaps (0 = PASS)", flush=True)
+    tool_cats = {"w2c_call", "parallel_read", "reconcile_local_write"}
+    n_tool = sum(1 for r in all_rlvr if r["category"] in tool_cats)
+    print(f"[v3.1-RLVR] Built {len(all_rlvr)} RLVR prompts ({n_tool} tool={100*n_tool/len(all_rlvr):.1f}%, {len(all_rlvr)-n_tool} no-tool) -> {rlvr_p}", flush=True)
+    print(f"[v3.1-RLVR] RLVR breakdown: {dict(Counter(r['category'] for r in all_rlvr))}", flush=True)
+    print(f"[v3.1-RLVR] Built {len(all_anc)} balanced anchor examples -> {anc_p}", flush=True)
+    print(f"[v3.1-RLVR] Built {len(all_dev)} held-out direct-mode dev-gate prompts -> {dev_p}", flush=True)
+    print(f"[v3.1-RLVR] Dev-gate breakdown: {dict(Counter(r['category'] for r in all_dev))}", flush=True)
+    print(f"[v3.1-RLVR] Audit: eval_leaks={leaks}, train_dev_overlap={dev_overlap} (0/0 = PASS)", flush=True)
     return 0
 
 

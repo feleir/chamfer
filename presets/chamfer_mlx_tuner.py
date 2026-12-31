@@ -181,6 +181,23 @@ def scrub_vlm_keys_from_config(save_dir: Path, keep_mllm_for_mtp: bool = False) 
             pass
         elif "Qwen3_5ForConditionalGeneration" in cfg.get("architectures", []):
             cfg["architectures"] = ["Qwen3_5ForCausalLM"]
+    # Qwen3.5 uses <|im_end|> (248046) as its turn terminator while transformers writes only
+    # <|endoftext|> (248044); union both so mlx_lm.generate & vllm-mlx SimpleEngine stop cleanly.
+    if str(cfg.get("model_type", "")).startswith("qwen3_5") or cfg.get("vocab_size") == 248320:
+        cur_eos = cfg.get("eos_token_id")
+        eos_list = [int(x) for x in (cur_eos if isinstance(cur_eos, list) else ([cur_eos] if cur_eos is not None else []))]
+        for tok_id in (248046, 248044):
+            if tok_id not in eos_list:
+                eos_list.insert(0 if tok_id == 248046 else len(eos_list), tok_id)
+        cfg["eos_token_id"] = eos_list
+        gen_cfg_path = save_dir / "generation_config.json"
+        if gen_cfg_path.is_file():
+            try:
+                gcfg = json.loads(gen_cfg_path.read_text(encoding="utf-8"))
+                gcfg["eos_token_id"] = eos_list
+                gen_cfg_path.write_text(json.dumps(gcfg, indent=2), encoding="utf-8")
+            except Exception:
+                pass
     cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
 

@@ -24,7 +24,7 @@ if [[ -z "${HF_TOKEN:-}" ]]; then
 fi
 
 echo "=== [1/3] Installing pure-GQA PyTorch deps (zero custom CUDA kernels needed!) ==="
-pip install -q --upgrade "transformers>=4.51.0" accelerate bitsandbytes huggingface_hub safetensors sentencepiece
+pip install --break-system-packages -q --upgrade "transformers>=4.51.0" accelerate bitsandbytes huggingface_hub safetensors sentencepiece
 
 VRAM_GB=$(python3 -c 'import torch; print(int(torch.cuda.get_device_properties(0).total_memory / (1024**3)))' 2>/dev/null || echo 40)
 GPU_NAME=$(python3 -c 'import torch; print(torch.cuda.get_device_name(0))' 2>/dev/null || echo "unknown")

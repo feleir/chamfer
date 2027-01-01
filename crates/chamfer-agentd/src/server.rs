@@ -1019,6 +1019,7 @@ async fn get_config(State(st): State<AppState>) -> Json<Value> {
         "config": cfg,
         "config_path": st.config_path.display().to_string(),
         "recommended_models": [
+            "vllm/chamfer-assistant-4b-turbo",
             "vllm/chamfer-assistant-4b-v2",
             "vllm/chamfer-assistant-9b-v1",
             "fermion/neutrino-2",

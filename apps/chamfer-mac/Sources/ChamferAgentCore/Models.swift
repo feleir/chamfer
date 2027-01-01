@@ -703,7 +703,7 @@ public struct AgentConfigModel: Codable, Equatable, Sendable {
     public var mcpServers: [McpServerConfig]
 
     public init(
-        model: String = "vllm/chamfer-assistant-30b-k64-v1",
+        model: String = "vllm/chamfer-assistant-4b-turbo",
         escalationModel: String? = nil,
         autoEscalateOnError: Bool = true,
         coderModel: String = "vllm/chamfer-qwen3-coder-30b-k64-v1",
@@ -754,7 +754,7 @@ public struct AgentConfigModel: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.model = try c.decodeIfPresent(String.self, forKey: .model) ?? "vllm/chamfer-assistant-30b-k64-v1"
+        self.model = try c.decodeIfPresent(String.self, forKey: .model) ?? "vllm/chamfer-assistant-4b-turbo"
         self.escalationModel = try c.decodeIfPresent(String.self, forKey: .escalationModel)
         self.autoEscalateOnError = try c.decodeIfPresent(Bool.self, forKey: .autoEscalateOnError) ?? true
         self.coderModel = try c.decodeIfPresent(String.self, forKey: .coderModel) ?? "vllm/chamfer-qwen3-coder-30b-k64-v1"

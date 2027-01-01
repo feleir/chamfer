@@ -359,6 +359,10 @@ mod tests {
             Some("Feleir/chamfer-qwen3.5-4b-patch-v1")
         );
         assert_eq!(
+            resolve_remote_hf_alias("chamfer-assistant-4b-turbo"),
+            Some("Feleir/chamfer-assistant-4b-turbo")
+        );
+        assert_eq!(
             resolve_remote_hf_alias("chamfer-assistant-4b-v2"),
             Some("Feleir/chamfer-assistant-4b-v2")
         );
@@ -366,6 +370,9 @@ mod tests {
             resolve_remote_hf_alias("chamfer-assistant-9b-v1"),
             Some("Feleir/chamfer-assistant-9b-v1")
         );
+        assert!(prefers_standard_vllm_mlx_server(
+            "chamfer-assistant-4b-turbo"
+        ));
         assert!(prefers_standard_vllm_mlx_server("chamfer-assistant-4b-v2"));
         assert!(prefers_standard_vllm_mlx_server("chamfer-assistant-9b-v1"));
         assert!(!prefers_standard_vllm_mlx_server(

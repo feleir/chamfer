@@ -199,6 +199,7 @@ public final class AgentAppState {
     public var config: AgentConfigModel = AgentConfigModel()
     public var configPath: String = "~/.config/chamfer/agent.toml"
     public var recommendedModels: [String] = [
+        "vllm/chamfer-assistant-4b-turbo",
         "vllm/chamfer-assistant-4b-v2",
         "vllm/chamfer-assistant-9b-v1",
         "fermion/neutrino-2",

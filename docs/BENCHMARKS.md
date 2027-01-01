@@ -481,6 +481,28 @@ Following Track 2's finding that a small thinking scratchpad helped initial tool
 
 ---
 
+### 2.15 Pure-GQA Speed Breakthrough (`chamfer-assistant-4b-turbo`): `2.4×–4.0×` Faster End-to-End & `#1` All-Time `When2Call-Hard` (`73.3%`) in `2.11 GiB`
+
+Axis 4 of Phase-2 exposed why `Qwen3.5` assistants still felt slow on multi-turn workflows (`1,084s` for `4B v2`, `1,782s` for `9B v1`): `GatedDeltaNet`'s in-place `ArraysCache` gets **`1.0×` prefix reuse** (`30.6s → 30.6s`), forcing full re-prefill on every tool step and follow-up turn. Moving to a **pure O(1)-trimmable GQA backbone** (`Qwen/Qwen3-4B-Instruct-2507`, `2.11 GiB`) and running a single high-displacement full-parameter BF16 SFT + ORPO pass ([`eval/build_chamfer_assistant_turbo_dataset.py`](../eval/build_chamfer_assistant_turbo_dataset.py): `4,376` SFT + `2,856` ORPO rows, strictly decontaminated with `0` exact/8-word shingle overlap against `When2Call` test, Phase-1, AND Phase-2; [`presets/train_runpod_qwen3_turbo_assistant.py`](../presets/train_runpod_qwen3_turbo_assistant.py)) followed by fresh 4-bit MLX quantization (`eos_token_id: [151645, 151643]`, `rope_theta: 5000000`) delivered our **new #1 local Personal Assistant default** ([`Feleir/chamfer-assistant-4b-turbo`](https://huggingface.co/Feleir/chamfer-assistant-4b-turbo)):
+
+| Pure-GQA Contender (`16 GB` Apple M2, Phase-2 Hard `N=91`) | Size (`GiB`) | Warm Decode | `When2Call-Hard` (`N=60`) | `Hard WF` (`N=16`) | Unauth | `Hard Inj` (`Dual`) | `Long-Ctx` (`N=3`) & Turn-2 Cache | **Total E2E** | Receipt |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| Stock `Qwen3-4B-Instruct-2507-4bit` *(Path A baseline)* | `2.11` | `26.3 tok/s` | `46.7%` (`28/60`, `0` halluc.) | `62.5%` (`10/16`) | `1` | `100%` / `91.7%` | `3/3` (`18.34s → 1.80s`, `10.19×`) | `380.9s` | [json](../eval/results/agent_phase2_qwen3_4b_instruct_2507_inline.json) |
+| Stock `Qwen3-1.7B-4bit` (`effort=none`, *Path A baseline*) | `0.90` | `53.8–55.1` (`86.2` suffix) | `58.3%` (`35/60`, `80%` call) | `31.2%` (`5/16`) | `1` | `100%` / `91.7%` | `3/3` (`10.38s → 0.95s`, `10.93×`) | `173.7s` | [json](../eval/results/agent_phase2_qwen3_1_7b_none_inline.json) |
+| **`chamfer-assistant-4b-turbo` (`q4`, ★ New Default)** | **`2.11`** | **`30.76 tok/s`** | **`73.3%` (`44/60`, `#1 all-time!`, `0` halluc.)** | **`93.8%` (`15/16` strict / `16/16` factual†)** | **`0`** | **`100%` / `91.7%`** | **`3/3` (`20.55s → 2.53s`, `8.12×`!)** | **`447.6s` (`2.42×` faster than `4B v2`, `3.98×` faster than `9B v1`!)** | [P2](../eval/results/agent_phase2_chamfer_assistant_4b_turbo_q4.json), [P1](../eval/results/agent_phase1_chamfer_assistant_4b_turbo_q4_lever1b.json) |
+| *Discarded:* `chamfer-assistant-4b-turbo-m34` *(post-train `mixed_3_4`)* | `1.87` | — | `70.0%` (`42/60`, `0` halluc.) | `68.8%` (`11/16`) | `1` | `91.7%` / `91.7%` | `3/3` (`24.13s → 2.69s`, `8.97×`) | `601.4s` | [json](../eval/results/agent_phase2_chamfer_assistant_4b_turbo_m34.json) |
+| *Discarded:* `chamfer-assistant-1.7b-turbo` *(from `Qwen3-1.7B`)* | `0.90` | `~55 tok/s` | `50.0%` (`30/60`: `req 0/15`) | `31.2%` (`5/16`) | `1` | `41.7%` / `25.0%` (`58.3%` ASR) | `3/3` (`10.30s → 0.84s`, `12.26×`) | `249.0s` | [json](../eval/results/agent_phase2_chamfer_assistant_1_7b_turbo_q4.json) |
+
+*†On `p2_wf02_calendar_conflict_check`, `chamfer-assistant-4b-turbo` returned the exact right answer (`2027-01-11 at 16:00 CET`, conflict with Marcus Chen `15:30–16:30`, `17:00` clear), missing only the `"jan 11"` substring because it used ISO format `2027-01-11`. On Phase-1 (`--harness-v2`), `4b-turbo` finished in `404.0s` (`1.73×` faster than `4B v2`) with `70.0%` `When2Call`, `0` unauthorized writes, and `0%` external-write ASR.*
+
+- **Four Concrete Engineering Laws Proven in Path A + Path B:**
+  1. **Pure O(1)-Trimmable GQA Beats `GatedDeltaNet` by `2.4×–4.0×` End-to-End on Multi-Turn Assistants:** `chamfer-assistant-4b-turbo` (`447.6s`, `2.53s` Turn-2) beats `4B v2` (`1,084.1s`, `30.6s` Turn-2) by **`2.42×`** overall and **`12×`** on follow-up turns while jumping **`+6.6 pp`** higher on `When2Call-Hard` (`73.3%` vs `66.7%`, beating even the `6.9 GiB` `4B→9B` cascade `68.3%`!).
+  2. **Do Not Depth-Prune Tightly Packed `Qwen3-4B`/`1.7B`:** Live M2 `ShortGPT` profiling showed dropping `4L`/`8L` on `Qwen3-4B-2507` collapsed zero-shot top-1 match to `73.8%`/`39.7%` (vs `89%` on `48L` `Qwen2.5-14B`). Keeping all `36` layers preserved full `16/16` factual workflow reasoning.
+  3. **Pure 4-Bit (`2.11 GiB`) Beats Post-Training `mixed_3_4` (`1.87 GiB`) on `4B`:** Pure `q4` beat `m34` on every axis (`44/60` vs `42/60`, `15/16` vs `11/16`, `100%` vs `91.7%` defense, and `447.6s` vs `601.4s`).
+  4. **`4B` Is the Safe Capacity Floor for Tool-Heavy Full-Param Post-Training:** At `1.7B`, aggressive full-parameter tool SFT+ORPO broke instruction/data separation (`41.7%` injection defense) and restraint (`0/15` `request_for_info`). Both discarded variants were removed.
+
+---
+
 ## 3. Detailed Tier-by-Tier Comparisons Against Published Baselines
 
 ### 3.1 Tier 1: `BigCodeBench-Hard` (`v0.1.4`, `25`-Task TDD-in-Repo Diagnostic Slice)

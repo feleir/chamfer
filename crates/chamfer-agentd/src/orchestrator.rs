@@ -19,7 +19,7 @@ use std::sync::{Arc, RwLock};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-pub const DEFAULT_ASSISTANT_MODEL: &str = "vllm/chamfer-assistant-30b-k64-v1";
+pub const DEFAULT_ASSISTANT_MODEL: &str = "vllm/chamfer-assistant-4b-turbo";
 const MAX_TOOL_STEPS: usize = 8;
 const SCHEMA_REPAIR_MICRO_THINK_BUDGET: u32 = 96;
 const STEP0_ROUTING_MICRO_THINK_BUDGET: u32 = 96;
@@ -1619,9 +1619,10 @@ fn is_tool_stall_phrase(text: &str) -> bool {
 
 fn supports_step0_micro_think(model_spec: &str) -> bool {
     let low = model_spec.to_ascii_lowercase();
-    low.contains("chamfer-assistant-4b")
-        || low.contains("chamfer-assistant-9b")
-        || low.contains("qwen3.5")
+    !low.contains("turbo")
+        && (low.contains("chamfer-assistant-4b")
+            || low.contains("chamfer-assistant-9b")
+            || low.contains("qwen3.5"))
 }
 
 fn choose_step_thinking_mode(
@@ -1710,6 +1711,10 @@ mod step0_and_inline_guard_tests {
         );
         assert_eq!(
             choose_step_thinking_mode("fermion/neutrino-2", 0, false, false, false),
+            ThinkingMode::Off
+        );
+        assert_eq!(
+            choose_step_thinking_mode("vllm/chamfer-assistant-4b-turbo", 0, false, false, false),
             ThinkingMode::Off
         );
         assert_eq!(

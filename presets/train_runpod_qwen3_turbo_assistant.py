@@ -380,13 +380,17 @@ def run_smoke_test(model: Any, tokenizer: Any, device: torch.device) -> List[Dic
 
 
 def patch_qwen3_eos_configs(out_dir: Path) -> None:
-    """Guarantees both `<|im_end|>` (151645) and `<|endoftext|>` (151643) are persisted as EOS."""
+    """Guarantees both `<|im_end|>` (151645) and `<|endoftext|>` (151643) plus top-level `rope_theta` for MLX."""
     eos_list = [151645, 151643]
     for fname in ("config.json", "generation_config.json"):
         p = out_dir / fname
         if p.is_file():
             data = json.loads(p.read_text(encoding="utf-8"))
             data["eos_token_id"] = eos_list
+            if fname == "config.json" and "rope_theta" not in data:
+                rp = data.get("rope_parameters")
+                if isinstance(rp, dict) and "rope_theta" in rp:
+                    data["rope_theta"] = rp["rope_theta"]
             p.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 

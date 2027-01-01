@@ -94,7 +94,7 @@ chamfer app --mode assistant   # Opens straight into Personal Assistant
 
 **What Happens on Startup (How It Runs & Expected Timing):**
 1. **Instant App & Rust Engine Boot (`< 0.5s`):** `Chamfer.app/Contents/MacOS/Chamfer` is a single self-contained Mach-O executable with the Rust Tokio/Axum/SQLite/Tool/Coder engine statically linked in-process — no separate daemon terminal is needed.
-2. **Local Model Readiness (`~6–10s` cached · one-time `~7.46 GiB` download on fresh Macs):** When you select **Personal Assistant** (`chamfer-assistant-30b-k64-v1`) or **Coding Workspace** (`chamfer-qwen3-coder-30b-k64-v1`), Chamfer warms the local Apple Silicon MLX server (`127.0.0.1:8000`) in the background and shows a calm status pill in the toolbar (`Loading Assistant 30B…` → green `Assistant 30B`). On a fresh Mac, a one-time download notice appears while Hugging Face Hub fetches the `7.46 GiB` weights; if `vllm-mlx` is missing, an actionable banner gives a 1-click copy command (`uv tool install vllm-mlx`) plus **Check Again** (no relaunch required) or **Use Ollama / Gemini**.
+2. **Local Model Readiness (`~3–6s` cached · one-time `~2.11 GiB` download on fresh Macs):** When you select **Personal Assistant** (`chamfer-assistant-4b-turbo`, `2.11 GiB`) or **Coding Workspace** (`chamfer-qwen3-coder-30b-k64-v1`, `7.46 GiB`), Chamfer warms the local Apple Silicon MLX server (`127.0.0.1:8000`) in the background and shows a calm status pill in the toolbar (`Loading Assistant 4B Turbo…` → green `Assistant 4B Turbo`). On a fresh Mac, a one-time download notice appears while Hugging Face Hub fetches the weights; if `vllm-mlx` is missing, an actionable banner gives a 1-click copy command (`uv tool install vllm-mlx`) plus **Check Again** (no relaunch required) or **Use Ollama / Gemini**.
 3. **Zero-Race First Prompt & Multi-Turn Conversations:** Submitting a message while Metal is still warming automatically waits until the model is ready (no `Connection refused` error). Conversations persist in SQLite as ChatGPT-style multi-turn threads in the sidebar (`+ New Chat`, follow-up replies preserving context, inline human-readable Approval Cards right inside the thread).
 4. **Automatic Single-Slot `16 GB` Model Swap:** Switching between **Assistant** and **Coder** in the toolbar cleanly unloads the previous `7.46 GiB` model before loading the new one (`~6–10s`), preventing unified-memory OOMs on `16 GB` Macs. Logs for the local MLX server are written to `/tmp/chamfer-vllm-mlx-8000.log`.
 
@@ -115,9 +115,9 @@ chamfer app --mode assistant   # Opens straight into Personal Assistant
 Edit live from the macOS app's **Settings** tab or via `chamfer-agentd config show|init|set-model`:
 
 ```toml
-model = "vllm/chamfer-assistant-4b-v2"
-# Optional Lever-3 Smart Escalation: keeps 4B v2 (2.21 GiB) + 9B v1 (4.69 GiB) co-resident
-# in 6.90 GiB inside a 16 GB Mac via `vllm-mlx --models-config` with 0 swap delay!
+model = "vllm/chamfer-assistant-4b-turbo"
+# Optional Lever-3 Smart Escalation: keeps 4B Turbo (2.11 GiB) + 9B v1 (4.69 GiB) co-resident
+# in 6.80 GiB inside a 16 GB Mac via `vllm-mlx --models-config` with 0 swap delay!
 # escalation_model = "vllm/chamfer-assistant-9b-v1"
 auto_escalate_on_error = true
 coder_model = "vllm/chamfer-qwen3-coder-30b-k64-v1"

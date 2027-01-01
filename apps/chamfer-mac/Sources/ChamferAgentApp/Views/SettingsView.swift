@@ -73,7 +73,7 @@ struct SettingsView: View {
                         Text(state.config.model).tag(state.config.model)
                     }
                 }
-                Text("4B v2: 2.2 GB · ~30 tok/s · ultra-light daily | 9B v1: 4.7 GB · 82.5% When2Call | Neutrino-2: 4.8 GB · 12/12 workflows | 30B MoE: 7.5 GB · fastest raw decode")
+                Text("4B Turbo: 2.1 GB · ~31 tok/s · #1 accuracy (73.3% When2Call, 15/16 workflows) & 2.4× faster E2E | 4B v2: 2.2 GB Qwen3.5 | 9B v1: 4.7 GB | Neutrino-2: 4.8 GB")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 TextField("Custom model ID", text: $state.config.model)
@@ -83,7 +83,7 @@ struct SettingsView: View {
                     set: { state.config.escalationModel = $0.isEmpty ? nil : $0 }
                 )) {
                     Text("Off (single model)").tag("")
-                    Text("Assistant 9B v1 (co-resident with 4B v2 in 6.9 GB)").tag("vllm/chamfer-assistant-9b-v1")
+                    Text("Assistant 9B v1 (co-resident with 4B Turbo in 6.8 GB)").tag("vllm/chamfer-assistant-9b-v1")
                     Text("Neutrino-2 26B (fermion/neutrino-2)").tag("fermion/neutrino-2")
                     Text("Gemini Flash (cloud fallback)").tag("gemini/gemini-flash-latest")
                 }

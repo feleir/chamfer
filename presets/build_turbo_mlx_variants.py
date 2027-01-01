@@ -24,13 +24,18 @@ from typing import Any, Dict, Optional
 from mlx_lm.convert import convert
 
 
-def patch_eos(out_dir: Path) -> None:
+def patch_config_compat(target_dir: Path) -> None:
+    """Ensures both EOS tokens `[151645, 151643]` and top-level `rope_theta` (for transformers v5 -> mlx_lm)."""
     eos_list = [151645, 151643]
     for fname in ("config.json", "generation_config.json"):
-        p = out_dir / fname
+        p = target_dir / fname
         if p.is_file():
             data = json.loads(p.read_text(encoding="utf-8"))
             data["eos_token_id"] = eos_list
+            if fname == "config.json" and "rope_theta" not in data:
+                rp = data.get("rope_parameters")
+                if isinstance(rp, dict) and "rope_theta" in rp:
+                    data["rope_theta"] = rp["rope_theta"]
             p.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
@@ -68,6 +73,10 @@ def build_variant(
     if out_dir.exists():
         shutil.rmtree(out_dir)
 
+    src_p = Path(hf_path)
+    if src_p.is_dir():
+        patch_config_compat(src_p)
+
     if mode == "q4":
         convert(
             hf_path=hf_path,
@@ -90,7 +99,7 @@ def build_variant(
     else:
         raise ValueError(f"Unsupported mode: {mode}")
 
-    patch_eos(out_dir)
+    patch_config_compat(out_dir)
     size_gib = sum(f.stat().st_size for f in out_dir.glob("*.safetensors")) / (1024**3)
     print(f"[OK] Built {out_dir} ({mode}, {size_gib:.3f} GiB)", flush=True)
 

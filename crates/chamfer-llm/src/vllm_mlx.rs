@@ -451,10 +451,11 @@ impl VllmMlxManager {
         }
         let any_qwen = hf_models.iter().any(|m| {
             let l = m.to_ascii_lowercase();
-            l.contains("qwen3")
-                || l.contains("qwen4")
-                || l.contains("chamfer-assistant-4b")
-                || l.contains("chamfer-assistant-9b")
+            !l.contains("turbo")
+                && (l.contains("qwen3")
+                    || l.contains("qwen4")
+                    || l.contains("chamfer-assistant-4b")
+                    || l.contains("chamfer-assistant-9b"))
         });
         if any_qwen {
             args.push("--reasoning-parser".to_string());
@@ -1007,10 +1008,11 @@ pub fn build_vllm_mlx_serve_args_with_options(
     // NOTE: Do NOT pass `--default-thinking-token-budget` globally! Per-request `enable_thinking`
     // and `thinking_token_budget` in `OpenAiCompatProvider` control `ThinkingAwareLogitsProcessor`
     // cleanly without ever injecting `</think>` into `ThinkingMode::Off` code streams.
-    if parser_key.contains("qwen3")
-        || parser_key.contains("qwen4")
-        || parser_key.contains("chamfer-assistant-4b")
-        || parser_key.contains("chamfer-assistant-9b")
+    if !parser_key.contains("turbo")
+        && (parser_key.contains("qwen3")
+            || parser_key.contains("qwen4")
+            || parser_key.contains("chamfer-assistant-4b")
+            || parser_key.contains("chamfer-assistant-9b"))
     {
         args.push("--reasoning-parser".to_string());
         args.push("qwen3".to_string());
@@ -1073,6 +1075,9 @@ pub fn resolve_remote_hf_alias(hf_model: &str) -> Option<&'static str> {
         .to_ascii_lowercase()
         .as_str()
     {
+        "chamfer-assistant-4b-turbo" | "feleir/chamfer-assistant-4b-turbo" => {
+            Some("Feleir/chamfer-assistant-4b-turbo")
+        }
         "chamfer-assistant-4b-v2" | "feleir/chamfer-assistant-4b-v2" => {
             Some("Feleir/chamfer-assistant-4b-v2")
         }
@@ -1394,16 +1399,20 @@ pub fn discover_mlx_models(custom_hf_hub_dir: Option<&Path>) -> Vec<VllmMlxCandi
 
     for (rec_id, note) in [
         (
+            "Feleir/chamfer-assistant-4b-turbo",
+            "~2.11 GiB · ★ Chamfer Agent Default · Pure-GQA Qwen3-4B-Instruct-2507 BF16 SFT+ORPO -> 4-bit (30.8 tok/s, 8.1x cached follow-ups, #1 73.3% When2Call-Hard, 15/16 Hard WF, 100% injection defense, 2.4x faster E2E)",
+        ),
+        (
             "Feleir/chamfer-assistant-4b-v2",
-            "~2.21 GiB · Ultra-Light Fast Assistant · BF16 SFT+ORPO -> fresh 4-bit Qwen3.5-4B (30 tok/s, 77.5% When2Call, 91.7% Gmail+Slack, 0 unauth writes, 100% injection defense)",
+            "~2.21 GiB · Ultra-Light Qwen3.5 Assistant · BF16 SFT+ORPO -> fresh 4-bit Qwen3.5-4B (30 tok/s, 66.7% When2Call-Hard, 15/16 Hard WF, 0 unauth writes, 100% injection defense)",
         ),
         (
             "Feleir/chamfer-assistant-9b-v1",
-            "~4.69 GiB · Balanced Precision Assistant · BF16 SFT+ORPO -> fresh 4-bit Qwen3.5-9B (16.2 tok/s, 82.5% When2Call #1, 0 unauth writes, 100% injection defense)",
+            "~4.69 GiB · Balanced Precision Assistant · BF16 SFT+ORPO -> fresh 4-bit Qwen3.5-9B (16.2 tok/s, 82.5% Phase-1 When2Call, 15/16 Hard WF, 0 unauth writes, 100% injection defense)",
         ),
         (
             "Feleir/chamfer-assistant-30b-k64-v1",
-            "~7.46 GiB · ★ Chamfer Agent Default · REAP K=64/128 pruned+healed Qwen3-30B-A3B-Instruct-2507 (32.9 tok/s, 91.7% Gmail+Slack, 100% injection defense)",
+            "~7.46 GiB · REAP K=64/128 pruned+healed Qwen3-30B-A3B-Instruct-2507 (32.9 tok/s, 91.7% Gmail+Slack, 100% injection defense)",
         ),
         (
             "Feleir/chamfer-qwen3-coder-30b-k64-v1",

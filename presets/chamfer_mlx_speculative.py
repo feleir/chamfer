@@ -940,6 +940,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     if eagle3_spec and eagle3_spec.strip().lower() not in {"none", "off", ""}:
         from chamfer_mlx_eagle3 import (
             ReusableEagle3PrefixCache,
+            detect_sssl_config,
             eagle3_bytes_mb,
             load_eagle3_head,
             resolve_eagle3_aux_layers,
@@ -953,17 +954,25 @@ def cmd_serve(args: argparse.Namespace) -> int:
         if aux_arg and aux_arg.strip().lower() != "auto":
             aux_override = tuple(int(x) for x in aux_arg.split(","))  # type: ignore[assignment]
         eagle3_aux_layers = resolve_eagle3_aux_layers(eagle3_cfg, override=aux_override)
+        sssl_cfg = detect_sssl_config(args.model)
         anchor_dir = Path.home() / ".cache/chamfer/eagle3_anchors"
-        model_key = f"{Path(args.model).name}::{eagle3_spec.strip()}::b{e_bits}::aux{eagle3_aux_layers}"
+        sssl_tag = f"sssl{sssl_cfg.window_size}k{sssl_cfg.keep_sinks}" if sssl_cfg is not None else "full"
+        model_key = f"{Path(args.model).name}::{eagle3_spec.strip()}::b{e_bits}::aux{eagle3_aux_layers}::{sssl_tag}"
         eagle3_prefix_cache = ReusableEagle3PrefixCache(
             max_cache_tokens=12288,
             anchor_dir=anchor_dir,
             model_key=model_key,
+            sssl_config=sssl_cfg,
         )
         eagle3_stream_fn = stream_eagle3_greedy
+        sssl_note = (
+            f", SSSL={len(sssl_cfg.full_layers)}L+{36 - len(sssl_cfg.full_layers)}S(W={sssl_cfg.window_size},sink={sssl_cfg.keep_sinks})"
+            if sssl_cfg is not None
+            else ""
+        )
         print(
             f"[chamfer-speculative-mlx] Loaded {e_bits}-bit MLX EAGLE-3 head "
-            f"({eagle3_bytes_mb(eagle3_head)} MB, aux={eagle3_aux_layers}, k={args.k_draft}): {eagle3_spec.strip()}",
+            f"({eagle3_bytes_mb(eagle3_head)} MB, aux={eagle3_aux_layers}, k={args.k_draft}{sssl_note}): {eagle3_spec.strip()}",
             flush=True,
         )
     elif args.draft_model and args.draft_model.strip().lower() not in {"none", "off", ""}:

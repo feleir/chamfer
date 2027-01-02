@@ -73,7 +73,7 @@ struct SettingsView: View {
                         Text(state.config.model).tag(state.config.model)
                     }
                 }
-                Text("4B Turbo: 2.1 GB · ~31 tok/s · #1 accuracy (73.3% When2Call, 15/16 workflows) & 2.4× faster E2E | 4B v2: 2.2 GB Qwen3.5 | 9B v1: 4.7 GB | Neutrino-2: 4.8 GB")
+                Text("4B Turbo + EAGLE-3: 2.2 GB · 53–68 tok/s · #1 accuracy (73.3% When2Call, 15/16 workflows) & 2.8× faster E2E | 4B v2: 2.2 GB Qwen3.5 | 9B v1: 4.7 GB | Neutrino-2: 4.8 GB")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 TextField("Custom model ID", text: $state.config.model)

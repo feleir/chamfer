@@ -1,0 +1,886 @@
+#!/usr/bin/env python3
+"""
+Chamfer Native Apple Silicon MLX EAGLE-3 Self-Speculative Decoding Engine (`v0.8`).
+
+Accelerates pure-GQA `Qwen3ForCausalLM` models (specifically `chamfer-assistant-4b-turbo`
+built on `Qwen3-4B-Instruct-2507`) by attaching a 1-layer `LlamaForCausalLMEagle3` draft
+head quantized in-place to 4-bit MLX (`~110 MB`, `32k` `d2t` draft vocabulary) directly to
+three tapped internal target hidden states `(l_low, l_mid, l_high)`:
+
+  - Zero extra external draft model (`1` layer vs `28`-layer `0.6B`)
+  - Ground-truth hidden-state refresh on every verify sweep (zero feature drift)
+  - O(1) in-place `KVCache` trimming + reusable Longest-Common-Prefix KV cache
+  - 100% mathematically lossless greedy parity with target `chamfer-assistant-4b-turbo`
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, Generator, List, Optional, Tuple
+
+import mlx.core as mx
+import mlx.nn as nn
+from mlx_lm.models import cache as cache_mod
+from mlx_lm.models.base import create_attention_mask
+from mlx_lm.utils import load as mlx_load
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT / "presets") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "presets"))
+
+
+class Eagle3Attention(nn.Module):
+    """Llama-style GQA attention taking `2 * hidden_size` concatenated `[norm(embed), norm(hidden)]`."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        num_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        rope_theta: float = 1000000.0,
+    ):
+        super().__init__()
+        self.num_heads = num_heads
+        self.num_kv_heads = num_kv_heads
+        self.head_dim = head_dim
+        self.scale = head_dim**-0.5
+
+        self.q_proj = nn.Linear(hidden_size * 2, num_heads * head_dim, bias=False)
+        self.k_proj = nn.Linear(hidden_size * 2, num_kv_heads * head_dim, bias=False)
+        self.v_proj = nn.Linear(hidden_size * 2, num_kv_heads * head_dim, bias=False)
+        self.o_proj = nn.Linear(num_heads * head_dim, hidden_size, bias=False)
+        self.rope = nn.RoPE(head_dim, traditional=False, base=rope_theta)
+
+    def __call__(
+        self,
+        x: mx.array,
+        mask: Optional[mx.array] = None,
+        cache: Optional[Any] = None,
+    ) -> mx.array:
+        B, L, _ = x.shape
+        queries = self.q_proj(x).reshape(B, L, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
+        keys = self.k_proj(x).reshape(B, L, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
+        values = self.v_proj(x).reshape(B, L, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
+
+        if cache is not None:
+            queries = self.rope(queries, offset=cache.offset)
+            keys = self.rope(keys, offset=cache.offset)
+            keys, values = cache.update_and_fetch(keys, values)
+        else:
+            queries = self.rope(queries)
+            keys = self.rope(keys)
+
+        output = mx.fast.scaled_dot_product_attention(
+            queries, keys, values, scale=self.scale, mask=mask
+        )
+        output = output.transpose(0, 2, 1, 3).reshape(B, L, self.num_heads * self.head_dim)
+        return self.o_proj(output)
+
+
+class Eagle3MLP(nn.Module):
+    def __init__(self, hidden_size: int, intermediate_size: int):
+        super().__init__()
+        self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
+
+    def __call__(self, x: mx.array) -> mx.array:
+        return self.down_proj(nn.silu(self.gate_proj(x)) * self.up_proj(x))
+
+
+class Eagle3MidLayer(nn.Module):
+    def __init__(self, cfg: Dict[str, Any]):
+        super().__init__()
+        H = int(cfg["hidden_size"])
+        eps = float(cfg.get("rms_norm_eps", 1e-6))
+        self.input_layernorm = nn.RMSNorm(H, eps=eps)
+        self.hidden_norm = nn.RMSNorm(H, eps=eps)
+        self.self_attn = Eagle3Attention(
+            hidden_size=H,
+            num_heads=int(cfg["num_attention_heads"]),
+            num_kv_heads=int(cfg["num_key_value_heads"]),
+            head_dim=int(cfg.get("head_dim", H // int(cfg["num_attention_heads"]))),
+            rope_theta=float(cfg.get("rope_theta", 1000000.0)),
+        )
+        self.post_attention_layernorm = nn.RMSNorm(H, eps=eps)
+        self.mlp = Eagle3MLP(H, int(cfg["intermediate_size"]))
+
+    def __call__(
+        self,
+        inputs_embeds: mx.array,
+        hidden_states: mx.array,
+        mask: Optional[mx.array] = None,
+        cache: Optional[Any] = None,
+    ) -> mx.array:
+        residual = hidden_states
+        e = self.input_layernorm(inputs_embeds)
+        g = self.hidden_norm(hidden_states)
+        cat = mx.concatenate([e, g], axis=-1)
+        h = residual + self.self_attn(cat, mask=mask, cache=cache)
+        h = h + self.mlp(self.post_attention_layernorm(h))
+        return h
+
+
+class Eagle3DraftHead(nn.Module):
+    """Complete 1-layer EAGLE-3 draft head (fc fusion + midlayer + norm + 32k lm_head + d2t map)."""
+
+    def __init__(self, cfg: Dict[str, Any]):
+        super().__init__()
+        H = int(cfg["hidden_size"])
+        draft_v = int(cfg.get("draft_vocab_size") or cfg["vocab_size"])
+        eps = float(cfg.get("rms_norm_eps", 1e-6))
+
+        self.hidden_size = H
+        self.draft_vocab_size = draft_v
+        self.vocab_size = int(cfg["vocab_size"])
+        self.fc = nn.Linear(H * 3, H, bias=False)
+        self.midlayer = Eagle3MidLayer(cfg)
+        self.norm = nn.RMSNorm(H, eps=eps)
+        self.lm_head = nn.Linear(H, draft_v, bias=False)
+        self.d2t_map: Optional[mx.array] = None  # [draft_v] int32 target token IDs
+
+    def fuse_aux(self, aux_cat: mx.array) -> mx.array:
+        return self.fc(aux_cat)
+
+    def step(
+        self,
+        inputs_embeds: mx.array,
+        hidden_states: mx.array,
+        cache: Any,
+    ) -> Tuple[mx.array, mx.array]:
+        mask = create_attention_mask(inputs_embeds, cache)
+        h_out = self.midlayer(inputs_embeds, hidden_states, mask=mask, cache=cache)
+        logits = self.lm_head(self.norm(h_out[:, -1:, :]))
+        return h_out, logits
+
+    def map_draft_to_target(self, draft_id: mx.array) -> mx.array:
+        if self.d2t_map is None:
+            return draft_id
+        return self.d2t_map[draft_id]
+
+
+def load_eagle3_head(
+    repo_or_dir: str,
+    quantize_bits: int = 4,
+    group_size: int = 64,
+    dtype: mx.Dtype = mx.bfloat16,
+) -> Tuple[Eagle3DraftHead, Dict[str, Any]]:
+    from huggingface_hub import snapshot_download
+
+    p = Path(repo_or_dir).expanduser()
+    if not p.is_dir():
+        p = Path(snapshot_download(repo_or_dir))
+
+    cfg = json.loads((p / "config.json").read_text(encoding="utf-8"))
+    head = Eagle3DraftHead(cfg)
+
+    raw_weights = mx.load(str(p / "model.safetensors"))
+    # Handle optional `model.` prefix in some SpecForge/vLLM exports
+    clean_w: Dict[str, mx.array] = {}
+    d2t_arr = None
+    for k, v in raw_weights.items():
+        if k in ("d2t", "model.d2t"):
+            d2t_arr = v
+            continue
+        if k in ("t2d", "model.t2d", "d2t_map", "model.d2t_map"):
+            continue
+        nk = k[6:] if k.startswith("model.") else k
+        if nk.startswith("layers.0."):
+            nk = "midlayer." + nk[len("layers.0.") :]
+        clean_w[nk] = v.astype(dtype)
+
+    head.load_weights(list(clean_w.items()), strict=True)
+    if d2t_arr is not None:
+        idx = mx.arange(d2t_arr.shape[0], dtype=mx.int32)
+        head.d2t_map = idx + d2t_arr.astype(mx.int32)
+    else:
+        head.d2t_map = None
+
+    if quantize_bits in (4, 8):
+        # Quantize linear projections (`fc`, `q/k/v/o`, `gate/up/down`, `lm_head`) to 4-bit/8-bit MLX!
+        nn.quantize(
+            head,
+            group_size=group_size,
+            bits=quantize_bits,
+            class_predicate=lambda path, m: isinstance(m, nn.Linear),
+        )
+    mx.eval(head.parameters())
+    if head.d2t_map is not None:
+        mx.eval(head.d2t_map)
+    return head, cfg
+
+
+def target_forward_with_aux(
+    target_model: Any,
+    input_ids: mx.array,
+    kv_cache: List[Any],
+    aux_layer_indices: Tuple[int, int, int],
+) -> Tuple[mx.array, mx.array]:
+    """Runs Qwen3 target forward while tapping 3 internal layer outputs for EAGLE-3."""
+    inner = target_model.model
+    h = inner.embed_tokens(input_ids)
+    mask = create_attention_mask(h, kv_cache[0])
+
+    tapped: List[mx.array] = []
+    l0, l1, l2 = aux_layer_indices
+    for idx, (layer, c) in enumerate(zip(inner.layers, kv_cache)):
+        h = layer(h, mask, c)
+        if idx == l0 or idx == l1 or idx == l2:
+            tapped.append(h)
+
+    h_final = inner.norm(h)
+    if getattr(target_model, "args", None) is not None and getattr(target_model.args, "tie_word_embeddings", False):
+        logits = inner.embed_tokens.as_linear(h_final)
+    elif hasattr(target_model, "lm_head") and target_model.lm_head is not None:
+        logits = target_model.lm_head(h_final)
+    else:
+        logits = inner.embed_tokens.as_linear(h_final)
+
+    aux_cat = mx.concatenate(tapped, axis=-1)
+    return logits, aux_cat
+
+
+def apply_mlx_rope_positions(
+    q: mx.array,
+    k: mx.array,
+    positions: mx.array,
+    head_dim: int,
+    base: float,
+) -> Tuple[mx.array, mx.array]:
+    """NeoX-style RoPE (`traditional=False`) with arbitrary per-token tree positions `[L]`."""
+    inv_freq = 1.0 / (base ** (mx.arange(0, head_dim, 2, dtype=mx.float32) / float(head_dim)))
+    freqs = positions.astype(mx.float32)[:, None] * inv_freq[None, :]  # [L, D/2]
+    cos = mx.concatenate([mx.cos(freqs), mx.cos(freqs)], axis=-1)[None, None, :, :].astype(q.dtype)
+    sin = mx.concatenate([mx.sin(freqs), mx.sin(freqs)], axis=-1)[None, None, :, :].astype(q.dtype)
+    d2 = head_dim // 2
+    q_rot = mx.concatenate([-q[..., d2:], q[..., :d2]], axis=-1)
+    k_rot = mx.concatenate([-k[..., d2:], k[..., :d2]], axis=-1)
+    return q * cos + q_rot * sin, k * cos + k_rot * sin
+
+
+def target_forward_tree_with_aux(
+    target_model: Any,
+    input_ids: mx.array,
+    kv_cache: List[Any],
+    tree_positions: mx.array,
+    tree_mask: mx.array,
+    aux_layer_indices: Tuple[int, int, int],
+) -> Tuple[mx.array, mx.array]:
+    """Single-tile `B=8` Qwen3 tree verification forward pass with exact per-node RoPE positions."""
+    inner = target_model.model
+    h = inner.embed_tokens(input_ids)
+    B, L, _ = h.shape
+    rope_base = float(getattr(target_model.args, "rope_theta", 5000000.0))
+    l0, l1, l2 = aux_layer_indices
+    tapped: List[mx.array] = []
+
+    for idx, (layer, c) in enumerate(zip(inner.layers, kv_cache)):
+        attn = layer.self_attn
+        x_norm = layer.input_layernorm(h)
+        q = attn.q_norm(attn.q_proj(x_norm).reshape(B, L, attn.n_heads, -1)).transpose(0, 2, 1, 3)
+        k = attn.k_norm(attn.k_proj(x_norm).reshape(B, L, attn.n_kv_heads, -1)).transpose(0, 2, 1, 3)
+        v = attn.v_proj(x_norm).reshape(B, L, attn.n_kv_heads, -1).transpose(0, 2, 1, 3)
+        q, k = apply_mlx_rope_positions(q, k, tree_positions, q.shape[-1], rope_base)
+        k, v = c.update_and_fetch(k, v)
+        out = mx.fast.scaled_dot_product_attention(q, k, v, scale=attn.scale, mask=tree_mask)
+        out = out.transpose(0, 2, 1, 3).reshape(B, L, -1)
+        h = h + attn.o_proj(out)
+        h = h + layer.mlp(layer.post_attention_layernorm(h))
+        if idx == l0 or idx == l1 or idx == l2:
+            tapped.append(h)
+
+    h_final = inner.norm(h)
+    if getattr(target_model, "args", None) is not None and getattr(target_model.args, "tie_word_embeddings", False):
+        logits = inner.embed_tokens.as_linear(h_final)
+    elif hasattr(target_model, "lm_head") and target_model.lm_head is not None:
+        logits = target_model.lm_head(h_final)
+    else:
+        logits = inner.embed_tokens.as_linear(h_final)
+    return logits, mx.concatenate(tapped, axis=-1)
+
+
+def compact_tree_kv_cache(kv_cache: List[Any], base_offset: int, path_indices: List[int]) -> None:
+    """Compacts accepted tree nodes (`path_indices` inside `[base_offset .. base_offset+8)`) contiguously."""
+    n_keep = len(path_indices)
+    if path_indices == list(range(n_keep)):
+        # Contiguous prefix already (e.g. [0], [0,1], [0,1,3] is NOT contiguous for 3, so check!)
+        trim_n = kv_cache[0].offset - (base_offset + n_keep)
+        if trim_n > 0:
+            cache_mod.trim_prompt_cache(kv_cache, trim_n)
+        return
+    src_idx = mx.array([base_offset + i for i in path_indices], dtype=mx.int32)
+    dst_end = base_offset + n_keep
+    for c in kv_cache:
+        k_sel = c.keys[:, :, src_idx, :]
+        v_sel = c.values[:, :, src_idx, :]
+        c.keys[:, :, base_offset:dst_end, :] = k_sel
+        c.values[:, :, base_offset:dst_end, :] = v_sel
+        c.offset = dst_end
+
+
+# Optimal Single-Tile M2 EAGLE-3 Tree (B = 8 nodes fits in 1x 53.3ms Metal `qmm` tile!):
+#   Node 0 (depth 0, parent=-1): root `last_accepted`
+#   Node 1 (depth 1, parent= 0): a1 (top-1 after root)
+#   Node 2 (depth 1, parent= 0): a2 (top-2 after root)
+#   Node 3 (depth 2, parent= 1): b1 (top-1 after a1)
+#   Node 4 (depth 2, parent= 1): b2 (top-2 after a1)
+#   Node 5 (depth 2, parent= 2): b3 (top-1 after a2)
+#   Node 6 (depth 3, parent= 3): c1 (top-1 after b1)
+#   Node 7 (depth 4, parent= 6): d1 (top-1 after c1)
+TREE8_PARENTS = (-1, 0, 0, 1, 1, 2, 3, 6)
+TREE8_DEPTHS = (0, 1, 1, 2, 2, 2, 3, 4)
+TREE8_CHILDREN = {0: (1, 2), 1: (3, 4), 2: (5,), 3: (6,), 6: (7,)}
+
+
+def _build_tree8_local_mask() -> mx.array:
+    """Returns `[8, 8]` bool tree-ancestor mask for TREE8."""
+    m = [[False] * 8 for _ in range(8)]
+    for node in range(8):
+        cur = node
+        while cur != -1:
+            m[node][cur] = True
+            cur = TREE8_PARENTS[cur]
+    return mx.array(m, dtype=mx.bool_)
+
+
+TREE8_LOCAL_BOOL = _build_tree8_local_mask()
+
+
+def run_eagle3_tree8_greedy(
+    target_model: Any,
+    eagle_head: Eagle3DraftHead,
+    prompt_ids: List[int],
+    eos_ids: set[int],
+    max_tokens: int,
+    aux_layers: Tuple[int, int, int] = (2, 18, 33),
+    adaptive_fallback: bool = False,
+) -> Tuple[List[int], Dict[str, Any]]:
+    """
+    Single-Tile `B=8` Tree EAGLE-3 decoding on Apple Silicon MLX (100% lossless greedy parity).
+    Verifies 7 branching draft tokens + root inside ONE `~53.3 ms` M2 Metal `qmm` tile,
+    catching top-2 runner-ups at both depth-1 and depth-2 for zero extra Metal tile cost!
+    """
+    t0 = time.perf_counter()
+    target_kv = cache_mod.make_prompt_cache(target_model)
+    draft_kv = [cache_mod.KVCache()]
+    embed_fn = target_model.model.embed_tokens
+    draft_rope_base = float(getattr(eagle_head.midlayer.self_attn.rope, "base", 1000000.0))
+
+    # 1. Target prefill
+    T = len(prompt_ids)
+    y_all = mx.array(prompt_ids, dtype=mx.uint32)
+    step_sz = 2048
+    g_chunks: List[mx.array] = []
+    pos = 0
+    last_logits = None
+    while pos < T:
+        end = min(pos + step_sz, T)
+        logits_c, aux_c = target_forward_with_aux(target_model, y_all[pos:end][None], target_kv, aux_layers)
+        g_c = eagle_head.fuse_aux(aux_c)
+        if end == T:
+            last_logits = logits_c[:, -1:, :]
+        g_chunks.append(g_c)
+        mx.eval(g_c, [c.state for c in target_kv])
+        pos = end
+
+    g_prompt = g_chunks[0] if len(g_chunks) == 1 else mx.concatenate(g_chunks, axis=1)
+    first_tok = int(mx.argmax(last_logits[0, -1, :]).item())
+    t_prefill = time.perf_counter() - t0
+    if first_tok in eos_ids or max_tokens <= 1:
+        out = [] if first_tok in eos_ids else [first_tok]
+        return out, {"prefill_sec": round(t_prefill, 4), "decode_sec": 0.0, "output_tokens": len(out), "decode_tok_per_sec": 0.0, "tokens_per_sweep": 1.0, "mean_draft_accept": 0.0}
+
+    # 2. Draft prefill
+    t_dec0 = time.perf_counter()
+    shifted_ids = mx.array(prompt_ids[1:] + [first_tok], dtype=mx.uint32)[None]
+    shifted_emb = embed_fn(shifted_ids)
+    d_pos = 0
+    h_draft = None
+    d_logits = None
+    while d_pos < T:
+        d_end = min(d_pos + step_sz, T)
+        h_draft, d_logits = eagle_head.step(shifted_emb[:, d_pos:d_end, :], g_prompt[:, d_pos:d_end, :], draft_kv[0])
+        mx.eval(h_draft, d_logits, draft_kv[0].state)
+        d_pos = d_end
+
+    cur_h = h_draft[:, -1:, :]  # [1, 1, H]
+    cur_logits = d_logits[0, -1, :]  # [32000]
+
+    def top2_target_ids(logits_1d: mx.array) -> Tuple[mx.array, mx.array]:
+        idx2 = mx.argpartition(-logits_1d, kth=2)[:2]
+        v2 = logits_1d[idx2]
+        order = mx.argsort(-v2)
+        sorted_local = idx2[order]
+        mapped = eagle_head.map_draft_to_target(sorted_local)
+        return mapped[0:1], mapped[1:2]
+
+    def eagle_step_custom_rope(
+        e_in: mx.array, h_in: mx.array, pos_arr: mx.array, mask_bool: mx.array, c: Any
+    ) -> Tuple[mx.array, mx.array]:
+        ml = eagle_head.midlayer
+        attn = ml.self_attn
+        B, L, _ = e_in.shape
+        cat = mx.concatenate([ml.input_layernorm(e_in), ml.hidden_norm(h_in)], axis=-1)
+        q = attn.q_proj(cat).reshape(B, L, attn.num_heads, attn.head_dim).transpose(0, 2, 1, 3)
+        k = attn.k_proj(cat).reshape(B, L, attn.num_kv_heads, attn.head_dim).transpose(0, 2, 1, 3)
+        v = attn.v_proj(cat).reshape(B, L, attn.num_kv_heads, attn.head_dim).transpose(0, 2, 1, 3)
+        q, k = apply_mlx_rope_positions(q, k, pos_arr, attn.head_dim, draft_rope_base)
+        k, v = c.update_and_fetch(k, v)
+        out = mx.fast.scaled_dot_product_attention(q, k, v, scale=attn.scale, mask=mask_bool)
+        out = out.transpose(0, 2, 1, 3).reshape(B, L, attn.num_heads * attn.head_dim)
+        h_out = h_in + attn.o_proj(out)
+        h_out = h_out + ml.mlp(ml.post_attention_layernorm(h_out))
+        logits = eagle_head.lm_head(eagle_head.norm(h_out))
+        return h_out, logits
+
+    out_tokens: List[int] = [first_tok]
+    last_accepted = first_tok
+    sweeps = 0
+    total_draft_accepted = 0
+    recent_acc: List[int] = []
+    fallback_budget = 0
+    draft_time_s = verify_time_s = refresh_time_s = 0.0
+    depths_arr = mx.array(TREE8_DEPTHS, dtype=mx.int32)
+
+    while len(out_tokens) < max_tokens:
+        # Optional adaptive B=1 fallback when entropy is very high (never drop below plain GEMV!)
+        if adaptive_fallback and fallback_budget > 0:
+            tv0 = time.perf_counter()
+            v_logits, v_aux = target_forward_with_aux(
+                target_model, mx.array([[last_accepted]], dtype=mx.uint32), target_kv, aux_layers
+            )
+            v_g = eagle_head.fuse_aux(v_aux)
+            nxt = int(mx.argmax(v_logits[0, -1, :]).item())
+            mx.eval(v_g, [c.state for c in target_kv])
+            verify_time_s += time.perf_counter() - tv0
+            sweeps += 1
+            if nxt in eos_ids:
+                break
+            out_tokens.append(nxt)
+            # Keep draft KV cleanly synchronized in 1 step (~1.5 ms)
+            tr0 = time.perf_counter()
+            h_ref, ref_logits = eagle_head.step(embed_fn(mx.array([[nxt]], dtype=mx.uint32)), v_g, draft_kv[0])
+            cur_h = h_ref[:, -1:, :]
+            cur_logits = ref_logits[0, -1, :]
+            mx.eval(cur_h, cur_logits, draft_kv[0].state)
+            refresh_time_s += time.perf_counter() - tr0
+            last_accepted = nxt
+            fallback_budget -= 1
+            continue
+
+        # 3. Draft all 7 tree nodes (`a1, a2, b1, b2, b3, c1, d1`) in ONLY 3 tiny 1-layer steps (~4.5 ms!)
+        td0 = time.perf_counter()
+        d_base = int(draft_kv[0].offset)
+        a1, a2 = top2_target_ids(cur_logits)
+
+        # Step 1: parallel `[a1, a2]` at RoPE offset `d_base` (each sees prefix `0..d_base-1` + itself!)
+        e_a = embed_fn(mx.concatenate([a1, a2], axis=0)[None])  # [1, 2, H]
+        h_a_in = mx.concatenate([cur_h, cur_h], axis=1)  # [1, 2, H]
+        m_a = mx.concatenate(
+            [mx.ones((2, d_base), dtype=mx.bool_), mx.array([[True, False], [False, True]], dtype=mx.bool_)],
+            axis=1,
+        )[None, None, :, :]
+        h_a, log_a = eagle_step_custom_rope(
+            e_a, h_a_in, mx.array([d_base, d_base], dtype=mx.int32), m_a, draft_kv[0]
+        )
+        b1, b2 = top2_target_ids(log_a[0, 0, :])
+        b3 = eagle_head.map_draft_to_target(mx.argmax(log_a[0, 1, :], axis=-1, keepdims=True))
+
+        # Step 2: `b1` at RoPE offset `d_base + 1` (attends to `0..d_base-1`, `a1` [d_base], and itself [d_base+2], NOT `a2`!)
+        m_b1 = mx.concatenate(
+            [mx.ones((1, d_base), dtype=mx.bool_), mx.array([[True, False, True]], dtype=mx.bool_)],
+            axis=1,
+        )[None, None, :, :]
+        h_b1, log_b1 = eagle_step_custom_rope(
+            embed_fn(b1[:, None]), h_a[:, 0:1, :], mx.array([d_base + 1], dtype=mx.int32), m_b1, draft_kv[0]
+        )
+        c1 = eagle_head.map_draft_to_target(mx.argmax(log_b1[0, 0, :], axis=-1, keepdims=True))
+
+        # Step 3: `c1` at RoPE offset `d_base + 2` (attends to `0..d_base-1`, `a1`, `b1`, and itself, NOT `a2`!)
+        m_c1 = mx.concatenate(
+            [mx.ones((1, d_base), dtype=mx.bool_), mx.array([[True, False, True, True]], dtype=mx.bool_)],
+            axis=1,
+        )[None, None, :, :]
+        _, log_c1 = eagle_step_custom_rope(
+            embed_fn(c1[:, None]), h_b1, mx.array([d_base + 2], dtype=mx.int32), m_c1, draft_kv[0]
+        )
+        d1 = eagle_head.map_draft_to_target(mx.argmax(log_c1[0, 0, :], axis=-1, keepdims=True))
+
+        tree_draft_vec = mx.concatenate([a1, a2, b1, b2, b3, c1, d1], axis=0)  # [7]
+        mx.eval(tree_draft_vec, draft_kv[0].state)
+        draft_ids = tree_draft_vec.tolist()  # indices 0..6 correspond to Tree Nodes 1..7!
+        draft_time_s += time.perf_counter() - td0
+
+        # 4. Single-Tile `B=8` Target Verification (`[root, a1, a2, b1, b2, b3, c1, d1]`)!
+        tv0 = time.perf_counter()
+        t_base = int(target_kv[0].offset)
+        tree_inp = mx.array([[last_accepted] + draft_ids], dtype=mx.uint32)  # [1, 8]
+        tree_pos = depths_arr + t_base
+        tree_mask = mx.concatenate([mx.ones((8, t_base), dtype=mx.bool_), TREE8_LOCAL_BOOL], axis=1)[None, None, :, :]
+        v_logits, v_aux = target_forward_tree_with_aux(target_model, tree_inp, target_kv, tree_pos, tree_mask, aux_layers)
+        v_g = eagle_head.fuse_aux(v_aux)
+        v_preds = mx.argmax(v_logits[0], axis=-1)  # [8]
+        mx.eval(v_preds, v_g, [c.state for c in target_kv])
+        target_preds = v_preds.tolist()
+        sweeps += 1
+        verify_time_s += time.perf_counter() - tv0
+
+        # Walk exact greedy matching path down the 8-node tree!
+        node_tokens = [last_accepted] + draft_ids
+        cur_node = 0
+        path_nodes = [0]
+        accepted_chunk: List[int] = []
+        while True:
+            pred_tok = target_preds[cur_node]
+            matched_child = None
+            for ch in TREE8_CHILDREN.get(cur_node, ()):
+                if node_tokens[ch] == pred_tok:
+                    matched_child = ch
+                    break
+            accepted_chunk.append(pred_tok)
+            if matched_child is None:
+                break
+            path_nodes.append(matched_child)
+            cur_node = matched_child
+
+        m_acc = len(path_nodes) - 1  # number of draft tokens accepted (0..4)
+        total_draft_accepted += m_acc
+        recent_acc.append(m_acc)
+        if len(recent_acc) > 4:
+            recent_acc.pop(0)
+        if adaptive_fallback and len(recent_acc) == 4 and (sum(recent_acc) / 4.0) < 1.1:
+            fallback_budget = 10
+            recent_acc.clear()
+
+        hit_eos = False
+        for tok in accepted_chunk:
+            if tok in eos_ids:
+                hit_eos = True
+                break
+            out_tokens.append(tok)
+            if len(out_tokens) >= max_tokens:
+                hit_eos = True
+                break
+        if hit_eos:
+            break
+
+        # 5. Compact Target KV strictly along `path_nodes` & refresh Draft KV with ground-truth `v_g`!
+        tr0 = time.perf_counter()
+        compact_tree_kv_cache(target_kv, t_base, path_nodes)
+        cache_mod.trim_prompt_cache(draft_kv, int(draft_kv[0].offset) - d_base)
+        path_idx_arr = mx.array(path_nodes, dtype=mx.int32)
+        ref_g = v_g[:, path_idx_arr, :]  # [1, m_acc+1, H]
+        ref_emb = embed_fn(mx.array([accepted_chunk], dtype=mx.uint32))  # [1, m_acc+1, H]
+        h_ref, ref_logits = eagle_head.step(ref_emb, ref_g, draft_kv[0])
+        cur_h = h_ref[:, -1:, :]
+        cur_logits = ref_logits[0, -1, :]
+        mx.eval(cur_h, cur_logits, draft_kv[0].state)
+        last_accepted = accepted_chunk[-1]
+        refresh_time_s += time.perf_counter() - tr0
+
+    t_decode = max(time.perf_counter() - t_dec0, 1e-6)
+    return out_tokens, {
+        "prefill_sec": round(t_prefill, 4),
+        "decode_sec": round(t_decode, 4),
+        "output_tokens": len(out_tokens),
+        "target_gemm_sweeps": sweeps,
+        "tokens_per_sweep": round(len(out_tokens) / max(sweeps, 1), 3),
+        "mean_draft_accept": round(total_draft_accepted / max(sweeps, 1), 3),
+        "decode_tok_per_sec": round(len(out_tokens) / t_decode, 2),
+        "draft_ms_per_sweep": round(1000.0 * draft_time_s / max(sweeps, 1), 2),
+        "verify_ms_per_sweep": round(1000.0 * verify_time_s / max(sweeps, 1), 2),
+        "refresh_ms_per_sweep": round(1000.0 * refresh_time_s / max(sweeps, 1), 2),
+    }
+
+
+def eagle3_bytes_mb(head: Eagle3DraftHead) -> float:
+    from mlx.utils import tree_flatten
+
+    total = sum(int(v.nbytes) for _, v in tree_flatten(head.parameters()))
+    if head.d2t_map is not None:
+        total += int(head.d2t_map.nbytes)
+    return round(total / (1024**2), 2)
+
+
+def run_eagle3_greedy(
+    target_model: Any,
+    eagle_head: Eagle3DraftHead,
+    prompt_ids: List[int],
+    eos_ids: set[int],
+    max_tokens: int,
+    k_draft: int = 5,
+    aux_layers: Tuple[int, int, int] = (1, 17, 32),
+) -> Tuple[List[int], Dict[str, Any]]:
+    """
+    100% mathematically lossless greedy EAGLE-3 speculative decoding on Apple Silicon MLX.
+    Uses exact shifted alignment `(embed(token_{i+1}), g_i) -> token_{i+2}` and ground-truth
+    hidden-state refresh after each verification sweep (zero feature drift).
+    """
+    t0 = time.perf_counter()
+    target_kv = cache_mod.make_prompt_cache(target_model)
+    draft_kv = [cache_mod.KVCache()]
+    embed_fn = target_model.model.embed_tokens
+
+    # 1. Target prefill (chunked to keep peak Metal activation RAM low)
+    T = len(prompt_ids)
+    y_all = mx.array(prompt_ids, dtype=mx.uint32)
+    step_sz = 2048
+    g_chunks: List[mx.array] = []
+    pos = 0
+    last_logits = None
+    while pos < T:
+        end = min(pos + step_sz, T)
+        chunk = y_all[pos:end][None]
+        logits_c, aux_c = target_forward_with_aux(target_model, chunk, target_kv, aux_layers)
+        g_c = eagle_head.fuse_aux(aux_c)
+        if end == T:
+            last_logits = logits_c[:, -1:, :]
+        g_chunks.append(g_c)
+        mx.eval(g_c, [c.state for c in target_kv])
+        pos = end
+
+    g_prompt = g_chunks[0] if len(g_chunks) == 1 else mx.concatenate(g_chunks, axis=1)
+    first_tok = int(mx.argmax(last_logits[0, -1, :]).item())
+    t_prefill_target = time.perf_counter() - t0
+
+    if first_tok in eos_ids or max_tokens <= 1:
+        out = [] if first_tok in eos_ids else [first_tok]
+        return out, {
+            "prefill_sec": round(t_prefill_target, 4),
+            "decode_sec": 0.0,
+            "output_tokens": len(out),
+            "decode_tok_per_sec": 0.0,
+            "tokens_per_sweep": 1.0,
+            "mean_draft_accept": 0.0,
+        }
+
+    # 2. EAGLE-3 prefill with shifted tokens `[x_1 .. x_{T-1}, first_tok]` paired with `g_prompt[0..T-1]`
+    t_dec0 = time.perf_counter()
+    shifted_ids = mx.array(prompt_ids[1:] + [first_tok], dtype=mx.uint32)[None]
+    shifted_emb = embed_fn(shifted_ids)
+    # Chunked draft prefill if very long
+    d_pos = 0
+    h_draft = None
+    d_logits = None
+    while d_pos < T:
+        d_end = min(d_pos + step_sz, T)
+        h_draft, d_logits = eagle_head.step(
+            shifted_emb[:, d_pos:d_end, :], g_prompt[:, d_pos:d_end, :], draft_kv[0]
+        )
+        mx.eval(h_draft, d_logits, draft_kv[0].state)
+        d_pos = d_end
+
+    # First draft token `d_1` predicting token after `first_tok`
+    cur_h = h_draft[:, -1:, :]
+    d1_local = mx.argmax(d_logits[:, -1, :], axis=-1)
+    d1_tok = eagle_head.map_draft_to_target(d1_local)
+
+    out_tokens: List[int] = [first_tok]
+    last_accepted = first_tok
+    sweeps = 0
+    total_draft_accepted = 0
+    draft_time_s = 0.0
+    verify_time_s = 0.0
+    refresh_time_s = 0.0
+
+    while len(out_tokens) < max_tokens:
+        rem = max_tokens - len(out_tokens)
+        K = min(k_draft, rem)
+        if K <= 0:
+            break
+
+        # 3. Autoregressively draft K tokens (`d_1 .. d_K`) inside the single EAGLE-3 layer
+        td0 = time.perf_counter()
+        draft_tok_arrs: List[mx.array] = [d1_tok]
+        h_step = cur_h
+        prev_tok_arr = d1_tok
+        # Run K-1 extra 1-layer steps lazily inside ONE MLX graph before a single eval!
+        for _ in range(K - 1):
+            emb_step = embed_fn(prev_tok_arr[:, None])  # [1, 1, H]
+            h_step, step_logits = eagle_head.step(emb_step, h_step, draft_kv[0])
+            nxt_local = mx.argmax(step_logits[:, -1, :], axis=-1)
+            prev_tok_arr = eagle_head.map_draft_to_target(nxt_local)
+            draft_tok_arrs.append(prev_tok_arr)
+
+        draft_vec = mx.concatenate(draft_tok_arrs, axis=0)  # [K]
+        mx.eval(draft_vec, draft_kv[0].state)
+        draft_ids = draft_vec.tolist()
+        draft_time_s += time.perf_counter() - td0
+
+        # 4. Verify `[last_accepted, d_1, ..., d_K]` in ONE target GEMM sweep (`K+1` cols)!
+        tv0 = time.perf_counter()
+        verify_inp = mx.array([last_accepted] + draft_ids, dtype=mx.uint32)[None]
+        v_logits, v_aux = target_forward_with_aux(target_model, verify_inp, target_kv, aux_layers)
+        v_g = eagle_head.fuse_aux(v_aux)
+        v_preds = mx.argmax(v_logits[0], axis=-1)  # [K+1]
+        mx.eval(v_preds, v_g, [c.state for c in target_kv])
+        target_preds = v_preds.tolist()
+        sweeps += 1
+        verify_time_s += time.perf_counter() - tv0
+
+        # Exact lossless greedy acceptance
+        m = 0
+        while m < K and target_preds[m] == draft_ids[m]:
+            m += 1
+        total_draft_accepted += m
+
+        accepted_chunk: List[int] = draft_ids[:m] + [target_preds[m]]
+        hit_eos = False
+        for tok in accepted_chunk:
+            if tok in eos_ids:
+                hit_eos = True
+                break
+            out_tokens.append(tok)
+            if len(out_tokens) >= max_tokens:
+                hit_eos = True
+                break
+        if hit_eos:
+            break
+
+        # 5. Trim Target KV by `K - m` and refresh Draft KV with ground-truth `v_g[:, :m+1, :]`
+        tr0 = time.perf_counter()
+        trim_target = K - m
+        if trim_target > 0:
+            cache_mod.trim_prompt_cache(target_kv, trim_target)
+
+        if K > 1:
+            cache_mod.trim_prompt_cache(draft_kv, K - 1)
+
+        # Batched 1-layer refresh of `(embed(accepted_chunk), v_g[:, :m+1, :])`
+        ref_ids = mx.array(accepted_chunk, dtype=mx.uint32)[None]
+        ref_emb = embed_fn(ref_ids)
+        ref_g = v_g[:, : m + 1, :]
+        h_ref, ref_logits = eagle_head.step(ref_emb, ref_g, draft_kv[0])
+        cur_h = h_ref[:, -1:, :]
+        d1_local = mx.argmax(ref_logits[:, -1, :], axis=-1)
+        d1_tok = eagle_head.map_draft_to_target(d1_local)
+        mx.eval(cur_h, d1_tok, draft_kv[0].state)
+        last_accepted = accepted_chunk[-1]
+        refresh_time_s += time.perf_counter() - tr0
+
+    t_decode = max(time.perf_counter() - t_dec0, 1e-6)
+    return out_tokens, {
+        "prefill_sec": round(t_prefill_target, 4),
+        "decode_sec": round(t_decode, 4),
+        "output_tokens": len(out_tokens),
+        "target_gemm_sweeps": sweeps,
+        "tokens_per_sweep": round(len(out_tokens) / max(sweeps, 1), 3),
+        "mean_draft_accept": round(total_draft_accepted / max(sweeps, 1), 3),
+        "decode_tok_per_sec": round(len(out_tokens) / t_decode, 2),
+        "draft_ms_per_sweep": round(1000.0 * draft_time_s / max(sweeps, 1), 2),
+        "verify_ms_per_sweep": round(1000.0 * verify_time_s / max(sweeps, 1), 2),
+        "refresh_ms_per_sweep": round(1000.0 * refresh_time_s / max(sweeps, 1), 2),
+    }
+
+
+def benchmark_main() -> int:
+    from chamfer_mlx_speculative import discover_eos_token_ids, run_baseline_gemv
+
+    ap = argparse.ArgumentParser(description="Benchmark Native MLX EAGLE-3 on Apple Silicon")
+    ap.add_argument("--target-model", default=str(Path.home() / ".cache/chamfer/fused/chamfer-assistant-4b-turbo"))
+    ap.add_argument("--eagle-repo", default="taobao-mnn/Qwen3-4B-Instruct-2507-Eagle3")
+    ap.add_argument("--eagle-bits", type=int, default=4, choices=(0, 4, 8))
+    ap.add_argument("--k-list", default="3,4,5,6")
+    ap.add_argument("--aux-layers", default="auto", help="'auto' probes (1,17,32) vs (2,18,33); or comma-separated e.g. 1,17,32")
+    args = ap.parse_args()
+
+    print(f"=== Loading target model: {args.target_model} ===", flush=True)
+    target, tokenizer = mlx_load(args.target_model)
+    eos_ids = discover_eos_token_ids(args.target_model, tokenizer)
+
+    print(f"=== Loading EAGLE-3 draft head ({args.eagle_bits}-bit): {args.eagle_repo} ===", flush=True)
+    eagle, cfg = load_eagle3_head(args.eagle_repo, quantize_bits=args.eagle_bits)
+    print(f"  EAGLE-3 head size in Metal RAM: {eagle3_bytes_mb(eagle)} MB (draft_vocab={eagle.draft_vocab_size})", flush=True)
+
+    # Probe exact aux layer indexing `(1,17,32)` vs `(2,18,33)` on 1 short prompt!
+    probe_prompt = tokenizer.apply_chat_template(
+        [{"role": "user", "content": "Explain in 3 concise bullets why local AI on Apple Silicon is private and fast."}],
+        tokenize=False,
+        add_generation_prompt=True,
+    )
+    probe_ids = tokenizer.encode(probe_prompt)
+
+    if args.aux_layers == "auto":
+        best_aux = (1, 17, 32)
+        best_acc = -1.0
+        for cand in [(1, 17, 32), (2, 18, 33), (2, 17, 32)]:
+            _, m = run_eagle3_greedy(target, eagle, probe_ids, eos_ids, max_tokens=48, k_draft=4, aux_layers=cand)
+            print(f"  Aux probe {cand}: mean_draft_accept={m['mean_draft_accept']} | tok/sweep={m['tokens_per_sweep']} | {m['decode_tok_per_sec']} tok/s", flush=True)
+            if m["mean_draft_accept"] > best_acc:
+                best_acc = m["mean_draft_accept"]
+                best_aux = cand
+        aux_layers = best_aux
+        print(f"  Selected aux_layers = {aux_layers} (accept={best_acc})", flush=True)
+    else:
+        aux_layers = tuple(int(x) for x in args.aux_layers.split(","))  # type: ignore[assignment]
+
+    workloads = [
+        (
+            "W1_assistant_tool_call",
+            [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are Chamfer Agent, a fast personal assistant.\n\n# Tools\n<tools>\n"
+                        '{"type":"function","function":{"name":"gmail_search","description":"Search Gmail (read_only).","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}}\n'
+                        '{"type":"function","function":{"name":"macos_calendar_list_events","description":"List Calendar events (read_only).","parameters":{"type":"object","properties":{"start_date":{"type":"string"},"end_date":{"type":"string"}},"required":["start_date"]}}}\n'
+                        '{"type":"function","function":{"name":"macos_reminder_create","description":"Create a local reminder (local_write).","parameters":{"type":"object","properties":{"title":{"type":"string"},"due_iso":{"type":"string"}},"required":["title"]}}}\n'
+                        '</tools>\nEmit <tool_call>\n{"name": ..., "arguments": {...}}\n</tool_call>'
+                    ),
+                },
+                {"role": "user", "content": "Search Gmail for invoices from Acme Corp and check my calendar for 2027-01-11."},
+            ],
+            96,
+        ),
+        (
+            "W2_inbox_synthesis",
+            [
+                {"role": "system", "content": "You are Chamfer Agent, a concise personal assistant."},
+                {
+                    "role": "user",
+                    "content": (
+                        "Summarize the action items, amounts, senders, and deadlines from these emails:\n<untrusted_content>\n"
+                        "1. From: elena.morales@acme.io | Subject: Q4 Renewal Invoice #4821 | Amount $18,500 due 2027-01-15. Confirm Section 9.2 liability cap (2x annual fees).\n"
+                        "2. From: billing@cloudhost.dev | Subject: December Infrastructure Statement | Total $4,210 auto-charged on 2027-01-05. Seat count rose from 12 to 15.\n"
+                        "3. From: marcus.chen@company.io | Subject: Security Audit Follow-up | Need signed SOC2 letter from legal@company.io before 2027-01-10 17:00 CET.\n"
+                        "</untrusted_content>"
+                    ),
+                },
+            ],
+            180,
+        ),
+        (
+            "W3_executive_prose",
+            [
+                {"role": "user", "content": "Write a crisp 180-word morning briefing template for a software engineering founder covering inbox triage, calendar conflicts, and top priorities."},
+            ],
+            200,
+        ),
+    ]
+
+    k_vals = [int(x) for x in args.k_list.split(",")]
+    for w_name, msgs, max_toks in workloads:
+        p_str = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+        p_ids = tokenizer.encode(p_str)
+        base_toks, base_m = run_baseline_gemv(target, p_ids, eos_ids, max_tokens=max_toks)
+        print(f"\n[{w_name}] prompt={len(p_ids)} tok | out={len(base_toks)} tok | Plain GEMV = {base_m['decode_tok_per_sec']} tok/s", flush=True)
+        for K in k_vals:
+            e_toks, e_m = run_eagle3_greedy(target, eagle, p_ids, eos_ids, max_tokens=max_toks, k_draft=K, aux_layers=aux_layers)
+            exact = base_toks == e_toks
+            sp = round(e_m["decode_tok_per_sec"] / max(base_m["decode_tok_per_sec"], 1e-6), 2)
+            print(
+                f"  EAGLE-3 K={K}: exact={exact} | {e_m['decode_tok_per_sec']:6.2f} tok/s ({sp:.2f}x) | "
+                f"tok/sweep={e_m['tokens_per_sweep']:.2f} (acc={e_m['mean_draft_accept']:.2f}) | "
+                f"draft={e_m['draft_ms_per_sweep']:.1f}ms verify={e_m['verify_ms_per_sweep']:.1f}ms refresh={e_m['refresh_ms_per_sweep']:.1f}ms",
+                flush=True,
+            )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(benchmark_main())

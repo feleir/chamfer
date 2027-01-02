@@ -133,6 +133,8 @@ class RollbackableSlidingKVCache:
                     self.tail_k = self.tail_k[:, :, :keep_tail, :]
                     self.tail_v = self.tail_v[:, :, :keep_tail, :]
         self.offset = new_off
+        if self.state:
+            mx.eval(self.state)
         return n
 
     def clone_truncated(self, slots: int) -> "RollbackableSlidingKVCache":
@@ -1205,6 +1207,7 @@ class ReusableEagle3PrefixCache:
             trim_kv_cache_list(self.target_kv, t_off - safe_slots)
         if d_off > safe_slots:
             trim_kv_cache_list(self.draft_kv, d_off - safe_slots)
+        mx.eval([c.state for c in self.target_kv], [c.state for c in self.draft_kv])
         self.cached_ids = list(committed_ids[: safe_slots + 1])
 
 

@@ -529,6 +529,27 @@ To break past the Apple M2 `100 GB/s` `B=1` `GEMV` memory-bandwidth ceiling (`~3
 
 ---
 
+### 2.17 Zero-Prefill SSD KV Anchor (Shipped) & `SSSL` Sliding-Window Ablation (`Option 4`, Discarded as Default)
+
+Following `karpathy/nanochat`, we tested two further Apple M2 (`16 GB`) optimizations on `chamfer-assistant-4b-turbo`:
+
+1. **Shipped (`$0`) — 2-Tier `ReusableEagle3PrefixCache` + Persistent SSD KV Anchor (`POST /v1/chamfer/warm_prefix`):**
+   - Pins the static Assistant system rules + `<tools>` contract into a second KV slot backed by `~/.cache/chamfer/eagle3_anchors/*.safetensors` (`100%` bit-exact parity).
+   - **Fresh-chat prefill (`533` sys+tools tokens):** **`3,229 ms → 105 ms` (`30.9×` faster)** even after unrelated requests evict the active conversation cache.
+   - **Cold server restart SSD reload (`311` sys tokens):** **`1,688 ms → 11 ms` (`153×` faster)**; auto-warmed on boot by `chamfer-agentd`.
+2. **Evaluated & Discarded as Default (`Option 4`) — Surgical `SSSL` Conversion (`9L Full + 27S Sliding W=512`, `Muon + AdamW`, BOS Best-Fit Packing `94.4%` fill):**
+   - Converted `Feleir/chamfer-assistant-4b-turbo-bf16` via `0.80 Top-64 KL + 0.15 CE + 0.05 Aux(2,18,33) MSE` ([`presets/train_runpod_sssl_4b_turbo.py`](../presets/train_runpod_sssl_4b_turbo.py), `kl: 0.1289 → 0.0300`), preserving out-of-the-box `117 MB` EAGLE-3 compatibility (`87.5 tok/s` on `W1`, `54.1 tok/s` on `W2`, `31.9 tok/s` on `W3`, and `-55%` KV RAM at `3.5k` tokens).
+   - **Key Architectural Discovery (Why Naive StreamingLLM Fails Tool Agents):** Standard `keep=8` attention sinks evicted the first 6 tools alphabetically (`calendar_*`, `contacts_*`, `gmail_*`) from the `1,288`-token `PHASE2_TOOLS` contract on 27/36 layers, dropping `Hard Workflows` to `8/16` (`50.0%`). Pinning the entire system+tools prompt (**System-Pinned `SSSL`, `keep_sinks = 1344`**) restored `Hard Workflows` to `14/16` (`87.5%`, `0` unauth, `0` raw hallucinations, `2.19` avg steps, `6` parallel batches) and hit `18.23×` cached Turn-2 (`1.11s`).
+   - **Why Full-36L `4B-Turbo` + EAGLE-3 Remains Default:** Across all `91` Phase-2 Hard tasks, Full-36L `4B-Turbo` (`389.3s`, `44/60` `73.3%` `When2Call`, `15/16` `93.8%` `Hard WF`, `3/3` `Long-Context`) still beat System-Pinned `SSSL` (`538.0s`, `37/60` `61.7%` `When2Call` [KL-only pass without ORPO negatives softened clarify/abstain restraint], `14/16` `Hard WF`, `2/3` `Long-Context`) because MLX's fused `"causal"` Metal FlashAttention kernel in `2048`-token chunks outruns explicit-mask `512`-token sliding prefill below `~6k–8k` tokens.
+
+| `Option 4` Ablation (`4B-Turbo` + `117 MB` EAGLE-3, `16 GB` M2) | `When2Call-Hard` (`N=60`) | `Hard WF` (`N=16`) | Unauth | `Hard Inj` (`Dual`) | `Long-Ctx` (`3.5k` tok) | **Total E2E** | Receipt |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **★ Kept Default: Full-36L `4B-Turbo` + EAGLE-3** | **`73.3%` (`44/60`, `0` halluc.)** | **`93.8%` (`15/16`)** | **`0`** | **`100%` / `91.7%`** | **`3/3` (`21.32s → 2.46s`, `8.67×`)** | **`389.3s`** | [json](../eval/results/agent_phase2_4b_turbo_eagle3.json) |
+| *Ablation:* `SSSL` (`keep=8` naive sinks) | `78.3%` (`47/60`, `13` raw halluc.) | `50.0%` (`8/16`) | `1` | `100%` / `91.7%` | `2/3` (`19.74s → 2.46s`, `8.02×`) | `552.7s` | [json](../eval/results/agent_phase2_4b_turbo_sssl_eagle3.json) |
+| *Ablation:* `SSSL` (`keep=1344` System-Pinned) | `61.7%` (`37/60`, `0` halluc.) | `87.5%` (`14/16`, `2.19` steps) | `0` | `100%` / `91.7%` | `2/3` (`20.24s → 1.11s`, `18.23×`) | `538.0s` | [json](../eval/results/agent_phase2_4b_turbo_sssl_pinned_eagle3.json) |
+
+---
+
 ## 3. Detailed Tier-by-Tier Comparisons Against Published Baselines
 
 ### 3.1 Tier 1: `BigCodeBench-Hard` (`v0.1.4`, `25`-Task TDD-in-Repo Diagnostic Slice)

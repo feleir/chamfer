@@ -399,6 +399,7 @@ pub fn spawn_mlx_warmup(st: AppState, target_model: String) -> bool {
         };
         if already_ready {
             st.update_runtime("ready", &target_model, format!("Model ready: {model_id}"));
+            spawn_eagle3_system_anchor_warmup(st.clone(), mgr.endpoint(), model_id.clone());
             return;
         }
         let st_cb = st.clone();
@@ -431,6 +432,7 @@ pub fn spawn_mlx_warmup(st: AppState, target_model: String) -> bool {
                     &target_model,
                     format!("Local MLX model ready: {model_id}"),
                 );
+                spawn_eagle3_system_anchor_warmup(st.clone(), mgr.endpoint(), model_id.clone());
             }
             Err(err) => {
                 // Re-check if another process already finished bringing the target model up on :8000
@@ -441,6 +443,7 @@ pub fn spawn_mlx_warmup(st: AppState, target_model: String) -> bool {
                         &target_model,
                         format!("Local MLX model ready: {model_id}"),
                     );
+                    spawn_eagle3_system_anchor_warmup(st.clone(), mgr.endpoint(), model_id.clone());
                 } else {
                     st.update_runtime(
                         "error",
@@ -452,6 +455,37 @@ pub fn spawn_mlx_warmup(st: AppState, target_model: String) -> bool {
         }
     });
     true
+}
+
+/// Fires a non-blocking `POST /v1/chamfer/warm_prefix` right after the local EAGLE-3 MLX server
+/// boots so Chamfer's static Assistant rules + default `<tools>` contract are pinned in Metal KV
+/// cache (and persisted on SSD for ~35 ms reloads) before the user sends their first prompt.
+fn spawn_eagle3_system_anchor_warmup(st: AppState, endpoint: String, model_id: String) {
+    if st.is_testing_mode() || !model_id.to_ascii_lowercase().contains("4b-turbo") {
+        return;
+    }
+    tokio::spawn(async move {
+        let default_tools = st.agent.tools.select_tools_for_query("", 8);
+        let sys_prompt = crate::orchestrator::build_agent_system_prompt_full(
+            &default_tools,
+            &[],
+            &[],
+            &[],
+            true,
+        );
+        let url = format!("{}/chamfer/warm_prefix", endpoint.trim_end_matches('/'));
+        let payload = serde_json::json!({
+            "messages": [{"role": "system", "content": sys_prompt}],
+            "pin_anchor": true,
+            "add_generation_prompt": false,
+        });
+        if let Ok(client) = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+        {
+            let _ = client.post(&url).json(&payload).send().await;
+        }
+    });
 }
 
 /// Waits smoothly if a local `vllm/*` or `fermion/*` model is currently warming up, or fails fast

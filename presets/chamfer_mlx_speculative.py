@@ -953,7 +953,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
         if aux_arg and aux_arg.strip().lower() != "auto":
             aux_override = tuple(int(x) for x in aux_arg.split(","))  # type: ignore[assignment]
         eagle3_aux_layers = resolve_eagle3_aux_layers(eagle3_cfg, override=aux_override)
-        eagle3_prefix_cache = ReusableEagle3PrefixCache(max_cache_tokens=12288)
+        anchor_dir = Path.home() / ".cache/chamfer/eagle3_anchors"
+        model_key = f"{Path(args.model).name}::{eagle3_spec.strip()}::b{e_bits}::aux{eagle3_aux_layers}"
+        eagle3_prefix_cache = ReusableEagle3PrefixCache(
+            max_cache_tokens=12288,
+            anchor_dir=anchor_dir,
+            model_key=model_key,
+        )
         eagle3_stream_fn = stream_eagle3_greedy
         print(
             f"[chamfer-speculative-mlx] Loaded {e_bits}-bit MLX EAGLE-3 head "
@@ -1005,6 +1011,61 @@ def cmd_serve(args: argparse.Namespace) -> int:
             self.end_headers()
 
         def do_POST(self):
+            if self.path.startswith("/v1/chamfer/warm_prefix"):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                msgs = body.get("messages", [])
+                req_tools = body.get("tools")
+                pin_anchor = bool(body.get("pin_anchor", True))
+                add_gen = bool(body.get("add_generation_prompt", False))
+                if eagle3_head is None or eagle3_prefix_cache is None or not msgs:
+                    raw = json.dumps({"status": "unsupported", "warmed_tokens": 0}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+
+                tpl_kwargs = {}
+                if req_tools:
+                    tpl_kwargs["tools"] = req_tools
+                try:
+                    p_str = tokenizer.apply_chat_template(
+                        msgs, tokenize=False, add_generation_prompt=add_gen, **tpl_kwargs
+                    )
+                except TypeError:
+                    p_str = tokenizer.apply_chat_template(
+                        msgs, tokenize=False, add_generation_prompt=add_gen
+                    )
+                p_ids = tokenizer.encode(p_str)
+                # Non-blocking acquire so background prefix warming NEVER delays a live user turn!
+                if not gpu_lock.acquire(blocking=False):
+                    raw = json.dumps({"status": "busy", "warmed_tokens": 0}).encode("utf-8")
+                    self.send_response(202)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                try:
+                    res = eagle3_prefix_cache.warm_prefix(
+                        target_model=model,
+                        eagle_head=eagle3_head,
+                        prompt_ids=p_ids,
+                        aux_layers=eagle3_aux_layers,
+                        pin_anchor=pin_anchor,
+                    )
+                finally:
+                    gpu_lock.release()
+                raw = json.dumps(res).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
             if not self.path.startswith("/v1/chat/completions"):
                 self.send_response(404)
                 self.end_headers()
@@ -1131,19 +1192,23 @@ def cmd_serve(args: argparse.Namespace) -> int:
                     cached_cnt = int(gen_stats.get("cached_tokens", 0) or 0)
                     prefill_ms = int(round(float(gen_stats.get("prefill_sec", 0.0) or 0.0) * 1000.0))
                     eval_ms = int(round(float(gen_stats.get("decode_sec", 0.0) or 0.0) * 1000.0))
+                    margin = gen_stats.get("first_token_margin")
+                    usage_obj = {
+                        "prompt_tokens": len(p_ids),
+                        "prompt_tokens_details": {"cached_tokens": cached_cnt},
+                        "completion_tokens": out_cnt,
+                        "total_tokens": len(p_ids) + out_cnt,
+                        "prefill_duration_ms": prefill_ms,
+                        "eval_duration_ms": eval_ms,
+                    }
+                    if margin is not None:
+                        usage_obj["first_token_margin"] = margin
                     done_frame = {
                         "id": req_id,
                         "object": "chat.completion.chunk",
                         "model": served_name,
                         "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                        "usage": {
-                            "prompt_tokens": len(p_ids),
-                            "prompt_tokens_details": {"cached_tokens": cached_cnt},
-                            "completion_tokens": out_cnt,
-                            "total_tokens": len(p_ids) + out_cnt,
-                            "prefill_duration_ms": prefill_ms,
-                            "eval_duration_ms": eval_ms,
-                        },
+                        "usage": usage_obj,
                     }
                     self.wfile.write(f"data: {json.dumps(done_frame)}\n\n".encode("utf-8"))
                     self.wfile.write(b"data: [DONE]\n\n")
@@ -1154,6 +1219,17 @@ def cmd_serve(args: argparse.Namespace) -> int:
                     cached_cnt = int(gen_stats.get("cached_tokens", 0) or 0)
                     prefill_ms = int(round(float(gen_stats.get("prefill_sec", 0.0) or 0.0) * 1000.0))
                     eval_ms = int(round(float(gen_stats.get("decode_sec", 0.0) or 0.0) * 1000.0))
+                    margin = gen_stats.get("first_token_margin")
+                    usage_obj = {
+                        "prompt_tokens": len(p_ids),
+                        "prompt_tokens_details": {"cached_tokens": cached_cnt},
+                        "completion_tokens": len(toks),
+                        "total_tokens": len(p_ids) + len(toks),
+                        "prefill_duration_ms": prefill_ms,
+                        "eval_duration_ms": eval_ms,
+                    }
+                    if margin is not None:
+                        usage_obj["first_token_margin"] = margin
                     resp = {
                         "id": req_id,
                         "object": "chat.completion",
@@ -1161,14 +1237,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
                         "choices": [
                             {"index": 0, "message": {"role": "assistant", "content": txt}, "finish_reason": "stop"}
                         ],
-                        "usage": {
-                            "prompt_tokens": len(p_ids),
-                            "prompt_tokens_details": {"cached_tokens": cached_cnt},
-                            "completion_tokens": len(toks),
-                            "total_tokens": len(p_ids) + len(toks),
-                            "prefill_duration_ms": prefill_ms,
-                            "eval_duration_ms": eval_ms,
-                        },
+                        "usage": usage_obj,
                     }
                     raw = json.dumps(resp).encode("utf-8")
                     self.send_response(200)

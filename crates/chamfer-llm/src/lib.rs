@@ -24,12 +24,13 @@ pub use smart_router::{
     detect_configured_cloud_model, detect_midstream_repetition_loop, is_local_provider_spec,
 };
 pub use vllm_mlx::{
-    DEFAULT_VLLM_EMBEDDING_MODEL, DEFAULT_VLLM_MLX_MODEL, DEFAULT_VLLM_MLX_PORT,
-    VllmMlxCandidateModel, VllmMlxManager, VllmMlxServerStatus, VllmServeOptions,
-    build_tuned_serve_options, build_vllm_mlx_serve_args, build_vllm_mlx_serve_args_with_options,
-    discover_mlx_models, find_vllm_mlx_binary, infer_default_speculative_drafter,
-    is_valid_mlx_checkpoint_dir, normalize_hf_model_id, prefers_standard_vllm_mlx_server,
-    resolve_local_fused_or_textonly_dir, resolve_remote_hf_alias, write_models_config_yaml,
+    DEFAULT_ASSISTANT_4B_TURBO_EAGLE3_HEAD, DEFAULT_VLLM_EMBEDDING_MODEL, DEFAULT_VLLM_MLX_MODEL,
+    DEFAULT_VLLM_MLX_PORT, VllmMlxCandidateModel, VllmMlxManager, VllmMlxServerStatus,
+    VllmServeOptions, build_tuned_serve_options, build_vllm_mlx_serve_args,
+    build_vllm_mlx_serve_args_with_options, discover_mlx_models, find_vllm_mlx_binary,
+    infer_default_eagle3_head, infer_default_speculative_drafter, is_valid_mlx_checkpoint_dir,
+    normalize_hf_model_id, prefers_standard_vllm_mlx_server, resolve_local_fused_or_textonly_dir,
+    resolve_remote_hf_alias, write_models_config_yaml,
 };
 
 use anyhow::{Context, Result};
@@ -370,7 +371,12 @@ mod tests {
             resolve_remote_hf_alias("chamfer-assistant-9b-v1"),
             Some("Feleir/chamfer-assistant-9b-v1")
         );
-        assert!(prefers_standard_vllm_mlx_server(
+        assert_eq!(
+            infer_default_eagle3_head("chamfer-assistant-4b-turbo"),
+            Some(DEFAULT_ASSISTANT_4B_TURBO_EAGLE3_HEAD.to_string())
+        );
+        assert_eq!(infer_default_eagle3_head("chamfer-assistant-4b-v2"), None);
+        assert!(!prefers_standard_vllm_mlx_server(
             "chamfer-assistant-4b-turbo"
         ));
         assert!(prefers_standard_vllm_mlx_server("chamfer-assistant-4b-v2"));

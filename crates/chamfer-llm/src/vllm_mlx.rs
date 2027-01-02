@@ -14,11 +14,13 @@ use std::time::{Duration, Instant};
 
 const EMBEDDED_SPECULATIVE_SERVER_PY: &str =
     include_str!("../../../presets/chamfer_mlx_speculative.py");
+const EMBEDDED_EAGLE3_ENGINE_PY: &str = include_str!("../../../presets/chamfer_mlx_eagle3.py");
 
 pub const DEFAULT_VLLM_MLX_PORT: u16 = 8000;
 pub const DEFAULT_VLLM_MLX_MODEL: &str = "chamfer-qwen3-coder-30b-k64-v1";
 pub const DEFAULT_VLLM_EMBEDDING_MODEL: &str = "mlx-community/bge-small-en-v1.5-4bit";
 pub const DEFAULT_QWEN25_CODER_DRAFT_MODEL: &str = "mlx-community/Qwen2.5-Coder-0.5B-Instruct-4bit";
+pub const DEFAULT_ASSISTANT_4B_TURBO_EAGLE3_HEAD: &str = "Feleir/chamfer-assistant-4b-turbo-eagle3";
 
 #[derive(Debug, Clone)]
 pub struct VllmServeOptions {
@@ -645,6 +647,8 @@ impl VllmMlxManager {
         std::fs::create_dir_all(&cache_dir)?;
         let script_path = cache_dir.join("chamfer_mlx_speculative.py");
         std::fs::write(&script_path, EMBEDDED_SPECULATIVE_SERVER_PY)?;
+        let eagle3_script_path = cache_dir.join("chamfer_mlx_eagle3.py");
+        std::fs::write(&eagle3_script_path, EMBEDDED_EAGLE3_ENGINE_PY)?;
 
         let serve_target = if let Some(local_dir) = resolve_local_fused_or_textonly_dir(&hf_model) {
             local_dir.to_string_lossy().into_owned()
@@ -654,10 +658,19 @@ impl VllmMlxManager {
             hf_model.clone()
         };
 
-        let inferred_draft = match explicit_draft_model.map(str::trim) {
-            Some("none") | Some("off") | Some("") => None,
-            Some(explicit) => Some(explicit.to_string()),
-            None => infer_default_speculative_drafter(&hf_model),
+        let inferred_eagle3 = if explicit_draft_model.is_none() {
+            infer_default_eagle3_head(&hf_model)
+        } else {
+            None
+        };
+        let inferred_draft = if inferred_eagle3.is_some() {
+            None
+        } else {
+            match explicit_draft_model.map(str::trim) {
+                Some("none") | Some("off") | Some("") => None,
+                Some(explicit) => Some(explicit.to_string()),
+                None => infer_default_speculative_drafter(&hf_model),
+            }
         };
 
         let mut args = vec![
@@ -672,7 +685,14 @@ impl VllmMlxManager {
             "--port".to_string(),
             self.port.to_string(),
         ];
-        if let Some(ref dm) = inferred_draft {
+        if let Some(ref eh) = inferred_eagle3 {
+            args.push("--eagle3-head".to_string());
+            args.push(eh.clone());
+            args.push("--eagle3-bits".to_string());
+            args.push("4".to_string());
+            args.push("--k-draft".to_string());
+            args.push("6".to_string());
+        } else if let Some(ref dm) = inferred_draft {
             args.push("--draft-model".to_string());
             args.push(dm.clone());
         }
@@ -740,8 +760,13 @@ impl VllmMlxManager {
                 let tail = read_log_tail(&log_path, 20);
                 bail!("speculative MLX server exited while loading '{hf_model}':\n{tail}");
             }
+            let label = if inferred_eagle3.is_some() {
+                "4-bit MLX EAGLE-3 server"
+            } else {
+                "speculative GEMM server"
+            };
             on_progress(&format!(
-                "Loading speculative GEMM server for '{hf_model}' ({}s)...",
+                "Loading {label} for '{hf_model}' ({}s)...",
                 started.elapsed().as_secs()
             ));
         }
@@ -1132,11 +1157,67 @@ pub fn infer_default_speculative_drafter(hf_model: &str) -> Option<String> {
     }
 }
 
+/// Selects a compatible 1-layer 4-bit MLX EAGLE-3 self-speculative draft head when available.
+/// Respects `CHAMFER_EAGLE3_HEAD` (`off`/`none` disables) and falls back cleanly in strict offline mode
+/// if the head has not yet been downloaded locally.
+pub fn infer_default_eagle3_head(hf_model: &str) -> Option<String> {
+    if let Ok(explicit) = std::env::var("CHAMFER_EAGLE3_HEAD") {
+        let trimmed = explicit.trim();
+        if trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let clean = normalize_hf_model_id(hf_model).to_ascii_lowercase();
+    if clean == "chamfer-assistant-4b-turbo" || clean == "feleir/chamfer-assistant-4b-turbo" {
+        if let Some(local_dir) =
+            resolve_local_fused_or_textonly_dir("chamfer-assistant-4b-turbo-eagle3")
+        {
+            return Some(local_dir.to_string_lossy().into_owned());
+        }
+        if is_offline_mode_configured(false)
+            && !is_hf_repo_cached_locally(DEFAULT_ASSISTANT_4B_TURBO_EAGLE3_HEAD)
+        {
+            return None;
+        }
+        return Some(DEFAULT_ASSISTANT_4B_TURBO_EAGLE3_HEAD.to_string());
+    }
+    None
+}
+
+fn is_hf_repo_cached_locally(repo_id: &str) -> bool {
+    let hub_opt = if let Ok(hf_home) = std::env::var("HF_HOME") {
+        Some(PathBuf::from(hf_home).join("hub"))
+    } else {
+        std::env::var("HOME")
+            .ok()
+            .map(|h| PathBuf::from(h).join(".cache/huggingface/hub"))
+    };
+    let Some(hub) = hub_opt else {
+        return false;
+    };
+    let snaps = hub
+        .join(format!("models--{}", repo_id.replace('/', "--")))
+        .join("snapshots");
+    std::fs::read_dir(snaps).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|e| is_valid_mlx_checkpoint_dir(&e.path()))
+    })
+}
+
 /// Returns `true` for hybrid `GatedDeltaNet` (`Qwen3.5`) MLX checkpoints that use non-trimmable
 /// `ArraysCache` and should run via standard `vllm-mlx serve` (prefix cache + Q8 KV cache)
 /// rather than the `KVCache`-rewinding speculative wrapper.
+/// Pure-GQA `chamfer-assistant-4b-turbo` routes to native 4-bit MLX EAGLE-3 whenever its draft
+/// head is enabled/available (`65-68 tok/s` tool calls, `53-55 tok/s` inbox synthesis, `0%` loss).
 pub fn prefers_standard_vllm_mlx_server(hf_model: &str) -> bool {
     let low = hf_model.to_ascii_lowercase();
+    if low.contains("4b-turbo") && infer_default_eagle3_head(hf_model).is_some() {
+        return false;
+    }
     low.contains("qwen3.5")
         || low.contains("chamfer-assistant-4b")
         || low.contains("chamfer-assistant-9b")

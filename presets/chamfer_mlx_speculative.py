@@ -20,11 +20,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Dict, Generator, List, Optional, Tuple
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
 
 
 class DynamicSuffixDraftIndex:
@@ -927,12 +932,41 @@ def cmd_serve(args: argparse.Namespace) -> int:
             flush=True,
         )
     draft_model = None
-    if args.draft_model and args.draft_model.strip().lower() not in {"none", "off", ""}:
+    eagle3_head = None
+    eagle3_aux_layers: Tuple[int, int, int] = (2, 18, 33)
+    eagle3_prefix_cache = None
+    eagle3_stream_fn = None
+    eagle3_spec = getattr(args, "eagle3_head", None)
+    if eagle3_spec and eagle3_spec.strip().lower() not in {"none", "off", ""}:
+        from chamfer_mlx_eagle3 import (
+            ReusableEagle3PrefixCache,
+            eagle3_bytes_mb,
+            load_eagle3_head,
+            resolve_eagle3_aux_layers,
+            stream_eagle3_greedy,
+        )
+
+        e_bits = int(getattr(args, "eagle3_bits", 4))
+        eagle3_head, eagle3_cfg = load_eagle3_head(eagle3_spec.strip(), quantize_bits=e_bits)
+        aux_override = None
+        aux_arg = getattr(args, "eagle3_aux_layers", None)
+        if aux_arg and aux_arg.strip().lower() != "auto":
+            aux_override = tuple(int(x) for x in aux_arg.split(","))  # type: ignore[assignment]
+        eagle3_aux_layers = resolve_eagle3_aux_layers(eagle3_cfg, override=aux_override)
+        eagle3_prefix_cache = ReusableEagle3PrefixCache(max_cache_tokens=12288)
+        eagle3_stream_fn = stream_eagle3_greedy
+        print(
+            f"[chamfer-speculative-mlx] Loaded {e_bits}-bit MLX EAGLE-3 head "
+            f"({eagle3_bytes_mb(eagle3_head)} MB, aux={eagle3_aux_layers}, k={args.k_draft}): {eagle3_spec.strip()}",
+            flush=True,
+        )
+    elif args.draft_model and args.draft_model.strip().lower() not in {"none", "off", ""}:
         draft_model, _ = load(args.draft_model, lazy=False)
     served_name = args.served_model_name or args.model
     eos_ids = discover_eos_token_ids(args.model, tokenizer)
     gpu_lock = threading.Lock()
     prefix_cache = ReusablePrefixKVCache(max_cache_tokens=12288)
+    eagle3_adaptive = not bool(getattr(args, "no_adaptive_fallback", False))
     meta_arch_bp = False
     mp = Path(args.model).expanduser() / "chamfer_model_meta.json"
     if mp.is_file():
@@ -981,20 +1015,32 @@ def cmd_serve(args: argparse.Namespace) -> int:
             max_toks = int(body.get("max_tokens", 2048))
             temp = float(body.get("temperature", 0.0) or 0.0)
             enable_thinking = body.get("enable_thinking")
+            raw_ctk = body.get("chat_template_kwargs")
+            if enable_thinking is None and isinstance(raw_ctk, dict) and isinstance(raw_ctk.get("enable_thinking"), bool):
+                enable_thinking = raw_ctk.get("enable_thinking")
+            req_tools = body.get("tools")
             stream = bool(body.get("stream", False))
             req_id = f"chatcmpl-{uuid.uuid4().hex[:10]}"
 
             tpl_kwargs = {}
             if isinstance(enable_thinking, bool):
                 tpl_kwargs["enable_thinking"] = enable_thinking
+            if req_tools:
+                tpl_kwargs["tools"] = req_tools
             try:
                 prompt_str = tokenizer.apply_chat_template(
                     msgs, tokenize=False, add_generation_prompt=True, **tpl_kwargs
                 )
             except TypeError:
-                prompt_str = tokenizer.apply_chat_template(
-                    msgs, tokenize=False, add_generation_prompt=True
-                )
+                tpl_kwargs.pop("enable_thinking", None)
+                try:
+                    prompt_str = tokenizer.apply_chat_template(
+                        msgs, tokenize=False, add_generation_prompt=True, **tpl_kwargs
+                    )
+                except TypeError:
+                    prompt_str = tokenizer.apply_chat_template(
+                        msgs, tokenize=False, add_generation_prompt=True
+                    )
             if (
                 enable_thinking is True
                 and is_architect_ft
@@ -1008,13 +1054,27 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 detok = tokenizer.detokenizer
                 detok.reset()
                 if temp > 0.25:
+                    if eagle3_prefix_cache is not None:
+                        eagle3_prefix_cache.reset()
                     gen = stream_sampled_gemv(
                         model,
                         p_ids,
                         eos_ids,
                         max_toks,
                         temperature=temp,
-                        prefix_cache=prefix_cache,
+                        prefix_cache=None if eagle3_head is not None else prefix_cache,
+                    )
+                elif eagle3_head is not None and eagle3_stream_fn is not None:
+                    gen = eagle3_stream_fn(
+                        target_model=model,
+                        eagle_head=eagle3_head,
+                        prompt_ids=p_ids,
+                        eos_ids=eos_ids,
+                        max_tokens=max_toks,
+                        k_draft=args.k_draft,
+                        aux_layers=eagle3_aux_layers,
+                        prefix_cache=eagle3_prefix_cache,
+                        adaptive_fallback=eagle3_adaptive,
                     )
                 else:
                     gen = stream_hybrid_speculative_gemm(
@@ -1118,8 +1178,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
                     self.wfile.write(raw)
 
     srv = ThreadingHTTPServer((args.host, args.port), SpeculativeHandler)
+    mode_desc = (
+        f"eagle3={args.eagle3_head} ({args.eagle3_bits}-bit, k={args.k_draft}, adaptive={eagle3_adaptive})"
+        if eagle3_head is not None
+        else f"draft={args.draft_model}"
+    )
     print(
-        f"[chamfer-speculative-mlx] Serving {served_name} (draft={args.draft_model}) on http://{args.host}:{args.port}/v1",
+        f"[chamfer-speculative-mlx] Serving {served_name} ({mode_desc}) on http://{args.host}:{args.port}/v1",
         flush=True,
     )
     srv.serve_forever()
@@ -1140,6 +1205,10 @@ def main() -> int:
     ps = sub.add_parser("serve")
     ps.add_argument("--model", required=True)
     ps.add_argument("--draft-model", default=None)
+    ps.add_argument("--eagle3-head", default=None, help="Optional 1-layer EAGLE-3 draft head repo or local directory")
+    ps.add_argument("--eagle3-bits", type=int, default=4, choices=(0, 4, 8))
+    ps.add_argument("--eagle3-aux-layers", default="auto", help="Comma-separated 0-based aux layer indices or 'auto'")
+    ps.add_argument("--no-adaptive-fallback", action="store_true", help="Disable adaptive B=1 fallback during low-acceptance stretches")
     ps.add_argument("--served-model-name", default=None)
     ps.add_argument("--host", default="127.0.0.1")
     ps.add_argument("--port", type=int, default=8000)

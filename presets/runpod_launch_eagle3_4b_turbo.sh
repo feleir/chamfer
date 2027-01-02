@@ -16,15 +16,16 @@ if [[ -z "${HF_TOKEN:-}" ]]; then
   exit 1
 fi
 
-echo "=== [1/2] Installing PyTorch deps (pure GQA SDPA, zero custom CUDA builds!) ==="
-pip install --break-system-packages -q --upgrade "transformers>=4.51.0" accelerate datasets huggingface_hub safetensors sentencepiece
+echo "=== [1/2] Checking PyTorch deps (pure GQA SDPA, zero custom CUDA builds!) ==="
+python3 -c 'import transformers, accelerate, datasets, huggingface_hub, safetensors, sentencepiece' 2>/dev/null || \
+  pip install --break-system-packages -q --upgrade "transformers>=4.51.0" accelerate datasets huggingface_hub safetensors sentencepiece
 
 VRAM_GB=$(python3 -c 'import torch; print(int(torch.cuda.get_device_properties(0).total_memory / (1024**3)))' 2>/dev/null || echo 48)
 GPU_NAME=$(python3 -c 'import torch; print(torch.cuda.get_device_name(0))' 2>/dev/null || echo "unknown")
 echo "Detected GPU: ${GPU_NAME} (${VRAM_GB} GB VRAM)"
 
 if (( VRAM_GB >= 70 )); then
-  GEN_BS=64; TRAIN_BS=16
+  GEN_BS=128; TRAIN_BS=16
 elif (( VRAM_GB >= 40 )); then
   GEN_BS=48; TRAIN_BS=12
 else
@@ -38,9 +39,11 @@ python3 /workspace/train_runpod_eagle3_4b_turbo.py \
   --dataset-repo "${HF_ORG}/chamfer-assistant-4b-dataset" \
   --output-dir "/workspace/chamfer-assistant-4b-turbo-eagle3" \
   --hf-upload-repo "${HF_ORG}/chamfer-assistant-4b-turbo-eagle3" \
-  --n-assistant-gen 4000 \
-  --n-ultrachat-gen 4000 \
-  --n-gold-sft 3000 \
+  --n-assistant-gen 2400 \
+  --n-ultrachat-gen 2400 \
+  --n-gold-sft 1600 \
+  --max-prompt-len 896 \
+  --max-seq-len 1024 \
   --gen-batch-size "${GEN_BS}" \
   --train-batch-size "${TRAIN_BS}" \
   --stage-a-steps 250 \

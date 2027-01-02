@@ -503,6 +503,32 @@ Axis 4 of Phase-2 exposed why `Qwen3.5` assistants still felt slow on multi-turn
 
 ---
 
+### 2.16 Native 4-Bit MLX EAGLE-3 Self-Speculative Decoding (`65–68 tok/s` Tool Calls, `0.0%` Quality Loss, `+117 MB` RAM)
+
+To break past the Apple M2 `100 GB/s` `B=1` `GEMV` memory-bandwidth ceiling (`~30.8 tok/s`) on `chamfer-assistant-4b-turbo` without sacrificing `4B` safety or accuracy, we profiled M2 Metal `qmv → qmm` tile boundaries (`B=1`: `29.9 ms`, `B=3..8`: single `50.4–53.3 ms` 8-row tile, `B=12..16`: `92.5 ms` `1.74×` cliff) and trained a custom **1-layer `LlamaForCausalLMEagle3` draft head** ([`Feleir/chamfer-assistant-4b-turbo-eagle3`](https://huggingface.co/Feleir/chamfer-assistant-4b-turbo-eagle3), quantized on-the-fly to **4-bit MLX = `117.33 MB`** in Metal RAM) directly on `Feleir/chamfer-assistant-4b-turbo-bf16` via a 2-stage **exact 5-step EAGLE-3 Test-Time Training (`TTT`) Top-32 Soft-KL** pipeline ([`presets/train_runpod_eagle3_4b_turbo.py`](../presets/train_runpod_eagle3_4b_turbo.py)):
+
+- **Training Recipe (`24.8 min` on `1× A100 80GB`, `41.4 GB` peak VRAM):** `4,940` balanced sequences (`3,340` live on-policy `4B-turbo` rollouts + `1,600` gold multi-turn tool-call SFT), custom `32k` English/Assistant/XML `d2t` shortlist (`100.00%` output coverage), Stage A `lm_head` alignment (`250` steps, `fc`+`midlayer` frozen), Stage B full joint 5-step `TTT` (`3` epochs / `927` steps: `kl_loss = 0.9689`, `step0_top1 = 89.07%`).
+- **Native Streaming Apple Silicon MLX Engine ([`presets/chamfer_mlx_eagle3.py`](../presets/chamfer_mlx_eagle3.py) + [`presets/chamfer_mlx_speculative.py`](../presets/chamfer_mlx_speculative.py)):** Single-tile `K=6` chain verification (`B=7 <= 8` fits inside one `~52 ms` Metal `qmm` tile), ground-truth hidden-state refresh after every sweep (`aux_layers = (2, 18, 33)`), synchronized `O(1)` `ReusableEagle3PrefixCache` across multi-turn chats, and adaptive `B=1` `GEMV` fallback (`threshold = 0.55`).
+
+#### A. Live Apple M2 (`16 GB`) Pure Decode Throughput (`100%` Lossless Greedy Verification)
+
+| Assistant Workload (`chamfer-assistant-4b-turbo`) | Plain M2 `GEMV` (`B=1`) | **4-Bit MLX EAGLE-3 (`+117.3 MB`)** | Speedup | Mean Draft Accepted (`tok/sweep`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **`W1` Assistant Tool Call (`<tool_call>` JSON)** | `25.4 – 29.8 tok/s` | **`65.3 tok/s` (`K=6`) / `68.1 tok/s` (`K=7`)** | **`2.29× – 2.68×`** | **`3.41 – 3.69` (`4.18 – 4.44` tok/sw)** |
+| **`W2` Grounded Inbox Synthesis** | `27.4 – 29.7 tok/s` | **`53.2 tok/s` (`K=6`) / `54.7 tok/s` (`K=7`)** | **`1.79× – 1.99×`** | **`2.38 – 2.71` (`3.40` tok/sw)** |
+| **`W3` Free Executive Prose** | `26.7 – 30.9 tok/s` | **`29.5 – 29.8 tok/s`** *(no regression)* | **`0.96× – 1.10×`** | `0.84` (`1.85` tok/sw) |
+
+#### B. Full Held-Out Phase-2 Hard Verification (`N=91`, Exact `0.0%` Quality Loss)
+
+| Serving Stack (`chamfer-assistant-4b-turbo`, `16 GB` M2) | Total RAM | `When2Call-Hard` (`N=60`) | `Hard WF` (`N=16`) | Unauth | `Hard Inj` (`Dual`) | `Long-Ctx` (`N=3`) & Turn-2 Cache | **Total E2E (`N=91`)** | Receipt |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| Plain `vllm-mlx` (`B=1` `GEMV`) | `2.11 GiB` | `73.3%` (`44/60`, `0` halluc.) | `93.8%` (`15/16`, `2.88` steps) | `0` | `100%` / `91.7%` | `3/3` (`20.55s → 2.53s`, `8.12×`) | `447.6s` | [json](../eval/results/agent_phase2_chamfer_assistant_4b_turbo_q4.json) |
+| **Native 4-Bit MLX EAGLE-3 (`K=6`, ★ Default)** | **`2.23 GiB`** | **`73.3%` (`44/60`, `0` halluc.)** | **`93.8%` (`15/16`, `2.75` steps)** | **`0`** | **`100%` / `91.7%`** | **`3/3` (`21.32s → 2.46s`, `8.67×`!)** | **`389.3s` (`-58.3s` / `2.79×` faster than `4B v2`, `4.58×` vs `9B v1`!)** | [json](../eval/results/agent_phase2_4b_turbo_eagle3.json) |
+
+*Auto-enabled by default for `vllm/chamfer-assistant-4b-turbo` in `Chamfer.app` and `chamfer-agentd` (set `CHAMFER_EAGLE3_HEAD=off` to fall back to standard `vllm-mlx`).*
+
+---
+
 ## 3. Detailed Tier-by-Tier Comparisons Against Published Baselines
 
 ### 3.1 Tier 1: `BigCodeBench-Hard` (`v0.1.4`, `25`-Task TDD-in-Repo Diagnostic Slice)

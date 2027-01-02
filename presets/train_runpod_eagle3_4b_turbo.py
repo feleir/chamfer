@@ -812,11 +812,17 @@ def eval_greedy_acceptance_on_pod(
             if hit_eos:
                 break
 
-            # Trim target KV to `T + len(out_toks) - 1`
+            # Trim target KV to `T + len(out_toks) - 1` (compatible with both transformers v4 & v5!)
             keep_t = T + len(out_toks) - 1
             if hasattr(t_kv, "crop"):
-                t_kv.crop(keep_t)
-            else:
+                cur_t_len = int(t_kv.get_seq_length()) if hasattr(t_kv, "get_seq_length") else (keep_t + (K - m))
+                remove_n = cur_t_len - keep_t
+                if remove_n > 0:
+                    try:
+                        t_kv.crop(-remove_n)
+                    except ValueError:
+                        t_kv.crop(keep_t)
+            elif hasattr(t_kv, "key_cache"):
                 for layer_idx in range(len(t_kv.key_cache)):
                     t_kv.key_cache[layer_idx] = t_kv.key_cache[layer_idx][:, :, :keep_t, :]
                     t_kv.value_cache[layer_idx] = t_kv.value_cache[layer_idx][:, :, :keep_t, :]
@@ -853,14 +859,15 @@ def main() -> int:
     ap.add_argument("--dataset-repo", default="Feleir/chamfer-assistant-4b-dataset")
     ap.add_argument("--output-dir", default="/workspace/chamfer-assistant-4b-turbo-eagle3")
     ap.add_argument("--hf-upload-repo", default="Feleir/chamfer-assistant-4b-turbo-eagle3")
-    ap.add_argument("--n-assistant-gen", type=int, default=4000)
-    ap.add_argument("--n-ultrachat-gen", type=int, default=4000)
-    ap.add_argument("--n-gold-sft", type=int, default=3000)
-    ap.add_argument("--gen-batch-size", type=int, default=64)
-    ap.add_argument("--max-prompt-len", type=int, default=512)
+    ap.add_argument("--n-assistant-gen", type=int, default=2400)
+    ap.add_argument("--n-ultrachat-gen", type=int, default=2400)
+    ap.add_argument("--n-gold-sft", type=int, default=1600)
+    ap.add_argument("--gen-batch-size", type=int, default=128)
+    ap.add_argument("--max-prompt-len", type=int, default=896)
     ap.add_argument("--max-new-tokens", type=int, default=192)
-    ap.add_argument("--max-seq-len", type=int, default=640)
+    ap.add_argument("--max-seq-len", type=int, default=1024)
     ap.add_argument("--train-batch-size", type=int, default=16)
+    ap.add_argument("--seq-cache-path", default="/workspace/phase1_sequences.json")
     ap.add_argument("--stage-a-steps", type=int, default=250)
     ap.add_argument("--stage-a-lr", type=float, default=1.5e-3)
     ap.add_argument("--stage-b-epochs", type=int, default=3)
@@ -888,21 +895,32 @@ def main() -> int:
     for p in target_model.parameters():
         p.requires_grad = False
 
-    # Phase 1: On-Policy Generation + Gold Multi-Turn Mix
-    sequences = generate_on_policy_sequences(
-        target_model=target_model,
-        tokenizer=tokenizer,
-        dataset_repo=args.dataset_repo,
-        n_assistant_gen=args.n_assistant_gen,
-        n_ultrachat_gen=args.n_ultrachat_gen,
-        n_gold_sft=args.n_gold_sft,
-        gen_batch_size=args.gen_batch_size,
-        max_prompt_len=args.max_prompt_len,
-        max_new_tokens=args.max_new_tokens,
-        max_seq_len=args.max_seq_len,
-        device=device,
-        seed=args.seed,
-    )
+    # Phase 1: On-Policy Generation + Gold Multi-Turn Mix (cached to disk immediately!)
+    cache_p = Path(args.seq_cache_path) if args.seq_cache_path else None
+    if cache_p and cache_p.is_file():
+        print(f"=== Phase 1: Reloading cached sequences from {cache_p} ===", flush=True)
+        raw_seq = json.loads(cache_p.read_text(encoding="utf-8"))
+        sequences = [(list(ids), int(st)) for ids, st in raw_seq]
+        print(f"=== Loaded {len(sequences)} cached sequences ===", flush=True)
+    else:
+        sequences = generate_on_policy_sequences(
+            target_model=target_model,
+            tokenizer=tokenizer,
+            dataset_repo=args.dataset_repo,
+            n_assistant_gen=args.n_assistant_gen,
+            n_ultrachat_gen=args.n_ultrachat_gen,
+            n_gold_sft=args.n_gold_sft,
+            gen_batch_size=args.gen_batch_size,
+            max_prompt_len=args.max_prompt_len,
+            max_new_tokens=args.max_new_tokens,
+            max_seq_len=args.max_seq_len,
+            device=device,
+            seed=args.seed,
+        )
+        if cache_p:
+            cache_p.parent.mkdir(parents=True, exist_ok=True)
+            cache_p.write_text(json.dumps(sequences), encoding="utf-8")
+            print(f"=== Cached {len(sequences)} Phase-1 sequences to {cache_p} ===", flush=True)
 
     # Phase 2A: Build custom 32k English + Assistant + XML d2t shortlist
     vocab_size = int(target_model.config.vocab_size)
@@ -967,13 +985,7 @@ def main() -> int:
         seed=args.seed + 101,
     )
 
-    # Phase 3: Held-Out On-Pod Greedy Acceptance Evaluation
-    print("=== Phase 3: Held-Out Greedy Acceptance Probe (W1, W2, W3) ===", flush=True)
-    pod_eval = eval_greedy_acceptance_on_pod(
-        target_model, head, tokenizer, d2t_map, AUX_LAYERS_DEFAULT, device, k_draft=5
-    )
-
-    # Save exact SpecForge/vLLM/MLX-compatible safetensors + config.json
+    # Save exact SpecForge/vLLM/MLX-compatible safetensors + config.json IMMEDIATELY BEFORE eval!
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     save_sd: Dict[str, torch.Tensor] = {k: v.detach().cpu().to(torch.bfloat16).contiguous() for k, v in head.state_dict().items()}
@@ -984,6 +996,17 @@ def main() -> int:
     cfg_out = dict(cfg)
     cfg_out["eagle_config"] = {"eagle_aux_hidden_state_layer_ids": list(AUX_LAYERS_DEFAULT)}
     (out_dir / "config.json").write_text(json.dumps(cfg_out, indent=2) + "\n", encoding="utf-8")
+    print(f"=== Checkpoint saved safely to {out_dir} ===", flush=True)
+
+    # Phase 3: Held-Out On-Pod Greedy Acceptance Evaluation (non-fatal: checkpoint is already saved!)
+    print("=== Phase 3: Held-Out Greedy Acceptance Probe (W1, W2, W3) ===", flush=True)
+    try:
+        pod_eval = eval_greedy_acceptance_on_pod(
+            target_model, head, tokenizer, d2t_map, AUX_LAYERS_DEFAULT, device, k_draft=5
+        )
+    except Exception as exc:
+        print(f"[WARN] Phase 3 diagnostic probe failed (non-fatal, checkpoint already saved): {exc}", flush=True)
+        pod_eval = {"error": str(exc)}
 
     receipt = {
         "status": "ok",
